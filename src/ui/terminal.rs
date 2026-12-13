@@ -121,7 +121,17 @@ pub fn draw_workspace(
         fallback_block,
     );
 
-    draw_sidebar(f, snap, &mut layout, &cfg.prefix_label);
+    let navigate_selected = match mode {
+        UiMode::Navigate {
+            selected_session_id,
+        } => {
+            let idx =
+                crate::input::keys::resolve_navigate_selection(snap, selected_session_id.as_deref());
+            snap.sessions.get(idx).map(|s| s.session_id.as_str())
+        }
+        _ => None,
+    };
+    draw_sidebar(f, snap, &mut layout, &cfg.prefix_label, navigate_selected);
     draw_tab_bar(f, snap, &mut layout, mode, cfg.tab_numbers);
 
     let focused_block_id = snap.target.as_ref().map(|t| t.block_id.as_str());
@@ -581,10 +591,15 @@ fn draw_status_bar(
         ));
     }
 
-    spans.push(Span::styled(
-        format!("  {prefix_label} ?: help · {prefix_label} q: detach"),
-        Style::default().fg(Color::Gray),
-    ));
+    let hint_text = match mode {
+        UiMode::Navigate { .. } => {
+            "  j/k: select · Enter: switch · N/R/D: new/rename/destroy · Esc: exit".to_owned()
+        }
+        UiMode::Resize => "  h/j/k/l: resize 5% · Shift: 1% · Enter/Esc: exit".to_owned(),
+        UiMode::ContextMenu { .. } => "  j/k: select · Enter: run · Esc: close".to_owned(),
+        _ => format!("  {prefix_label} ?: help · {prefix_label} q: detach"),
+    };
+    spans.push(Span::styled(hint_text, Style::default().fg(Color::Gray)));
 
     let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Black));
     f.render_widget(bar, area);

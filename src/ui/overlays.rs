@@ -1,12 +1,12 @@
 use crate::{
-    input::keys::{UiMode, filtered_goto_entries, resolve_goto_selection},
+    input::keys::{ContextMenuItem, UiMode, filtered_goto_entries, resolve_goto_selection},
     rex::{
         activity::{GotoFilter, ProgramState},
         host::HostSnapshot,
         terminal::CursorShape,
     },
     ui::{
-        layout::{ComputedLayout, GotoRowSlot},
+        layout::{ComputedLayout, ContextMenuRowSlot, GotoRowSlot},
         sidebar::state_badge,
         terminal::{OuterCursor, sanitize_label},
     },
@@ -22,6 +22,9 @@ use ratatui::{
 const HELP_ENTRIES: &[(&str, &str)] = &[
     ("g", "Open Goto picker (all panes & agents)"),
     ("a", "Jump to next pane needing attention"),
+    ("o", "Jump back in server focus history"),
+    ("w", "Navigate sidebar (j/k, Enter, N/R/D)"),
+    ("r", "Resize mode (h/j/k/l 5%, Shift 1%)"),
     ("c", "New tab (window)"),
     ("v / -", "Split pane right / below"),
     ("h / j / k / l", "Focus pane left / down / up / right"),
@@ -33,6 +36,7 @@ const HELP_ENTRIES: &[(&str, &str)] = &[
     ("T", "Rename active tab"),
     ("N / W / D", "New / rename / destroy session"),
     ("b", "Toggle workspace sidebar"),
+    ("Right-click", "Context menu on pane, tab, or session"),
     ("R", "Retry errored terminal streams"),
     ("q", "Detach (leave Rex sessions running)"),
     ("?", "Toggle this keybind help"),
@@ -95,6 +99,16 @@ pub fn draw_overlay(
             );
             None
         }
+        UiMode::ContextMenu {
+            title,
+            x,
+            y,
+            items,
+            selected,
+        } => {
+            draw_context_menu(f, total, title, *x, *y, items, *selected, layout);
+            None
+        }
         UiMode::Prompt {
             kind,
             input,
@@ -104,7 +118,7 @@ pub fn draw_overlay(
             draw_confirm_overlay(f, total, message);
             None
         }
-        UiMode::Terminal | UiMode::Prefix => None,
+        UiMode::Terminal | UiMode::Prefix | UiMode::Navigate { .. } | UiMode::Resize => None,
     }
 }
 
@@ -539,4 +553,67 @@ fn draw_confirm_overlay(f: &mut RatatuiFrame<'_>, total: Rect, message: &str) {
         )
         .wrap(Wrap { trim: false });
     f.render_widget(widget, area);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_context_menu(
+    f: &mut RatatuiFrame<'_>,
+    total: Rect,
+    title: &str,
+    anchor_x: u16,
+    anchor_y: u16,
+    items: &[ContextMenuItem],
+    selected: usize,
+    layout: &mut ComputedLayout,
+) {
+    if items.is_empty() || total.width < 12 || total.height < 4 {
+        return;
+    }
+    let max_label = items
+        .iter()
+        .map(|i| i.label.chars().count())
+        .max()
+        .unwrap_or(10)
+        .clamp(12, 34);
+    let w = ((max_label + 4) as u16).min(total.width);
+    let h = ((items.len() + 2) as u16).min(total.height);
+    let max_x = total.x + total.width.saturating_sub(w);
+    let max_y = total.y + total.height.saturating_sub(h);
+    let area = Rect::new(anchor_x.clamp(total.x, max_x), anchor_y.clamp(total.y, max_y), w, h);
+
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(format!(" {} ", sanitize_label(title, 20)))
+        .border_style(Style::default().fg(Color::Yellow));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    layout.context_menu_rect = Some(area);
+
+    let buf = f.buffer_mut();
+    let iw = usize::from(inner.width);
+    for (idx, item) in items.iter().take(usize::from(inner.height)).enumerate() {
+        let y = inner.y + idx as u16;
+        let row_rect = Rect::new(inner.x, y, inner.width, 1);
+        layout
+            .context_menu_rows
+            .push(ContextMenuRowSlot { index: idx, rect: row_rect });
+
+        let is_sel = idx == selected;
+        let style = if is_sel {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White).bg(Color::Black)
+        };
+        for x in row_rect.x..row_rect.x + row_rect.width {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_symbol(" ").set_style(style);
+            }
+        }
+        let text = sanitize_label(&format!(" {}", item.label), iw);
+        buf.set_string(inner.x, y, text, style);
+    }
 }

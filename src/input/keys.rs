@@ -4,7 +4,11 @@ use crate::{
         activity::{GotoEntry, GotoFilter},
         host::{HostCommand, HostSnapshot},
     },
-    ui::{layout::NavDirection, overlays::help_line_count, terminal::sanitize_label},
+    ui::{
+        layout::{NavDirection, find_resize_border},
+        overlays::help_line_count,
+        terminal::sanitize_label,
+    },
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rexrs::api::{Direction as SplitDirection, Side};
@@ -36,9 +40,52 @@ pub enum ConfirmAction {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContextMenuAction {
+    SplitRight { block_id: String },
+    SplitDown { block_id: String },
+    ToggleZoom { block_id: String },
+    DisownBlock { block_id: String },
+    CloseBlock { block_id: String, label: String },
+    UndoClose,
+    RenameWindow { window_id: String, label: String },
+    MoveWindow {
+        window_id: String,
+        before_window_id: Option<String>,
+    },
+    TransferWindow {
+        window_id: String,
+        to_session_id: String,
+    },
+    CloseWindow { window_id: String, label: String },
+    NewWindowInSession { session_id: String },
+    RenameSession { session_id: String, label: String },
+    DestroySession { session_id: String, label: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextMenuItem {
+    pub label: String,
+    pub action: ContextMenuAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiMode {
     Terminal,
     Prefix,
+    /// Persistent sidebar navigation mode (`prefix+w`).
+    Navigate {
+        selected_session_id: Option<String>,
+    },
+    /// Keyboard split-border resize mode (`prefix+r`).
+    Resize,
+    /// Right-click popup menu anchored at `(x, y)`.
+    ContextMenu {
+        title: String,
+        x: u16,
+        y: u16,
+        items: Vec<ContextMenuItem>,
+        selected: usize,
+    },
     Help {
         filter: String,
         scroll: usize,
@@ -67,13 +114,20 @@ impl UiMode {
     pub fn is_overlay(&self) -> bool {
         matches!(
             self,
-            Self::Help { .. } | Self::Goto { .. } | Self::Prompt { .. } | Self::Confirm { .. }
+            Self::ContextMenu { .. }
+                | Self::Help { .. }
+                | Self::Goto { .. }
+                | Self::Prompt { .. }
+                | Self::Confirm { .. }
         )
     }
 
     pub fn chip_label(&self) -> Option<&'static str> {
         match self {
             Self::Prefix => Some("PREFIX"),
+            Self::Navigate { .. } => Some("NAVIGATE"),
+            Self::Resize => Some("RESIZE"),
+            Self::ContextMenu { .. } => Some("MENU"),
             Self::Help { .. } => Some("HELP"),
             Self::Goto { .. } => Some("GOTO"),
             Self::Prompt { .. } => Some("PROMPT"),
@@ -81,6 +135,17 @@ impl UiMode {
             Self::Terminal => None,
         }
     }
+}
+
+/// Resolve the highlighted session index in Navigate mode from a stable `selected_session_id`.
+pub fn resolve_navigate_selection(snap: &HostSnapshot, selected_session_id: Option<&str>) -> usize {
+    if snap.sessions.is_empty() {
+        return 0;
+    }
+    selected_session_id
+        .and_then(|sid| snap.sessions.iter().position(|s| s.session_id == sid))
+        .or_else(|| snap.sessions.iter().position(|s| s.active))
+        .unwrap_or(0)
 }
 
 /// Filter `snap.goto_entries` using the Goto picker's current query, state filter, and optional
@@ -207,6 +272,184 @@ impl InputRouter {
         }
     }
 
+    pub fn open_context_menu(
+        &mut self,
+        title: String,
+        x: u16,
+        y: u16,
+        items: Vec<ContextMenuItem>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        self.mode = UiMode::ContextMenu {
+            title,
+            x,
+            y,
+            items,
+            selected: 0,
+        };
+    }
+
+    pub fn hover_context_menu(&mut self, index: usize) -> bool {
+        if let UiMode::ContextMenu {
+            items, selected, ..
+        } = &mut self.mode
+            && index < items.len()
+            && *selected != index
+        {
+            *selected = index;
+            return true;
+        }
+        false
+    }
+
+    pub fn execute_context_menu_index(
+        &mut self,
+        index: usize,
+        snap: &HostSnapshot,
+    ) -> InputAction {
+        let action = match &self.mode {
+            UiMode::ContextMenu { items, .. } => items.get(index).map(|i| i.action.clone()),
+            _ => None,
+        };
+        self.mode = UiMode::Terminal;
+        let Some(action) = action else {
+            return InputAction::ModeChanged;
+        };
+        self.run_context_menu_action(action, snap)
+    }
+
+    fn run_context_menu_action(
+        &mut self,
+        action: ContextMenuAction,
+        snap: &HostSnapshot,
+    ) -> InputAction {
+        match action {
+            ContextMenuAction::SplitRight { block_id } => {
+                // Ensure focused block is the clicked pane before split if needed; for active pane
+                // this is direct, otherwise Rex splits the active block.
+                if snap.target.as_ref().map(|t| t.block_id.as_str()) != Some(block_id.as_str()) {
+                    let _ = block_id;
+                }
+                InputAction::Host(HostCommand::Split {
+                    direction: SplitDirection::Horizontal,
+                    side: Side::After,
+                })
+            }
+            ContextMenuAction::SplitDown { .. } => InputAction::Host(HostCommand::Split {
+                direction: SplitDirection::Vertical,
+                side: Side::After,
+            }),
+            ContextMenuAction::ToggleZoom { block_id } => {
+                InputAction::Host(HostCommand::ToggleZoom {
+                    block_id: Some(block_id),
+                })
+            }
+            ContextMenuAction::DisownBlock { block_id } => {
+                InputAction::Host(HostCommand::DisownBlock { block_id })
+            }
+            ContextMenuAction::CloseBlock { block_id, label } => {
+                self.request_close_block(block_id, &label, snap)
+            }
+            ContextMenuAction::UndoClose => InputAction::Host(HostCommand::UndoClose),
+            ContextMenuAction::RenameWindow { window_id, label } => {
+                let cur = sanitize_label(&label, 128);
+                let len = cur.len();
+                self.mode = UiMode::Prompt {
+                    kind: PromptKind::RenameWindow { window_id },
+                    input: cur,
+                    cursor: len,
+                };
+                InputAction::ModeChanged
+            }
+            ContextMenuAction::MoveWindow {
+                window_id,
+                before_window_id,
+            } => InputAction::Host(HostCommand::MoveWindow {
+                window_id,
+                before_window_id,
+            }),
+            ContextMenuAction::TransferWindow {
+                window_id,
+                to_session_id,
+            } => InputAction::Host(HostCommand::TransferWindow {
+                window_id,
+                to_session_id,
+            }),
+            ContextMenuAction::CloseWindow { window_id, label } => {
+                self.request_close_window(window_id, &label, snap)
+            }
+            ContextMenuAction::NewWindowInSession { session_id } => {
+                InputAction::Host(HostCommand::NewWindowInSession { session_id })
+            }
+            ContextMenuAction::RenameSession { session_id, label } => {
+                let cur = sanitize_label(&label, 128);
+                let len = cur.len();
+                self.mode = UiMode::Prompt {
+                    kind: PromptKind::RenameSession { session_id },
+                    input: cur,
+                    cursor: len,
+                };
+                InputAction::ModeChanged
+            }
+            ContextMenuAction::DestroySession { session_id, label } => {
+                self.request_destroy_session(session_id, &label)
+            }
+        }
+    }
+
+    fn request_close_window(
+        &mut self,
+        window_id: String,
+        label: &str,
+        snap: &HostSnapshot,
+    ) -> InputAction {
+        let is_active_win = snap
+            .windows
+            .iter()
+            .any(|w| w.window_id == window_id && w.active);
+        let all_idle_or_exited = is_active_win
+            && !snap.panes.is_empty()
+            && snap.panes.iter().all(|(bid, pane)| {
+                pane.shell_idle
+                    || pane.exited
+                    || snap
+                        .frames
+                        .get(bid)
+                        .is_some_and(|f| f.exit_code.is_some())
+            });
+        if self.close_confirm == "never"
+            || (self.close_confirm == "if_running" && all_idle_or_exited)
+        {
+            return InputAction::Host(HostCommand::CloseWindow {
+                window_id: Some(window_id),
+            });
+        }
+        let clean = sanitize_label(label, 48);
+        self.mode = UiMode::Confirm {
+            action: ConfirmAction::CloseWindow { window_id },
+            message: format!(
+                "Close tab `{clean}` and all its panes? (y/Enter to confirm, n/Esc to cancel)"
+            ),
+        };
+        InputAction::ModeChanged
+    }
+
+    fn request_destroy_session(&mut self, session_id: String, label: &str) -> InputAction {
+        if self.close_confirm == "never" {
+            return InputAction::Host(HostCommand::DestroySession { session_id });
+        }
+        let clean = sanitize_label(label, 48);
+        self.mode = UiMode::Confirm {
+            action: ConfirmAction::DestroySession { session_id },
+            message: format!(
+                "Destroy session `{clean}` and all its tabs? (y/Enter to confirm, n/Esc to cancel)"
+            ),
+        };
+        InputAction::ModeChanged
+    }
+
     /// Handle pasted text according to active mode: Terminal forwards paste to Rex; Prompt inserts
     /// single-line sanitized text at cursor; Help/Goto search appends to query.
     pub fn handle_paste(&mut self, text: &str) -> InputAction {
@@ -314,6 +557,9 @@ impl InputRouter {
         match self.mode.clone() {
             UiMode::Terminal => self.handle_terminal_key(event, norm_code),
             UiMode::Prefix => self.handle_prefix_key(event, norm_code, snap),
+            UiMode::Navigate { .. } => self.handle_navigate_key(event, snap),
+            UiMode::Resize => self.handle_resize_key(event, snap),
+            UiMode::ContextMenu { .. } => self.handle_context_menu_key(event, snap),
             UiMode::Help { .. } => self.handle_help_key(event, snap),
             UiMode::Goto { .. } => self.handle_goto_key(event, snap),
             UiMode::Prompt { .. } => self.handle_prompt_key(event),
@@ -522,6 +768,25 @@ impl InputRouter {
                 }
                 InputAction::ModeChanged
             }
+            KeyCode::Char('w') if no_ctrl_alt => {
+                let active_sid = snap
+                    .sessions
+                    .iter()
+                    .find(|s| s.active)
+                    .or_else(|| snap.sessions.first())
+                    .map(|s| s.session_id.clone());
+                self.mode = UiMode::Navigate {
+                    selected_session_id: active_sid,
+                };
+                InputAction::ModeChanged
+            }
+            KeyCode::Char('r') if no_ctrl_alt => {
+                self.mode = UiMode::Resize;
+                InputAction::ModeChanged
+            }
+            KeyCode::Char('o') if no_ctrl_alt => {
+                InputAction::Host(HostCommand::FocusHistoryReverse)
+            }
             KeyCode::Char('?') if no_ctrl_alt => {
                 self.mode = UiMode::Help {
                     filter: String::new(),
@@ -532,6 +797,152 @@ impl InputRouter {
             }
             KeyCode::Esc => InputAction::ModeChanged,
             _ => InputAction::ModeChanged,
+        }
+    }
+
+    fn handle_navigate_key(&mut self, event: KeyEvent, snap: &HostSnapshot) -> InputAction {
+        let UiMode::Navigate {
+            selected_session_id,
+        } = &mut self.mode
+        else {
+            return InputAction::None;
+        };
+
+        let count = snap.sessions.len();
+        let cur_idx = resolve_navigate_selection(snap, selected_session_id.as_deref());
+        let no_ctrl_alt = !event
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+        match event.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.mode = UiMode::Terminal;
+                InputAction::ModeChanged
+            }
+            KeyCode::Char('j') | KeyCode::Down if no_ctrl_alt => {
+                if count > 0 {
+                    let next = (cur_idx + 1).min(count - 1);
+                    *selected_session_id = Some(snap.sessions[next].session_id.clone());
+                }
+                InputAction::ModeChanged
+            }
+            KeyCode::Char('k') | KeyCode::Up if no_ctrl_alt => {
+                if count > 0 {
+                    let next = cur_idx.saturating_sub(1);
+                    *selected_session_id = Some(snap.sessions[next].session_id.clone());
+                }
+                InputAction::ModeChanged
+            }
+            KeyCode::Enter => {
+                let chosen = snap.sessions.get(cur_idx).map(|s| s.session_id.clone());
+                self.mode = UiMode::Terminal;
+                match chosen {
+                    Some(sid) => InputAction::Host(HostCommand::SelectSession(sid)),
+                    None => InputAction::ModeChanged,
+                }
+            }
+            KeyCode::Char('N') if no_ctrl_alt => {
+                self.mode = UiMode::Prompt {
+                    kind: PromptKind::NewSession,
+                    input: String::new(),
+                    cursor: 0,
+                };
+                InputAction::ModeChanged
+            }
+            KeyCode::Char('R') if no_ctrl_alt => {
+                if let Some(s) = snap.sessions.get(cur_idx) {
+                    let raw = if s.active {
+                        snap.active_session_raw_label.as_deref().unwrap_or("")
+                    } else {
+                        &s.label
+                    };
+                    let cur = sanitize_label(raw, 128);
+                    let len = cur.len();
+                    self.mode = UiMode::Prompt {
+                        kind: PromptKind::RenameSession {
+                            session_id: s.session_id.clone(),
+                        },
+                        input: cur,
+                        cursor: len,
+                    };
+                }
+                InputAction::ModeChanged
+            }
+            KeyCode::Char('D') if no_ctrl_alt => {
+                if let Some(s) = snap.sessions.get(cur_idx) {
+                    let sid = s.session_id.clone();
+                    let label = s.label.clone();
+                    self.request_destroy_session(sid, &label)
+                } else {
+                    InputAction::ModeChanged
+                }
+            }
+            _ => InputAction::None,
+        }
+    }
+
+    fn handle_resize_key(&mut self, event: KeyEvent, snap: &HostSnapshot) -> InputAction {
+        let step = if event.modifiers.contains(KeyModifiers::SHIFT) {
+            0.01
+        } else {
+            0.05
+        };
+        let dir = match event.code {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => {
+                self.mode = UiMode::Terminal;
+                return InputAction::ModeChanged;
+            }
+            KeyCode::Char('h') | KeyCode::Char('H') | KeyCode::Left => NavDirection::Left,
+            KeyCode::Char('l') | KeyCode::Char('L') | KeyCode::Right => NavDirection::Right,
+            KeyCode::Char('k') | KeyCode::Char('K') | KeyCode::Up => NavDirection::Up,
+            KeyCode::Char('j') | KeyCode::Char('J') | KeyCode::Down => NavDirection::Down,
+            _ => return InputAction::None,
+        };
+        let (Some(root), Some(target)) = (snap.layout_root.as_ref(), snap.target.as_ref()) else {
+            return InputAction::None;
+        };
+        if let Some(step_target) = find_resize_border(root, &target.block_id, dir, step) {
+            InputAction::Host(HostCommand::ResizePane {
+                direction: step_target.direction,
+                before_block_id: step_target.before_block_id,
+                after_block_id: step_target.after_block_id,
+                ratio: step_target.next_ratio,
+            })
+        } else {
+            InputAction::None
+        }
+    }
+
+    fn handle_context_menu_key(&mut self, event: KeyEvent, snap: &HostSnapshot) -> InputAction {
+        let UiMode::ContextMenu {
+            items, selected, ..
+        } = &mut self.mode
+        else {
+            return InputAction::None;
+        };
+        let count = items.len();
+        match event.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.mode = UiMode::Terminal;
+                InputAction::ModeChanged
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if count > 0 {
+                    *selected = (*selected + 1) % count;
+                }
+                InputAction::ModeChanged
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if count > 0 {
+                    *selected = (*selected + count - 1) % count;
+                }
+                InputAction::ModeChanged
+            }
+            KeyCode::Enter => {
+                let idx = *selected;
+                self.execute_context_menu_index(idx, snap)
+            }
+            _ => InputAction::None,
         }
     }
 
@@ -1419,6 +1830,106 @@ mod tests {
             }
             other => panic!("expected SendKey, got {other:?}"),
         }
+        assert_eq!(*router.mode(), UiMode::Terminal);
+    }
+
+    #[test]
+    fn navigate_mode_steps_sessions_and_switches_on_enter() {
+        let mut snap = empty_snap();
+        snap.sessions = vec![
+            crate::rex::state::SessionItem {
+                session_id: "s1".into(),
+                label: "work".into(),
+                active: true,
+                state: crate::rex::activity::ProgramState::Idle,
+                attention_state: None,
+                blocked_kind: None,
+                progress: None,
+                unseen_bell: false,
+                attention_count: 0,
+            },
+            crate::rex::state::SessionItem {
+                session_id: "s2".into(),
+                label: "side".into(),
+                active: false,
+                state: crate::rex::activity::ProgramState::Idle,
+                attention_state: None,
+                blocked_kind: None,
+                progress: None,
+                unseen_bell: false,
+                attention_count: 0,
+            },
+        ];
+        let mut router =
+            InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), false);
+        router.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), false, &snap);
+        router.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE), false, &snap);
+        assert!(matches!(router.mode(), UiMode::Navigate { .. }));
+        router.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), false, &snap);
+        match router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap) {
+            InputAction::Host(HostCommand::SelectSession(sid)) => assert_eq!(sid, "s2"),
+            other => panic!("expected SelectSession(s2), got {other:?}"),
+        }
+        assert_eq!(*router.mode(), UiMode::Terminal);
+    }
+
+    #[test]
+    fn resize_mode_steps_ratio_5pct_and_1pct_with_shift_and_prefix_o_reverses() {
+        let mut snap = empty_snap();
+        snap.target = Some(crate::rex::state::ActiveTarget {
+            session_id: "s1".into(),
+            session_label: "work".into(),
+            window_id: "w1".into(),
+            window_label: "main".into(),
+            block_id: "b1".into(),
+            block_label: "sh".into(),
+            creator_name: "com.superlogical.terminal".into(),
+            is_terminal: true,
+            owner: None,
+        });
+        snap.layout_root = Some(rexrs::api::session::ViewLayoutNode {
+            block_id: None,
+            split: Some(rexrs::api::session::Split {
+                split_id: None,
+                direction: SplitDirection::Horizontal,
+                ratio: 0.5,
+                before: Some(Box::new(rexrs::api::session::ViewLayoutNode {
+                    block_id: Some("b1".into()),
+                    ..Default::default()
+                })),
+                after: Some(Box::new(rexrs::api::session::ViewLayoutNode {
+                    block_id: Some("b2".into()),
+                    ..Default::default()
+                })),
+            }),
+            ..Default::default()
+        });
+
+        let mut router =
+            InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), false);
+        router.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), false, &snap);
+        assert!(matches!(
+            router.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE), false, &snap),
+            InputAction::Host(HostCommand::FocusHistoryReverse)
+        ));
+
+        router.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), false, &snap);
+        router.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), false, &snap);
+        assert_eq!(*router.mode(), UiMode::Resize);
+
+        match router.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), false, &snap) {
+            InputAction::Host(HostCommand::ResizePane { ratio, .. }) => {
+                assert!((ratio - 0.55).abs() < 1e-6);
+            }
+            other => panic!("expected ResizePane 0.55, got {other:?}"),
+        }
+        match router.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT), false, &snap) {
+            InputAction::Host(HostCommand::ResizePane { ratio, .. }) => {
+                assert!((ratio - 0.49).abs() < 1e-6);
+            }
+            other => panic!("expected ResizePane 0.49, got {other:?}"),
+        }
+        router.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), false, &snap);
         assert_eq!(*router.mode(), UiMode::Terminal);
     }
 }

@@ -1,5 +1,8 @@
 use crate::{
-    input::keys::{InputAction, InputRouter, UiMode, key_event_to_rex_payload},
+    input::keys::{
+        ContextMenuAction, ContextMenuItem, InputAction, InputRouter, UiMode,
+        key_event_to_rex_payload,
+    },
     rex::host::{HostCommand, HostSnapshot},
     ui::layout::{
         ComputedLayout, DividerSlot, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, pane_cell_at,
@@ -109,6 +112,36 @@ impl MouseController {
                     }
                     _ => {}
                 }
+            } else if matches!(router.mode(), UiMode::ContextMenu { .. }) {
+                match event.kind {
+                    MouseEventKind::Moved => {
+                        if let Some(row_hit) = layout
+                            .context_menu_rows
+                            .iter()
+                            .find(|r| rect_contains(r.rect, col, row))
+                            && router.hover_context_menu(row_hit.index)
+                        {
+                            actions.push(InputAction::ModeChanged);
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let Some(row_hit) = layout
+                            .context_menu_rows
+                            .iter()
+                            .find(|r| rect_contains(r.rect, col, row))
+                        {
+                            actions.push(router.execute_context_menu_index(row_hit.index, snap));
+                        } else {
+                            router.close_overlay();
+                            actions.push(InputAction::ModeChanged);
+                        }
+                    }
+                    MouseEventKind::Down(MouseButton::Right) => {
+                        router.close_overlay();
+                        actions.push(InputAction::ModeChanged);
+                    }
+                    _ => {}
+                }
             }
             return if actions.is_empty() {
                 MouseOutcome::None
@@ -195,6 +228,107 @@ impl MouseController {
             }
         }
 
+        if button == MouseButton::Right {
+            // Right-click on sidebar session row -> Session context menu.
+            if let Some(hit) = layout
+                .sidebar_rows
+                .iter()
+                .find(|r| rect_contains(r.rect, col, row))
+            {
+                let label = snap
+                    .sessions
+                    .iter()
+                    .find(|s| s.session_id == hit.session_id)
+                    .map(|s| s.label.clone())
+                    .unwrap_or_else(|| hit.session_id.clone());
+                let items = vec![
+                    ContextMenuItem {
+                        label: "New tab".into(),
+                        action: ContextMenuAction::NewWindowInSession {
+                            session_id: hit.session_id.clone(),
+                        },
+                    },
+                    ContextMenuItem {
+                        label: "Rename session".into(),
+                        action: ContextMenuAction::RenameSession {
+                            session_id: hit.session_id.clone(),
+                            label: label.clone(),
+                        },
+                    },
+                    ContextMenuItem {
+                        label: "Destroy session".into(),
+                        action: ContextMenuAction::DestroySession {
+                            session_id: hit.session_id.clone(),
+                            label,
+                        },
+                    },
+                ];
+                router.open_context_menu("Session".into(), col, row, items);
+                return MouseOutcome::Actions(vec![InputAction::ModeChanged]);
+            }
+
+            // Right-click on top tab pill -> Tab context menu.
+            if let Some(tab_hit) = layout.tabs.iter().find(|t| rect_contains(t.rect, col, row)) {
+                let win_pos = snap
+                    .windows
+                    .iter()
+                    .position(|w| w.window_id == tab_hit.window_id);
+                let label = win_pos
+                    .and_then(|i| snap.windows.get(i))
+                    .map(|w| w.label.clone())
+                    .unwrap_or_else(|| tab_hit.window_id.clone());
+                let mut items = vec![ContextMenuItem {
+                    label: "Rename tab".into(),
+                    action: ContextMenuAction::RenameWindow {
+                        window_id: tab_hit.window_id.clone(),
+                        label: label.clone(),
+                    },
+                }];
+                if let Some(pos) = win_pos {
+                    if pos > 0 {
+                        items.push(ContextMenuItem {
+                            label: "Move left".into(),
+                            action: ContextMenuAction::MoveWindow {
+                                window_id: tab_hit.window_id.clone(),
+                                before_window_id: Some(snap.windows[pos - 1].window_id.clone()),
+                            },
+                        });
+                    }
+                    if pos + 1 < snap.windows.len() {
+                        let before_after = snap
+                            .windows
+                            .get(pos + 2)
+                            .map(|w| w.window_id.clone());
+                        items.push(ContextMenuItem {
+                            label: "Move right".into(),
+                            action: ContextMenuAction::MoveWindow {
+                                window_id: tab_hit.window_id.clone(),
+                                before_window_id: before_after,
+                            },
+                        });
+                    }
+                }
+                for other in snap.sessions.iter().filter(|s| !s.active).take(4) {
+                    items.push(ContextMenuItem {
+                        label: format!("Transfer -> {}", other.label),
+                        action: ContextMenuAction::TransferWindow {
+                            window_id: tab_hit.window_id.clone(),
+                            to_session_id: other.session_id.clone(),
+                        },
+                    });
+                }
+                items.push(ContextMenuItem {
+                    label: "Close tab".into(),
+                    action: ContextMenuAction::CloseWindow {
+                        window_id: tab_hit.window_id.clone(),
+                        label,
+                    },
+                });
+                router.open_context_menu("Tab".into(), col, row, items);
+                return MouseOutcome::Actions(vec![InputAction::ModeChanged]);
+            }
+        }
+
         // 5. Pane header or pane content hit.
         let Some(pane) = layout.pane_at(col, row) else {
             return MouseOutcome::None;
@@ -247,6 +381,59 @@ impl MouseController {
                 payload: mouse_wire_payload("press", Some(btn_name), x, y, mods),
                 claim_focus: button == MouseButton::Left,
             })]);
+        }
+
+        if button == MouseButton::Right {
+            let pane_info = snap.panes.get(&pane.block_id);
+            let label = pane_info
+                .map(|p| p.label.clone())
+                .unwrap_or_else(|| "pane".into());
+            let is_zoomed = snap.zoomed_block_id.as_deref() == Some(pane.block_id.as_str());
+            let items = vec![
+                ContextMenuItem {
+                    label: "Split right".into(),
+                    action: ContextMenuAction::SplitRight {
+                        block_id: pane.block_id.clone(),
+                    },
+                },
+                ContextMenuItem {
+                    label: "Split below".into(),
+                    action: ContextMenuAction::SplitDown {
+                        block_id: pane.block_id.clone(),
+                    },
+                },
+                ContextMenuItem {
+                    label: if is_zoomed { "Unzoom pane" } else { "Zoom pane" }.into(),
+                    action: ContextMenuAction::ToggleZoom {
+                        block_id: pane.block_id.clone(),
+                    },
+                },
+                ContextMenuItem {
+                    label: "Disown pane".into(),
+                    action: ContextMenuAction::DisownBlock {
+                        block_id: pane.block_id.clone(),
+                    },
+                },
+                ContextMenuItem {
+                    label: "Close pane".into(),
+                    action: ContextMenuAction::CloseBlock {
+                        block_id: pane.block_id.clone(),
+                        label,
+                    },
+                },
+                ContextMenuItem {
+                    label: "Undo close".into(),
+                    action: ContextMenuAction::UndoClose,
+                },
+            ];
+            router.open_context_menu("Pane".into(), col, row, items);
+            return MouseOutcome::Actions(vec![
+                InputAction::Host(HostCommand::FocusBlock {
+                    block_id: pane.block_id.clone(),
+                    take_ownership: false,
+                }),
+                InputAction::ModeChanged,
+            ]);
         }
 
         if button == MouseButton::Left {

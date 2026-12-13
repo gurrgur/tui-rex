@@ -18,11 +18,12 @@ use rexrs::api::{
     block::Close as BlockClose,
     client::{Keymap, Reply, ReplyError, UndoClose},
     data::Connect as DataConnect,
+    focus_history::Reverse as FocusHistoryReverseReq,
     session::{
         Attach, Bootstrap, BootstrapDataTicket, CloseWindow, Create, CreateInitialWindow,
-        DescribeBlock, Destroy, FocusBlock, List as SessionList, NewSplit, NewWindow, OwnBlock,
-        ResizePane, SetLabel, SetWindowLabel, SwapBlocks, View as SessionView, ViewLayoutNode,
-        ZoomBlock,
+        DescribeBlock, Destroy, DisownBlock, FocusBlock, List as SessionList, MoveWindow, NewSplit,
+        NewWindow, OwnBlock, ResizePane, SetLabel, SetWindowLabel, SwapBlocks, TransferWindow,
+        View as SessionView, ViewLayoutNode, ZoomBlock,
     },
     terminal::{
         Process as TerminalProcess, ProgramStatus as TerminalProgramStatus, Pwd as TerminalPwd,
@@ -178,8 +179,21 @@ pub enum HostCommand {
     JumpNextAttention,
     /// Trigger lazy full hydration (`process`/`title`/`pwd`) for background sessions when Goto opens.
     HydrateAllForGoto,
+    /// Step backward through Rex server focus history (`prefix+o`, API >= 19).
+    FocusHistoryReverse,
     /// Layout & resource mutations.
     NewWindow,
+    NewWindowInSession {
+        session_id: String,
+    },
+    MoveWindow {
+        window_id: String,
+        before_window_id: Option<String>,
+    },
+    TransferWindow {
+        window_id: String,
+        to_session_id: String,
+    },
     CloseWindow {
         window_id: Option<String>,
     },
@@ -196,6 +210,9 @@ pub enum HostCommand {
     },
     ToggleZoom {
         block_id: Option<String>,
+    },
+    DisownBlock {
+        block_id: String,
     },
     CloseBlock {
         block_id: Option<String>,
@@ -696,6 +713,7 @@ async fn run_connected_session(
         }
     }
     let mut bg_hydrate_at: Option<Instant> = Some(Instant::now());
+    let mut focus_history_cursor: Option<u64> = None;
 
     loop {
         let stall_sleep = async {
@@ -849,6 +867,24 @@ async fn run_connected_session(
                     let _ = tokio::time::timeout(Duration::from_millis(500), client.close()).await;
                     return true;
                 };
+                if matches!(
+                    cmd,
+                    HostCommand::SelectSession(_)
+                        | HostCommand::SelectWindow(_)
+                        | HostCommand::SelectWindowIndex(_)
+                        | HostCommand::NextWindow
+                        | HostCommand::PrevWindow
+                        | HostCommand::LastWindow
+                        | HostCommand::FocusBlock { .. }
+                        | HostCommand::JumpTo { .. }
+                        | HostCommand::JumpNextAttention
+                        | HostCommand::NewWindow
+                        | HostCommand::NewWindowInSession { .. }
+                        | HostCommand::Split { .. }
+                        | HostCommand::CreateSession { .. }
+                ) {
+                    focus_history_cursor = None;
+                }
                 match cmd {
                     HostCommand::Shutdown => {
                         stop_all_streams(&mut active_streams);
@@ -1227,6 +1263,52 @@ async fn run_connected_session(
                         }
                         bg_hydrate_at = Some(Instant::now());
                     }
+                    HostCommand::FocusHistoryReverse => {
+                        if api_revision < 19 {
+                            set_notice(&mut notice, "Focus history requires Rex API >= 19");
+                        } else {
+                            let mut req = FocusHistoryReverseReq::new();
+                            if let Some(cur) = focus_history_cursor {
+                                req = req.cursor(cur);
+                            }
+                            match call_timed(&mut client, req).await {
+                                Ok(resp) if resp.reversed => {
+                                    focus_history_cursor = resp.cursor;
+                                    if let (Some(sid), Some(wid), Some(bid)) =
+                                        (resp.session_id, resp.window_id, resp.block_id)
+                                    {
+                                        if let Err(msg) = jump_to_target(
+                                            config,
+                                            &mut client,
+                                            &mut state,
+                                            &sid,
+                                            &wid,
+                                            &bid,
+                                            &mut bootstrap_tickets,
+                                            &mut active_streams,
+                                            &mut stream_errors,
+                                            &mut last_sent_resize,
+                                            &stream_sig_tx,
+                                        )
+                                        .await
+                                        {
+                                            set_notice(&mut notice, msg);
+                                        }
+                                        bg_hydrate_at.get_or_insert_with(Instant::now);
+                                        pending_resize_at = Some(Instant::now());
+                                    }
+                                }
+                                Ok(_) => {
+                                    focus_history_cursor = None;
+                                    set_notice(&mut notice, "Beginning of focus history");
+                                }
+                                Err(err) => {
+                                    focus_history_cursor = None;
+                                    set_notice(&mut notice, format!("Focus history failed: {err:#}"));
+                                }
+                            }
+                        }
+                    }
                     HostCommand::NewWindow => {
                         if let Some(sid) = state.active_session_id.clone() {
                             let mut req = NewWindow::new(&sid);
@@ -1253,6 +1335,143 @@ async fn run_connected_session(
                                     pending_resize_at = Some(Instant::now());
                                 }
                                 Err(err) => set_notice(&mut notice, format!("New tab failed: {err:#}")),
+                            }
+                        }
+                    }
+                    HostCommand::NewWindowInSession { session_id } => {
+                        if !state.attached_sessions.contains(&session_id)
+                            && let Ok(reply) =
+                                call_with_seq_timed(&mut client, Attach::new(&session_id)).await
+                        {
+                            state.attached_sessions.insert(session_id.clone());
+                            state.apply_view(&session_id, reply.value.view, reply.seq);
+                        }
+                        let mut req = NewWindow::new(&session_id);
+                        req.layout = Some(Layout::shell());
+                        req.focus = Some(true);
+                        match call_timed(&mut client, req).await {
+                            Ok(resp) => {
+                                if let Ok(view_reply) = call_with_seq_timed(
+                                    &mut client,
+                                    SessionView::new(&session_id),
+                                )
+                                .await
+                                {
+                                    state.apply_view(&session_id, view_reply.value, view_reply.seq);
+                                }
+                                state.active_session_id = Some(session_id);
+                                if let Some(wid) = resp.window_id {
+                                    state.select_local_window(wid);
+                                } else {
+                                    state.reconcile_selection();
+                                }
+                                last_sent_resize.clear();
+                                sync_active_window_resources(
+                                    config,
+                                    &mut client,
+                                    &mut state,
+                                    &mut bootstrap_tickets,
+                                    &mut active_streams,
+                                    &mut stream_errors,
+                                    &stream_sig_tx,
+                                )
+                                .await;
+                                pending_resize_at = Some(Instant::now());
+                            }
+                            Err(err) => set_notice(&mut notice, format!("New tab failed: {err:#}")),
+                        }
+                    }
+                    HostCommand::MoveWindow {
+                        window_id,
+                        before_window_id,
+                    } => {
+                        if let Some(sid) = state.active_session_id.clone() {
+                            let mut req = MoveWindow::new(&sid, &window_id);
+                            if let Some(before) = before_window_id {
+                                req = req.before_window_id(before);
+                            }
+                            match call_timed(&mut client, req).await {
+                                Ok(_) => {
+                                    if let Ok(view_reply) =
+                                        call_with_seq_timed(&mut client, SessionView::new(&sid))
+                                            .await
+                                    {
+                                        state.apply_view(&sid, view_reply.value, view_reply.seq);
+                                    }
+                                }
+                                Err(err) => {
+                                    set_notice(&mut notice, format!("Move tab failed: {err:#}"));
+                                }
+                            }
+                        }
+                    }
+                    HostCommand::TransferWindow {
+                        window_id,
+                        to_session_id,
+                    } => {
+                        if let Some(sid) = state.active_session_id.clone()
+                            && sid != to_session_id
+                        {
+                            if !state.attached_sessions.contains(&to_session_id)
+                                && let Ok(reply) = call_with_seq_timed(
+                                    &mut client,
+                                    Attach::new(&to_session_id),
+                                )
+                                .await
+                            {
+                                state.attached_sessions.insert(to_session_id.clone());
+                                state.apply_view(&to_session_id, reply.value.view, reply.seq);
+                            }
+                            let req = TransferWindow::new(&sid, &window_id, &to_session_id)
+                                .focus(true);
+                            match call_timed(&mut client, req).await {
+                                Ok(_) => {
+                                    if let Ok(v1) =
+                                        call_with_seq_timed(&mut client, SessionView::new(&sid))
+                                            .await
+                                    {
+                                        state.apply_view(&sid, v1.value, v1.seq);
+                                    }
+                                    if let Ok(v2) = call_with_seq_timed(
+                                        &mut client,
+                                        SessionView::new(&to_session_id),
+                                    )
+                                    .await
+                                    {
+                                        state.apply_view(&to_session_id, v2.value, v2.seq);
+                                    }
+                                    state.active_session_id = Some(to_session_id);
+                                    state.select_local_window(window_id);
+                                    last_sent_resize.clear();
+                                    sync_active_window_resources(
+                                        config,
+                                        &mut client,
+                                        &mut state,
+                                        &mut bootstrap_tickets,
+                                        &mut active_streams,
+                                        &mut stream_errors,
+                                        &stream_sig_tx,
+                                    )
+                                    .await;
+                                    pending_resize_at = Some(Instant::now());
+                                }
+                                Err(err) => {
+                                    set_notice(&mut notice, format!("Transfer tab failed: {err:#}"));
+                                }
+                            }
+                        }
+                    }
+                    HostCommand::DisownBlock { block_id } => {
+                        if let Some(sid) = state.active_session_id.clone() {
+                            let req = DisownBlock::new(&sid).block_ids([Some(block_id.clone())]);
+                            match call_timed(&mut client, req).await {
+                                Ok(_) => {
+                                    last_sent_resize.remove(&block_id);
+                                    set_notice(&mut notice, "Disowned pane");
+                                }
+                                Err(err) => {
+                                    set_notice(&mut notice, format!("Disown failed: {err:#}"));
+                                }
                             }
                         }
                     }

@@ -33,6 +33,7 @@ pub fn draw_sidebar(
     snap: &HostSnapshot,
     layout: &mut ComputedLayout,
     prefix_label: &str,
+    navigate_selected: Option<&str>,
 ) {
     let Some(area) = layout.sidebar_rect else {
         return;
@@ -49,16 +50,19 @@ pub fn draw_sidebar(
         }
     }
 
-    let header_text = sanitize_label(
-        &format!(" Sessions ({prefix_label} b)"),
-        usize::from(area.width),
-    );
+    let in_nav = navigate_selected.is_some();
+    let header_raw = if in_nav {
+        " Sessions [NAV]".to_owned()
+    } else {
+        format!(" Sessions ({prefix_label} b)")
+    };
+    let header_text = sanitize_label(&header_raw, usize::from(area.width));
     buf.set_string(
         area.x,
         area.y,
         &header_text,
         Style::default()
-            .fg(Color::Cyan)
+            .fg(if in_nav { Color::Yellow } else { Color::Cyan })
             .add_modifier(Modifier::BOLD),
     );
 
@@ -70,8 +74,16 @@ pub fn draw_sidebar(
         });
 
         let (glyph, glyph_color) = state_badge(s.state, s.unseen_bell);
-        let row_bg = if s.active { Color::Cyan } else { Color::Reset };
-        let base_style = if s.active {
+        let is_nav_sel = navigate_selected == Some(s.session_id.as_str());
+        let row_bg = if is_nav_sel {
+            Color::Yellow
+        } else if s.active {
+            Color::Cyan
+        } else {
+            Color::Reset
+        };
+        let highlighted = is_nav_sel || s.active;
+        let base_style = if highlighted {
             Style::default()
                 .fg(Color::Black)
                 .bg(row_bg)
@@ -106,7 +118,7 @@ pub fn draw_sidebar(
             badge_text.len()
         };
 
-        let glyph_style = if s.active {
+        let glyph_style = if highlighted {
             base_style
         } else {
             Style::default()
@@ -123,7 +135,7 @@ pub fn draw_sidebar(
 
         if badge_cols > 0 {
             let bx = area.x + area.width - (badge_cols as u16) - 1;
-            let badge_style = if s.active {
+            let badge_style = if highlighted {
                 base_style
             } else {
                 Style::default().fg(glyph_color)

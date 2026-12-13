@@ -73,6 +73,12 @@ pub struct GotoRowSlot {
     pub rect: Rect,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContextMenuRowSlot {
+    pub index: usize,
+    pub rect: Rect,
+}
+
 /// Complete, shared screen geometry consumed by BOTH rendering (`ui/`) and mouse hit-testing
 /// (`input/mouse.rs`), guaranteeing pixel/cell-exact agreement between visuals and clicks.
 #[derive(Clone, Debug, Default)]
@@ -89,6 +95,8 @@ pub struct ComputedLayout {
     pub tabs: Vec<TabSlot>,
     pub sidebar_rows: Vec<SidebarRowSlot>,
     pub goto_rows: Vec<GotoRowSlot>,
+    pub context_menu_rect: Option<Rect>,
+    pub context_menu_rows: Vec<ContextMenuRowSlot>,
 }
 
 impl ComputedLayout {
@@ -465,6 +473,81 @@ fn ranges_overlap(a0: u16, a1: u16, b0: u16, b1: u16) -> bool {
     a0 < b1 && b0 < a1
 }
 
+/// Target border resolved for keyboard Resize mode (`prefix+r`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResizeStepTarget {
+    pub direction: SplitDirection,
+    pub before_block_id: String,
+    pub after_block_id: String,
+    pub next_ratio: f64,
+}
+
+/// Resolve the deepest split ancestor of `block_id` along `dir`'s axis and step its divider in
+/// `dir` by `step` (`0.05` default, `0.01` with Shift), clamped to `[0.05, 0.95]`.
+pub fn find_resize_border(
+    root: &ViewLayoutNode,
+    block_id: &str,
+    dir: NavDirection,
+    step: f64,
+) -> Option<ResizeStepTarget> {
+    let want_vertical = matches!(dir, NavDirection::Up | NavDirection::Down);
+    let delta = match dir {
+        NavDirection::Left | NavDirection::Up => -step.abs(),
+        NavDirection::Right | NavDirection::Down => step.abs(),
+    };
+    let mut deepest: Option<ResizeStepTarget> = None;
+    find_resize_border_rec(root, block_id, want_vertical, delta, &mut deepest);
+    deepest
+}
+
+fn find_resize_border_rec(
+    node: &ViewLayoutNode,
+    block_id: &str,
+    want_vertical: bool,
+    delta: f64,
+    deepest: &mut Option<ResizeStepTarget>,
+) -> bool {
+    if node.block_id.as_deref() == Some(block_id) {
+        return true;
+    }
+    let Some(ref split) = node.split else {
+        return false;
+    };
+    let in_before = split
+        .before
+        .as_deref()
+        .is_some_and(|b| find_resize_border_rec(b, block_id, want_vertical, delta, deepest));
+    let in_after = !in_before
+        && split
+            .after
+            .as_deref()
+            .is_some_and(|a| find_resize_border_rec(a, block_id, want_vertical, delta, deepest));
+    if !in_before && !in_after {
+        return false;
+    }
+    // Only record if no deeper matching split was already found in the subtree.
+    if deepest.is_none() {
+        let is_vertical = matches!(split.direction, SplitDirection::Vertical);
+        if is_vertical == want_vertical
+            && let (Some(before), Some(after)) = (split.before.as_deref(), split.after.as_deref())
+            && let (Some(before_id), Some(after_id)) = (last_block_id(before), first_block_id(after))
+        {
+            let next_ratio = (split.ratio + delta).clamp(0.05, 0.95);
+            *deepest = Some(ResizeStepTarget {
+                direction: if is_vertical {
+                    SplitDirection::Vertical
+                } else {
+                    SplitDirection::Horizontal
+                },
+                before_block_id: before_id,
+                after_block_id: after_id,
+                next_ratio,
+            });
+        }
+    }
+    true
+}
+
 /// Choose the top source row of a cropped pane viewport so the visible cursor stays inside the
 /// viewport near the bottom rather than pinned to row 0.
 pub fn crop_row_start(frame: &Frame, vis_rows: usize) -> usize {
@@ -623,6 +706,32 @@ mod tests {
         assert_eq!(zoomed.panes[0].block_id, "b2");
         assert!(zoomed.dividers.is_empty());
         assert!(zoomed.panes[0].header_rect.is_some());
+    }
+
+    #[test]
+    fn find_resize_border_resolves_deepest_matching_axis_and_clamps() {
+        let tree = split_node(
+            SplitDirection::Horizontal,
+            0.5,
+            leaf("b1"),
+            split_node(SplitDirection::Vertical, 0.4, leaf("b2"), leaf("b3")),
+        );
+        // Horizontal step from b2 adjusts the outer horizontal split (b1 | b2/b3).
+        let h = find_resize_border(&tree, "b2", NavDirection::Right, 0.05).unwrap();
+        assert_eq!(h.direction, SplitDirection::Horizontal);
+        assert_eq!(h.before_block_id, "b1");
+        assert_eq!(h.after_block_id, "b2");
+        assert!((h.next_ratio - 0.55).abs() < 1e-6);
+
+        // Vertical step from b3 adjusts the inner vertical split (b2 / b3).
+        let v = find_resize_border(&tree, "b3", NavDirection::Up, 0.01).unwrap();
+        assert_eq!(v.direction, SplitDirection::Vertical);
+        assert_eq!(v.before_block_id, "b2");
+        assert_eq!(v.after_block_id, "b3");
+        assert!((v.next_ratio - 0.39).abs() < 1e-6);
+
+        // b1 has no vertical split ancestor.
+        assert!(find_resize_border(&tree, "b1", NavDirection::Down, 0.05).is_none());
     }
 
     #[test]

@@ -295,6 +295,12 @@ fn dispatch_action(
     mailbox: &RenderMailbox,
     snap: &HostSnapshot,
 ) -> bool {
+    if matches!(router.mode(), rtui::input::keys::UiMode::Navigate { .. })
+        && !chrome.sidebar_visible
+    {
+        chrome.sidebar_visible = true;
+        mailbox.set_chrome(*chrome);
+    }
     mailbox.set_mode(router.mode().clone());
     match action {
         InputAction::None | InputAction::ModeChanged => {}
