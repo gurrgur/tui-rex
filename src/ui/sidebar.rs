@@ -14,15 +14,15 @@ use ratatui::{
     style::{Color, Modifier, Style},
 };
 
-/// Return `(glyph, color)` for a rolled-up agent/program state.
+/// Return unambiguous width-1 `(glyph, color)` for a rolled-up agent/program state.
 pub fn state_badge(state: ProgramState, unseen_bell: bool) -> (&'static str, Color) {
     match state {
         ProgramState::Blocked => ("!", Color::Yellow),
-        ProgramState::Error => ("✖", Color::Red),
-        ProgramState::Working => ("◐", Color::Cyan),
-        ProgramState::Done => ("✓", Color::Green),
-        ProgramState::Idle if unseen_bell => ("♪", Color::Yellow),
-        ProgramState::Idle => ("·", Color::DarkGray),
+        ProgramState::Error => ("x", Color::Red),
+        ProgramState::Working => ("*", Color::Cyan),
+        ProgramState::Done => ("+", Color::Green),
+        ProgramState::Idle if unseen_bell => ("~", Color::Yellow),
+        ProgramState::Idle => (".", Color::DarkGray),
     }
 }
 
@@ -85,9 +85,14 @@ pub fn draw_sidebar(
             }
         }
 
-        // Right-aligned status word or attention count (`blocked`, `working`, `done`, or `2!`).
+        // Pair attention counts strictly with the highest *attention* state (never "2 working" or "2 ").
         let badge_text = if s.attention_count > 1 {
-            format!("{} {}", s.attention_count, s.state.short_word())
+            let word = s
+                .attention_state
+                .map(ProgramState::short_word)
+                .filter(|w| !w.is_empty())
+                .unwrap_or("bell");
+            format!("{} {word}", s.attention_count)
         } else if !s.state.short_word().is_empty() {
             s.state.short_word().to_owned()
         } else if s.unseen_bell {
@@ -95,10 +100,10 @@ pub fn draw_sidebar(
         } else {
             String::new()
         };
-        let badge_w = if badge_text.is_empty() || area.width < 18 {
+        let badge_cols = if badge_text.is_empty() || area.width < 18 {
             0
         } else {
-            badge_text.len() + 1
+            badge_text.len()
         };
 
         let glyph_style = if s.active {
@@ -110,12 +115,14 @@ pub fn draw_sidebar(
         };
         buf.set_string(area.x + 1, row_y, glyph, glyph_style);
 
-        let max_label_cols = usize::from(area.width).saturating_sub(3 + badge_w);
+        // Leave a 1-col gap BEFORE the right-aligned badge (and 1-col trailing margin).
+        let reserved = if badge_cols > 0 { badge_cols + 2 } else { 0 };
+        let max_label_cols = usize::from(area.width).saturating_sub(3 + reserved);
         let label = sanitize_label(&s.label, max_label_cols);
         buf.set_string(area.x + 3, row_y, &label, base_style);
 
-        if badge_w > 0 {
-            let bx = area.x + area.width - badge_w as u16;
+        if badge_cols > 0 {
+            let bx = area.x + area.width - (badge_cols as u16) - 1;
             let badge_style = if s.active {
                 base_style
             } else {

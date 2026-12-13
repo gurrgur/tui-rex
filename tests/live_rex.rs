@@ -8,10 +8,21 @@ use rtui::{
     rex::{
         activity::{BlockedKind, ProgramState, TerminalProgress},
         host::{ConnectionStatus, HostCommand, HostConfig, HostHandle},
-        transport::{connect_control, default_local_endpoint, default_socket_path},
+        transport::{ControlClient, connect_control, default_local_endpoint, default_socket_path},
     },
 };
 use std::time::{Duration, Instant};
+
+async fn attach_and_destroy(mut admin: ControlClient, session_id: &str) -> Result<(), String> {
+    let _ = admin.call(Attach::new(session_id)).await;
+    let res = admin
+        .call(Destroy::new(session_id))
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("destroy temp rex session {session_id}: {e:#}"));
+    let _ = admin.close().await;
+    res
+}
 
 /// End-to-end Milestone 1 verification against the locally running Rex server:
 /// creates a temporary session with an initial shell window, attaches `HostHandle`, sends a
@@ -38,19 +49,10 @@ async fn live_rex_vertical_slice_roundtrip() {
     create.initial_windows = vec![CreateInitialWindow::new().layout(Layout::shell())];
     let created = admin.call(create).await.expect("create temp rex session");
     let session_id = created.session_id;
-    admin
-        .call(Attach::new(&session_id))
-        .await
-        .expect("attach admin for cleanup");
 
     let result = run_roundtrip(&endpoint, &session_id).await;
-
-    admin
-        .call(Destroy::new(&session_id))
-        .await
-        .expect("destroy temp rex session");
-    let _ = admin.close().await;
-
+    let cleanup = attach_and_destroy(admin, &session_id).await;
+    cleanup.unwrap();
     result.unwrap();
 }
 
@@ -181,18 +183,10 @@ async fn live_rex_multipane_split_zoom_and_tabs() {
     create.initial_windows = vec![CreateInitialWindow::new().layout(Layout::shell())];
     let created = admin.call(create).await.expect("create m2 test session");
     let session_id = created.session_id;
-    admin
-        .call(Attach::new(&session_id))
-        .await
-        .expect("attach admin for cleanup");
 
     let res = run_m2_flow(&endpoint, &session_id).await;
-
-    admin
-        .call(Destroy::new(&session_id))
-        .await
-        .expect("destroy m2 test session");
-    let _ = admin.close().await;
+    let cleanup = attach_and_destroy(admin, &session_id).await;
+    cleanup.unwrap();
     res.unwrap();
 }
 
@@ -354,10 +348,9 @@ async fn run_m2_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Live Milestone 3 test: emits OSC 7501 `program_status` (`blocked: permission` -> `done`) and
-/// OSC 9;4 progress in an unfocused tab on local Rex, verifies live rollup to `WindowTab`,
-/// `SessionItem`, and `goto_entries`, then verifies `JumpNextAttention` jumps to it and clears
-/// unseen `Done` locally.
+/// Live Milestone 3 test: emits OSC 7501 `program_status` (`blocked: permission`) and OSC 9;4
+/// progress on local Rex, switches to another tab, verifies live rollup to `WindowTab`,
+/// `SessionItem`, and `goto_entries`, then verifies `JumpNextAttention` jumps back to it.
 #[tokio::test]
 async fn live_rex_osc7501_activity_rollup_and_attention_jump() {
     let sock = default_socket_path();
@@ -377,18 +370,10 @@ async fn live_rex_osc7501_activity_rollup_and_attention_jump() {
     ];
     let created = admin.call(create).await.expect("create m3 test session");
     let session_id = created.session_id;
-    admin
-        .call(Attach::new(&session_id))
-        .await
-        .expect("attach admin for cleanup");
 
     let res = run_m3_flow(&endpoint, &session_id).await;
-
-    admin
-        .call(Destroy::new(&session_id))
-        .await
-        .expect("destroy m3 test session");
-    let _ = admin.close().await;
+    let cleanup = attach_and_destroy(admin, &session_id).await;
+    cleanup.unwrap();
     res.unwrap();
 }
 
@@ -465,7 +450,8 @@ async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         ));
     }
 
-    // Switch to the other tab, then press `JumpNextAttention` (`prefix+a`) -> must jump back!
+    // Switch to the other tab, verify SessionItem + goto_entries show Blocked rollup, then press
+    // `JumpNextAttention` (`prefix+a`) -> must jump back!
     host.send(HostCommand::NextWindow);
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -478,6 +464,28 @@ async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
             break;
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    let bg_snap = host.latest();
+    let tab_blocked = bg_snap
+        .windows
+        .iter()
+        .any(|w| !w.active && w.state == ProgramState::Blocked);
+    let sess_blocked = bg_snap
+        .sessions
+        .iter()
+        .find(|s| s.session_id == session_id)
+        .is_some_and(|s| s.state == ProgramState::Blocked && s.attention_count >= 1);
+    let goto_blocked = bg_snap
+        .goto_entries
+        .iter()
+        .find(|e| e.block_id == bg_block_id)
+        .is_some_and(|e| e.state == ProgramState::Blocked);
+    if !tab_blocked || !sess_blocked || !goto_blocked {
+        host.shutdown();
+        return Err(format!(
+            "expected WindowTab, SessionItem & goto_entries Blocked rollup (tab={tab_blocked}, sess={sess_blocked}, goto={goto_blocked})"
+        ));
     }
 
     host.send(HostCommand::JumpNextAttention);

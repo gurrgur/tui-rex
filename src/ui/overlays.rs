@@ -1,5 +1,5 @@
 use crate::{
-    input::keys::{UiMode, filtered_goto_entries},
+    input::keys::{UiMode, filtered_goto_entries, resolve_goto_selection},
     rex::{
         activity::{GotoFilter, ProgramState},
         host::HostSnapshot,
@@ -80,8 +80,7 @@ pub fn draw_overlay(
             searching,
             filter,
             session_filter,
-            selected,
-            ..
+            selected_block_id,
         } => {
             draw_goto_overlay(
                 f,
@@ -90,7 +89,7 @@ pub fn draw_overlay(
                 *searching,
                 *filter,
                 session_filter.as_deref(),
-                *selected,
+                selected_block_id.as_deref(),
                 snap,
                 layout,
             );
@@ -131,7 +130,7 @@ fn draw_goto_overlay(
     searching: bool,
     filter: GotoFilter,
     session_filter: Option<&str>,
-    selected: usize,
+    selected_block_id: Option<&str>,
     snap: &HostSnapshot,
     layout: &mut ComputedLayout,
 ) {
@@ -152,11 +151,7 @@ fn draw_goto_overlay(
     }
 
     let entries = filtered_goto_entries(snap, query, filter, session_filter);
-    let clamped_sel = if entries.is_empty() {
-        0
-    } else {
-        selected.min(entries.len() - 1)
-    };
+    let clamped_sel = resolve_goto_selection(&entries, selected_block_id);
 
     let buf = f.buffer_mut();
     let iw = usize::from(inner.width);

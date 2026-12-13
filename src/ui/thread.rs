@@ -383,15 +383,38 @@ impl RenderThread {
                                 let _ = terminal.hide_cursor();
                             }
                             let _ = terminal.backend_mut().write_all(ESU);
-                            // Forward sanitized desktop notifications via outer OSC 9 (BEL/ESC/C0/C1 stripped).
-                            if forward_notifications
-                                && let Some((seq, ref body)) = snap.last_notification
-                                && seq > last_notified_seq
-                            {
-                                last_notified_seq = seq;
-                                let safe = sanitize_label(body, 200);
-                                if !safe.is_empty() {
-                                    let _ = write!(terminal.backend_mut(), "\x1b]9;{safe}\x07");
+                            // Forward sanitized desktop notifications via outer OSC 9:
+                            // - Flush every queued notification with `seq > last_notified_seq`
+                            //   that is still fresh (< 10 s, avoiding stale replays after SIGCONT).
+                            // - Prefix non-digit when body starts with ASCII digit so ConEmu/WT/
+                            //   Ghostty cannot misinterpret it as an OSC 9 subcommand (9;4 / 9;9).
+                            // - Wrap in tmux DCS passthrough when `$TMUX` is set.
+                            if forward_notifications {
+                                let in_tmux = std::env::var_os("TMUX")
+                                    .is_some_and(|v| !v.is_empty());
+                                let now = std::time::Instant::now();
+                                for (seq, body, received_at) in &snap.recent_notifications {
+                                    if *seq <= last_notified_seq {
+                                        continue;
+                                    }
+                                    last_notified_seq = *seq;
+                                    if now.saturating_duration_since(*received_at)
+                                        > std::time::Duration::from_secs(10)
+                                    {
+                                        continue;
+                                    }
+                                    let safe = format_osc9_payload(body);
+                                    if safe.is_empty() {
+                                        continue;
+                                    }
+                                    if in_tmux {
+                                        let _ = write!(
+                                            terminal.backend_mut(),
+                                            "\x1bPtmux;\x1b\x1b]9;{safe}\x07\x1b\\"
+                                        );
+                                    } else {
+                                        let _ = write!(terminal.backend_mut(), "\x1b]9;{safe}\x07");
+                                    }
                                 }
                             }
                             let _ = terminal.backend_mut().flush();
@@ -441,6 +464,18 @@ impl RenderThread {
 impl Drop for RenderThread {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+fn format_osc9_payload(raw: &str) -> String {
+    let safe = sanitize_label(raw, 200);
+    if safe.is_empty() {
+        return safe;
+    }
+    if safe.as_bytes()[0].is_ascii_digit() {
+        format!("rtui: {safe}")
+    } else {
+        safe
     }
 }
 

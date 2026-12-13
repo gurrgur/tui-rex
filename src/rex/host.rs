@@ -32,7 +32,7 @@ use rexrs::api::{
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
     sync::Arc,
     thread,
@@ -53,6 +53,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(10);
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const UNDO_HOLD_SECS: i64 = 600;
 const NOTICE_TTL: Duration = Duration::from_secs(4);
+const MAX_RECENT_NOTIFICATIONS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectionStatus {
@@ -85,8 +86,9 @@ pub struct HostSnapshot {
     pub input_stalled: bool,
     pub shadowed_bindings: Vec<String>,
     pub goto_entries: Vec<GotoEntry>,
-    /// Monotonically numbered desktop notification `(seq, sanitized_message)` for outer OSC 9.
-    pub last_notification: Option<(u64, String)>,
+    /// Bounded queue of recent desktop notifications `(seq, raw_message, received_at)` so bursts
+    /// between render ticks are never dropped and stale entries after SIGCONT can be skipped.
+    pub recent_notifications: VecDeque<(u64, String, Instant)>,
     pub notice: Option<String>,
     pub view_revision: u64,
     pub frame_seq: u64,
@@ -113,7 +115,7 @@ impl HostSnapshot {
             input_stalled: false,
             shadowed_bindings: Vec::new(),
             goto_entries: Vec::new(),
-            last_notification: None,
+            recent_notifications: VecDeque::new(),
             notice: None,
             view_revision: 0,
             frame_seq: 0,
@@ -174,6 +176,8 @@ pub enum HostCommand {
     },
     /// Jump to highest-priority pane needing attention (`prefix+a`: Blocked > Error > unseen Done > Bell).
     JumpNextAttention,
+    /// Trigger lazy full hydration (`process`/`title`/`pwd`) for background sessions when Goto opens.
+    HydrateAllForGoto,
     /// Layout & resource mutations.
     NewWindow,
     CloseWindow {
@@ -401,6 +405,8 @@ async fn run_host_loop(
     let mut reconnect_token: Option<String> = None;
     let mut desired_viewports = DesiredViewports::default();
     let mut frame_seq: u64 = 0;
+    // Monotonic across reconnects so the Render thread never drops post-reconnect notifications.
+    let mut notification_seq: u64 = 0;
 
     loop {
         publish_status(
@@ -460,6 +466,7 @@ async fn run_host_loop(
                     &snapshot_tx,
                     &mut desired_viewports,
                     &mut frame_seq,
+                    &mut notification_seq,
                 )
                 .await;
                 if should_exit {
@@ -541,6 +548,7 @@ async fn run_connected_session(
     snapshot_tx: &watch::Sender<HostSnapshot>,
     desired_viewports: &mut DesiredViewports,
     frame_seq: &mut u64,
+    notification_seq: &mut u64,
 ) -> bool {
     let api_revision = client.welcome().api_revision;
     let mut state = HostState::new(config.done_badge_ttl_secs);
@@ -555,14 +563,15 @@ async fn run_connected_session(
     let mut is_stale = false;
     let mut shadowed_bindings: Vec<String> = Vec::new();
     let mut notice: Option<(String, Instant)> = None;
-    let mut notification_seq: u64 = 0;
-    let mut last_notification: Option<(u64, String)> = None;
-    // Coalesce divider drags to at most one in-flight `session.resize_pane` per border per frame.
+    let mut recent_notifications: VecDeque<(u64, String, Instant)> = VecDeque::new();
     let mut pending_border_resizes: HashMap<BorderKey, PendingBorderResize> = HashMap::new();
     let mut border_resize_at: Option<Instant> = None;
-    // Coalesce mouse motion per block (latest-wins) so motion never floods `InputQueue`.
     let mut pending_mouse_motion: HashMap<String, Value> = HashMap::new();
     let mut motion_flush_at: Option<Instant> = None;
+    // Incremental background hydration queue (non-blocking: fetched via `SessionView` without
+    // attaching to the user's background sessions, paced across loop ticks so input never stalls).
+    let mut bg_view_queue: VecDeque<String> = VecDeque::new();
+    let mut hydrate_all_requested = false;
 
     // 1. Bootstrap control connection with event_scope = "all" and terminal data_tickets.
     let mut ticket_req = BootstrapDataTicket::new(TERMINAL_CREATOR, "terminal");
@@ -647,28 +656,9 @@ async fn run_connected_session(
         }
     }
 
-    // Attach remaining sessions on the host so sidebar rollups and Goto picker cover every
-    // session and split pane (control-only; binary streams stay restricted to the active window).
-    let unattached_sids: Vec<String> = state
-        .sessions
-        .iter()
-        .map(|s| s.session_id.clone())
-        .filter(|sid| !state.attached_sessions.contains(sid))
-        .collect();
-    for sid in unattached_sids {
-        if let Ok(reply) = call_with_seq_timed(&mut client, Attach::new(&sid)).await {
-            state.attached_sessions.insert(sid.clone());
-            state.apply_view(&sid, reply.value.view, reply.seq);
-        }
-    }
-
-    // Hydrate initial OSC 7501 program_status, process, title, and pwd for terminal blocks.
-    hydrate_missing_block_activity(&mut client, &mut state).await;
-    state.mark_active_block_seen();
-
-    // Fetch server keymap to detect bindings shadowed by `rtui`'s prefix chord.
-    refresh_shadowed_bindings(&mut client, &config.prefix_spec, &mut shadowed_bindings).await;
-
+    // Start active window streams and publish the first snapshot IMMEDIATELY before hydrating
+    // background sessions so the user never stares at "CONNECTING" over slow links.
+    state.mark_visible_blocks_seen();
     sync_active_window_resources(
         config,
         &mut client,
@@ -692,10 +682,20 @@ async fn run_connected_session(
         &stream_errors,
         input_queue.is_stalled(),
         &shadowed_bindings,
-        last_notification.as_ref(),
+        &recent_notifications,
         current_notice(&mut notice, Instant::now()),
         frame_seq,
     );
+
+    // Fetch server keymap and queue background `SessionView` fetches (NEVER `Attach` background
+    // sessions, keeping rtui out of their ownership handoff queue per DESIGN §3).
+    refresh_shadowed_bindings(&mut client, &config.prefix_spec, &mut shadowed_bindings).await;
+    for s in &state.sessions {
+        if !state.views.contains_key(&s.session_id) {
+            bg_view_queue.push_back(s.session_id.clone());
+        }
+    }
+    let mut bg_hydrate_at: Option<Instant> = Some(Instant::now());
 
     loop {
         let stall_sleep = async {
@@ -736,6 +736,12 @@ async fn run_connected_session(
                 None => std::future::pending::<()>().await,
             }
         };
+        let bg_hydrate_sleep = async {
+            match bg_hydrate_at {
+                Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
 
         tokio::select! {
             event_res = client.next_event() => {
@@ -756,13 +762,20 @@ async fn run_connected_session(
                             &mut is_stale,
                             &config.prefix_spec,
                             &mut shadowed_bindings,
-                            &mut notification_seq,
-                            &mut last_notification,
+                            notification_seq,
+                            &mut recent_notifications,
+                            &mut bg_view_queue,
                             ev,
                         ).await;
 
-                        hydrate_missing_block_activity(&mut client, &mut state).await;
-                        state.mark_active_block_seen();
+                        // Schedule incremental hydration instead of blocking the hot loop.
+                        if !bg_view_queue.is_empty()
+                            || !state.unhydrated_full_blocks(hydrate_all_requested).is_empty()
+                            || !state.unhydrated_background_status_blocks().is_empty()
+                        {
+                            bg_hydrate_at.get_or_insert_with(Instant::now);
+                        }
+                        state.mark_visible_blocks_seen();
 
                         let now = Instant::now();
                         let new_visible: HashSet<String> =
@@ -811,7 +824,7 @@ async fn run_connected_session(
                             &stream_errors,
                             input_queue.is_stalled(),
                             &shadowed_bindings,
-                            last_notification.as_ref(),
+                            &recent_notifications,
                             current_notice(&mut notice, Instant::now()),
                             frame_seq,
                         );
@@ -939,7 +952,7 @@ async fn run_connected_session(
                         {
                             if claim_focus {
                                 state.active_block_id = Some(block_id.clone());
-                                state.mark_active_block_seen();
+                                state.mark_visible_blocks_seen();
                                 let owned = state
                                     .active_window_panes(&stream_errors, Instant::now())
                                     .get(&block_id)
@@ -1143,7 +1156,7 @@ async fn run_connected_session(
                             && state.has_block_in_active_window(&block_id)
                         {
                             state.active_block_id = Some(block_id.clone());
-                            state.mark_active_block_seen();
+                            state.mark_visible_blocks_seen();
                             if take_ownership {
                                 claim_focus_and_ownership(&mut client, &mut state, &sid, &block_id).await;
                                 last_sent_resize.remove(&block_id);
@@ -1158,7 +1171,7 @@ async fn run_connected_session(
                         window_id,
                         block_id,
                     } => {
-                        jump_to_target(
+                        if let Err(msg) = jump_to_target(
                             config,
                             &mut client,
                             &mut state,
@@ -1171,12 +1184,16 @@ async fn run_connected_session(
                             &mut last_sent_resize,
                             &stream_sig_tx,
                         )
-                        .await;
+                        .await
+                        {
+                            set_notice(&mut notice, msg);
+                        }
+                        bg_hydrate_at.get_or_insert_with(Instant::now);
                         pending_resize_at = Some(Instant::now());
                     }
                     HostCommand::JumpNextAttention => {
                         if let Some(entry) = state.next_attention_target(Instant::now()) {
-                            jump_to_target(
+                            if let Err(msg) = jump_to_target(
                                 config,
                                 &mut client,
                                 &mut state,
@@ -1189,11 +1206,26 @@ async fn run_connected_session(
                                 &mut last_sent_resize,
                                 &stream_sig_tx,
                             )
-                            .await;
+                            .await
+                            {
+                                set_notice(&mut notice, msg);
+                            }
+                            bg_hydrate_at.get_or_insert_with(Instant::now);
                             pending_resize_at = Some(Instant::now());
                         } else {
                             set_notice(&mut notice, "No other panes need attention");
                         }
+                    }
+                    HostCommand::HydrateAllForGoto => {
+                        hydrate_all_requested = true;
+                        for s in &state.sessions {
+                            if !state.views.contains_key(&s.session_id)
+                                && !bg_view_queue.contains(&s.session_id)
+                            {
+                                bg_view_queue.push_back(s.session_id.clone());
+                            }
+                        }
+                        bg_hydrate_at = Some(Instant::now());
                     }
                     HostCommand::NewWindow => {
                         if let Some(sid) = state.active_session_id.clone() {
@@ -1536,7 +1568,10 @@ async fn run_connected_session(
                     }
                 }
 
-                state.mark_active_block_seen();
+                state.mark_visible_blocks_seen();
+                if !state.unhydrated_full_blocks(false).is_empty() {
+                    bg_hydrate_at.get_or_insert_with(Instant::now);
+                }
                 publish_snapshot(
                     snapshot_tx,
                     &config.endpoint,
@@ -1546,7 +1581,7 @@ async fn run_connected_session(
                     &stream_errors,
                     input_queue.is_stalled(),
                     &shadowed_bindings,
-                    last_notification.as_ref(),
+                    &recent_notifications,
                     current_notice(&mut notice, Instant::now()),
                     frame_seq,
                 );
@@ -1573,7 +1608,7 @@ async fn run_connected_session(
                                     &stream_errors,
                                     input_queue.is_stalled(),
                                     &shadowed_bindings,
-                                    last_notification.as_ref(),
+                                    &recent_notifications,
                                     current_notice(&mut notice, Instant::now()),
                                     frame_seq,
                                 );
@@ -1602,7 +1637,7 @@ async fn run_connected_session(
                                             &stream_errors,
                                             input_queue.is_stalled(),
                                             &shadowed_bindings,
-                                            last_notification.as_ref(),
+                                            &recent_notifications,
                                             current_notice(&mut notice, Instant::now()),
                                             frame_seq,
                                         );
@@ -1663,7 +1698,7 @@ async fn run_connected_session(
                             &stream_errors,
                             input_queue.is_stalled(),
                             &shadowed_bindings,
-                            last_notification.as_ref(),
+                            &recent_notifications,
                             current_notice(&mut notice, Instant::now()),
                             frame_seq,
                         );
@@ -1723,7 +1758,7 @@ async fn run_connected_session(
                         &stream_errors,
                         input_queue.is_stalled(),
                         &shadowed_bindings,
-                        last_notification.as_ref(),
+                        &recent_notifications,
                         current_notice(&mut notice, Instant::now()),
                         frame_seq,
                     );
@@ -1741,10 +1776,69 @@ async fn run_connected_session(
                     &stream_errors,
                     input_queue.is_stalled(),
                     &shadowed_bindings,
-                    last_notification.as_ref(),
+                    &recent_notifications,
                     None,
                     frame_seq,
                 );
+            }
+
+            _ = bg_hydrate_sleep => {
+                bg_hydrate_at = None;
+                let mut progressed = false;
+
+                // Priority 1: full hydration of active session blocks (1 block per tick so input stays crisp).
+                if let Some((sid, bid)) = state.unhydrated_full_blocks(false).into_iter().next() {
+                    if hydrate_one_block(&mut client, &mut state, &sid, &bid, None, false).await {
+                        state.status_hydrated_blocks.insert(bid.clone());
+                        state.full_hydrated_blocks.insert(bid);
+                    }
+                    progressed = true;
+                } else if let Some(sid) = bg_view_queue.pop_front() {
+                    // Priority 2: read background session view via `SessionView` WITHOUT attaching.
+                    if !state.views.contains_key(&sid)
+                        && let Ok(reply) = call_with_seq_timed(&mut client, SessionView::new(&sid)).await
+                    {
+                        state.apply_view(&sid, reply.value, reply.seq);
+                    }
+                    progressed = true;
+                } else if let Some((sid, bid)) = state.unhydrated_background_status_blocks().into_iter().next() {
+                    // Priority 3: lightweight `program_status`-only hydration for background sessions.
+                    if hydrate_one_block(&mut client, &mut state, &sid, &bid, None, true).await {
+                        state.status_hydrated_blocks.insert(bid);
+                    }
+                    progressed = true;
+                } else if hydrate_all_requested
+                    && let Some((sid, bid)) = state.unhydrated_full_blocks(true).into_iter().next()
+                {
+                    // Priority 4: full background hydration requested by Goto picker (`prefix+g`).
+                    if hydrate_one_block(&mut client, &mut state, &sid, &bid, None, false).await {
+                        state.status_hydrated_blocks.insert(bid.clone());
+                        state.full_hydrated_blocks.insert(bid);
+                    }
+                    progressed = true;
+                }
+
+                if progressed {
+                    let more_work = !bg_view_queue.is_empty()
+                        || !state.unhydrated_full_blocks(hydrate_all_requested).is_empty()
+                        || !state.unhydrated_background_status_blocks().is_empty();
+                    if more_work {
+                        bg_hydrate_at = Some(Instant::now() + Duration::from_millis(5));
+                    }
+                    publish_snapshot(
+                        snapshot_tx,
+                        &config.endpoint,
+                        if is_stale { ConnectionStatus::Stale } else { ConnectionStatus::Connected },
+                        &state,
+                        &active_streams,
+                        &stream_errors,
+                        input_queue.is_stalled(),
+                        &shadowed_bindings,
+                        &recent_notifications,
+                        current_notice(&mut notice, Instant::now()),
+                        frame_seq,
+                    );
+                }
             }
 
             _ = frame_sleep => {
@@ -1795,7 +1889,7 @@ async fn run_connected_session(
                         &stream_errors,
                         input_queue.is_stalled(),
                         &shadowed_bindings,
-                        last_notification.as_ref(),
+                        &recent_notifications,
                         current_notice(&mut notice, now),
                         frame_seq,
                     );
@@ -2004,28 +2098,60 @@ async fn jump_to_target(
     stream_errors: &mut HashMap<String, String>,
     last_sent_resize: &mut HashMap<String, (u16, u16)>,
     stream_sig_tx: &mpsc::UnboundedSender<StreamSignal>,
-) {
-    if !state.attached_sessions.contains(session_id)
-        && let Ok(reply) = call_with_seq_timed(client, Attach::new(session_id)).await
-    {
-        state.attached_sessions.insert(session_id.to_owned());
-        state.apply_view(session_id, reply.value.view, reply.seq);
+) -> Result<(), String> {
+    if !state.attached_sessions.contains(session_id) {
+        match call_with_seq_timed(client, Attach::new(session_id)).await {
+            Ok(reply) => {
+                state.attached_sessions.insert(session_id.to_owned());
+                state.apply_view(session_id, reply.value.view, reply.seq);
+            }
+            Err(_) => {
+                return Err("Target session no longer exists".to_owned());
+            }
+        }
     }
     if !state.views.contains_key(session_id) {
-        return;
+        return Err("Target session no longer exists".to_owned());
     }
+
+    // Locate the block across the session's windows (handles blocks moved between windows).
+    let resolved_wid = state
+        .find_window_for_block(session_id, block_id)
+        .unwrap_or_else(|| window_id.to_owned());
+
     let session_changed = state.active_session_id.as_deref() != Some(session_id);
     if session_changed {
         state.active_session_id = Some(session_id.to_owned());
         state.active_window_id = None;
         state.active_block_id = None;
     }
-    let _ = state.select_local_window(window_id.to_owned());
-    if state.has_block_in_active_window(block_id) {
-        state.active_block_id = Some(block_id.to_owned());
-        claim_focus_and_ownership(client, state, session_id, block_id).await;
+    if !state.select_local_window(resolved_wid) {
+        state.reconcile_selection();
+        return Err("Target tab no longer exists".to_owned());
     }
-    state.mark_active_block_seen();
+
+    // If the target window is zoomed on a different block, unzoom so the jumped-to pane is visible.
+    if let Some(zoomed) = state.active_zoomed_block_id()
+        && zoomed != block_id
+    {
+        let mut unzoom = ZoomBlock::new(session_id);
+        unzoom.block_id = Some(zoomed);
+        unzoom.zoom = Some(false);
+        if call_timed(client, unzoom).await.is_ok()
+            && let Ok(reply) = call_with_seq_timed(client, SessionView::new(session_id)).await
+        {
+            state.apply_view(session_id, reply.value, reply.seq);
+        }
+    }
+
+    if !state.has_block_in_active_window(block_id) {
+        state.reconcile_selection();
+        return Err("Target pane no longer exists".to_owned());
+    }
+
+    state.active_block_id = Some(block_id.to_owned());
+    claim_focus_and_ownership(client, state, session_id, block_id).await;
+    state.mark_visible_blocks_seen();
     last_sent_resize.clear();
     sync_active_window_resources(
         config,
@@ -2037,83 +2163,103 @@ async fn jump_to_target(
         stream_sig_tx,
     )
     .await;
+    Ok(())
 }
 
-async fn hydrate_missing_block_activity(client: &mut ControlClient, state: &mut HostState) {
-    let pending = state.unhydrated_terminal_blocks();
-    for (sid, bid) in pending {
-        hydrate_one_block(client, state, &sid, &bid, None).await;
-        state.hydrated_blocks.insert(bid);
-    }
-}
-
+/// Hydrate one block's activity. Returns `true` if all requested RPCs succeeded (so failed RPCs
+/// are NOT marked hydrated and will be retried).
 async fn hydrate_one_block(
     client: &mut ControlClient,
     state: &mut HostState,
     session_id: &str,
     block_id: &str,
     only_event: Option<&str>,
-) {
+    status_only: bool,
+) -> bool {
     let now = Instant::now();
-    let want_status = only_event.is_none()
+    let want_status = status_only
+        || only_event.is_none()
         || matches!(
             only_event,
             Some("program_status_changed" | "program_status_removed")
         );
-    let want_process = only_event.is_none() || only_event == Some("process_changed");
-    let want_title = only_event.is_none() || only_event == Some("title_changed");
-    let want_pwd = only_event.is_none();
+    let want_process = !status_only && (only_event.is_none() || only_event == Some("process_changed"));
+    let want_title = !status_only && (only_event.is_none() || only_event == Some("title_changed"));
+    let want_pwd = !status_only && only_event.is_none();
 
-    if want_status
-        && let Ok(reply) = call_with_seq_timed(
+    let mut all_ok = true;
+
+    if want_status {
+        match call_with_seq_timed(
             client,
             TerminalProgramStatus::new().on(session_id, block_id),
         )
         .await
-        && state.seq_floors.accept_block_read(block_id, "status", reply.seq)
-    {
-        let mut parsed = Vec::with_capacity(reply.value.records.len());
-        for rec in reply.value.records {
-            let id = rec.id.clone().unwrap_or_default();
-            if let Ok(val) = serde_json::to_value(&rec) {
-                parsed.push((id, StatusRecord::parse(&val, false, now)));
+        {
+            Ok(reply) => {
+                if state
+                    .seq_floors
+                    .accept_block_read(block_id, "status", reply.seq)
+                {
+                    let mut parsed = Vec::with_capacity(reply.value.records.len());
+                    for rec in reply.value.records {
+                        let id = rec.id.clone().unwrap_or_default();
+                        if let Ok(val) = serde_json::to_value(&rec) {
+                            parsed.push((id, StatusRecord::parse(&val, false, now)));
+                        }
+                    }
+                    state.activity.hydrate_status(block_id, &parsed);
+                }
             }
+            Err(_) => all_ok = false,
         }
-        state.activity.hydrate_status(block_id, &parsed);
     }
 
-    if want_process
-        && let Ok(reply) =
-            call_with_seq_timed(client, TerminalProcess::new().on(session_id, block_id)).await
-        && state
-            .seq_floors
-            .accept_block_read(block_id, "process", reply.seq)
-        && let Ok(val) = serde_json::to_value(&reply.value)
-    {
-        state
-            .activity
-            .hydrate_process(block_id, parse_process_body(&val));
+    if want_process {
+        match call_with_seq_timed(client, TerminalProcess::new().on(session_id, block_id)).await {
+            Ok(reply) => {
+                if state
+                    .seq_floors
+                    .accept_block_read(block_id, "process", reply.seq)
+                    && let Ok(val) = serde_json::to_value(&reply.value)
+                {
+                    state
+                        .activity
+                        .hydrate_process(block_id, parse_process_body(&val));
+                }
+            }
+            Err(_) => all_ok = false,
+        }
     }
 
-    if want_title
-        && let Ok(reply) =
-            call_with_seq_timed(client, TerminalTitle::new().on(session_id, block_id)).await
-        && state
-            .seq_floors
-            .accept_block_read(block_id, "title", reply.seq)
-    {
-        state
-            .activity
-            .hydrate_title(block_id, reply.value.title.trim().to_owned());
+    if want_title {
+        match call_with_seq_timed(client, TerminalTitle::new().on(session_id, block_id)).await {
+            Ok(reply) => {
+                if state
+                    .seq_floors
+                    .accept_block_read(block_id, "title", reply.seq)
+                {
+                    state
+                        .activity
+                        .hydrate_title(block_id, reply.value.title.trim().to_owned());
+                }
+            }
+            Err(_) => all_ok = false,
+        }
     }
 
-    if want_pwd
-        && let Ok(reply) =
-            call_with_seq_timed(client, TerminalPwd::new().on(session_id, block_id)).await
-        && state.seq_floors.accept_block_read(block_id, "pwd", reply.seq)
-    {
-        state.activity.hydrate_pwd(block_id, reply.value.pwd);
+    if want_pwd {
+        match call_with_seq_timed(client, TerminalPwd::new().on(session_id, block_id)).await {
+            Ok(reply) => {
+                if state.seq_floors.accept_block_read(block_id, "pwd", reply.seq) {
+                    state.activity.hydrate_pwd(block_id, reply.value.pwd);
+                }
+            }
+            Err(_) => all_ok = false,
+        }
     }
+
+    all_ok
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2124,7 +2270,8 @@ async fn handle_control_event(
     prefix_spec: &str,
     shadowed_bindings: &mut Vec<String>,
     notification_seq: &mut u64,
-    last_notification: &mut Option<(u64, String)>,
+    recent_notifications: &mut VecDeque<(u64, String, Instant)>,
+    bg_view_queue: &mut VecDeque<String>,
     ev: rexrs::Event,
 ) {
     match ev.name.as_str() {
@@ -2134,6 +2281,14 @@ async fn handle_control_event(
         "block_event" => {
             let now = Instant::now();
             if let Some((block_id, block_ev)) = parse_block_event(&ev.payload, now) {
+                // Ignore events for blocks in sessions whose views we already hold when the block
+                // is no longer present (prevents unbounded growth for closed/floating blocks).
+                if let Some(sid) = ev.session_id.as_deref()
+                    && state.views.contains_key(sid)
+                    && !state.block_exists_in_any_view(&block_id)
+                {
+                    return;
+                }
                 let floor_kind = match &block_ev {
                     BlockEvent::StatusChanged { .. } | BlockEvent::StatusRemoved { .. } => {
                         Some("status")
@@ -2149,9 +2304,9 @@ async fn handle_control_event(
                 {
                     return;
                 }
-                let is_focused = state.active_block_id.as_deref() == Some(block_id.as_str());
+                let is_visible = state.is_block_visible(&block_id);
                 if let Some((title, body)) =
-                    state.activity.apply_event(&block_id, block_ev, is_focused)
+                    state.activity.apply_event(&block_id, block_ev, is_visible)
                 {
                     let combined = match (title.trim(), body.trim()) {
                         ("", "") => String::new(),
@@ -2161,7 +2316,10 @@ async fn handle_control_event(
                     };
                     if !combined.is_empty() {
                         *notification_seq += 1;
-                        *last_notification = Some((*notification_seq, combined));
+                        recent_notifications.push_back((*notification_seq, combined, now));
+                        while recent_notifications.len() > MAX_RECENT_NOTIFICATIONS {
+                            recent_notifications.pop_front();
+                        }
                     }
                 }
             }
@@ -2179,7 +2337,7 @@ async fn handle_control_event(
         "client_prompt_ended" => {}
         "session_view_changed" => {
             if let Some(sid) = ev.session_id.as_deref()
-                && state.attached_sessions.contains(sid)
+                && state.views.contains_key(sid)
                 && state.seq_floors.accept_layout_event(sid, ev.seq)
             {
                 let rev = ev.payload["revision"].as_u64().unwrap_or(u64::MAX);
@@ -2224,15 +2382,15 @@ async fn handle_control_event(
             if let Ok(list) = call_timed(client, SessionList::new()).await {
                 state.sessions = list.sessions;
             }
+            // Queue a lightweight `SessionView` read without attaching to background sessions.
             if let Some(sid) = ev
                 .payload["session_id"]
                 .as_str()
                 .or(ev.session_id.as_deref())
-                && !state.attached_sessions.contains(sid)
-                && let Ok(reply) = call_with_seq_timed(client, Attach::new(sid)).await
+                && !state.views.contains_key(sid)
+                && !bg_view_queue.iter().any(|x| x == sid)
             {
-                state.attached_sessions.insert(sid.to_owned());
-                state.apply_view(sid, reply.value.view, reply.seq);
+                bg_view_queue.push_back(sid.to_owned());
             }
             state.reconcile_selection();
         }
@@ -2247,7 +2405,7 @@ async fn handle_control_event(
             let mut recovered = true;
             match classify_event_dropped(ev.session_id.as_deref(), &ev.payload) {
                 DropRecovery::RefetchView { session_id } => {
-                    if state.attached_sessions.contains(&session_id) {
+                    if state.views.contains_key(&session_id) {
                         match call_with_seq_timed(client, SessionView::new(&session_id)).await {
                             Ok(reply) => {
                                 state.apply_view(&session_id, reply.value, reply.seq);
@@ -2261,15 +2419,22 @@ async fn handle_control_event(
                     block_id,
                     event_name,
                 } => {
-                    if state.attached_sessions.contains(&session_id) {
-                        hydrate_one_block(
+                    if event_name.as_deref() == Some("progress_report") {
+                        // Rex has no read-back method for OSC 9;4 progress; clear stale bar.
+                        state.activity.clear_progress(&block_id);
+                    } else if state.views.contains_key(&session_id) {
+                        let ok = hydrate_one_block(
                             client,
                             state,
                             &session_id,
                             &block_id,
                             event_name.as_deref(),
+                            false,
                         )
                         .await;
+                        if !ok {
+                            recovered = false;
+                        }
                     }
                 }
                 DropRecovery::RefetchSessionList => {
@@ -2618,7 +2783,7 @@ fn publish_snapshot(
     stream_errors: &HashMap<String, String>,
     input_stalled: bool,
     shadowed_bindings: &[String],
-    last_notification: Option<&(u64, String)>,
+    recent_notifications: &VecDeque<(u64, String, Instant)>,
     notice: Option<String>,
     frame_seq: &mut u64,
 ) {
@@ -2661,7 +2826,7 @@ fn publish_snapshot(
         input_stalled,
         shadowed_bindings: shadowed_bindings.to_vec(),
         goto_entries: state.goto_entries(now),
-        last_notification: last_notification.cloned(),
+        recent_notifications: recent_notifications.clone(),
         notice,
         view_revision: state.active_view_revision(),
         frame_seq: *frame_seq,

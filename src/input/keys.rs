@@ -49,8 +49,7 @@ pub enum UiMode {
         searching: bool,
         filter: GotoFilter,
         session_filter: Option<String>,
-        selected: usize,
-        scroll: usize,
+        selected_block_id: Option<String>,
     },
     Prompt {
         kind: PromptKind,
@@ -85,19 +84,37 @@ impl UiMode {
 }
 
 /// Filter `snap.goto_entries` using the Goto picker's current query, state filter, and optional
-/// session filter (shared between keyboard navigation and overlay rendering).
+/// session filter (shared between keyboard navigation and overlay rendering). When `query` is
+/// non-empty, substring matches rank ahead of fuzzy subsequence matches within the same priority.
 pub fn filtered_goto_entries<'a>(
     snap: &'a HostSnapshot,
     query: &str,
     filter: GotoFilter,
     session_filter: Option<&str>,
 ) -> Vec<&'a GotoEntry> {
-    snap.goto_entries
+    let mut scored: Vec<(u8, usize, &'a GotoEntry)> = snap
+        .goto_entries
         .iter()
-        .filter(|e| filter.matches(e.state))
-        .filter(|e| session_filter.is_none_or(|sid| e.session_id == sid))
-        .filter(|e| e.matches_query(query))
-        .collect()
+        .enumerate()
+        .filter(|(_, e)| filter.matches(e.state))
+        .filter(|(_, e)| session_filter.is_none_or(|sid| e.session_id == sid))
+        .filter_map(|(idx, e)| e.match_score(query).map(|score| (score, idx, e)))
+        .collect();
+    if !query.trim().is_empty() {
+        scored.sort_by_key(|(score, idx, _)| (*score, *idx));
+    }
+    scored.into_iter().map(|(_, _, e)| e).collect()
+}
+
+/// Resolve the highlighted index in `entries` from a stable `selected_block_id`, falling back to 0
+/// if the selected block disappeared or no block is selected yet.
+pub fn resolve_goto_selection(entries: &[&GotoEntry], selected_block_id: Option<&str>) -> usize {
+    if entries.is_empty() {
+        return 0;
+    }
+    selected_block_id
+        .and_then(|bid| entries.iter().position(|e| e.block_id == bid))
+        .unwrap_or(0)
 }
 
 #[derive(Clone, Debug)]
@@ -164,19 +181,21 @@ impl InputRouter {
             query,
             filter,
             session_filter,
-            selected,
+            selected_block_id,
             ..
         } = &mut self.mode
         {
-            let count = filtered_goto_entries(snap, query, *filter, session_filter.as_deref()).len();
-            if count == 0 {
+            let entries = filtered_goto_entries(snap, query, *filter, session_filter.as_deref());
+            if entries.is_empty() {
                 return false;
             }
-            if delta < 0 {
-                *selected = selected.saturating_sub(delta.unsigned_abs());
+            let cur = resolve_goto_selection(&entries, selected_block_id.as_deref());
+            let next = if delta < 0 {
+                cur.saturating_sub(delta.unsigned_abs())
             } else {
-                *selected = selected.saturating_add(delta as usize).min(count - 1);
-            }
+                cur.saturating_add(delta as usize).min(entries.len() - 1)
+            };
+            *selected_block_id = Some(entries[next].block_id.clone());
             return true;
         }
         false
@@ -218,8 +237,7 @@ impl InputRouter {
             }
             UiMode::Goto {
                 query,
-                selected,
-                scroll,
+                selected_block_id,
                 searching: true,
                 ..
             } => {
@@ -228,8 +246,7 @@ impl InputRouter {
                     return InputAction::None;
                 }
                 query.push_str(&clean);
-                *selected = 0;
-                *scroll = 0;
+                *selected_block_id = None;
                 InputAction::ModeChanged
             }
             _ => InputAction::None,
@@ -391,20 +408,20 @@ impl InputRouter {
                 InputAction::Host(HostCommand::SelectWindowIndex(idx))
             }
             KeyCode::Char('g') if no_ctrl_alt => {
-                let initial_sel = snap
+                let initial_bid = snap
                     .goto_entries
                     .iter()
-                    .position(|e| e.is_active)
-                    .unwrap_or(0);
+                    .find(|e| e.is_active)
+                    .or_else(|| snap.goto_entries.first())
+                    .map(|e| e.block_id.clone());
                 self.mode = UiMode::Goto {
                     query: String::new(),
                     searching: false,
                     filter: GotoFilter::All,
                     session_filter: None,
-                    selected: initial_sel,
-                    scroll: 0,
+                    selected_block_id: initial_bid,
                 };
-                InputAction::ModeChanged
+                InputAction::Host(HostCommand::HydrateAllForGoto)
             }
             KeyCode::Char('a') if no_ctrl_alt => InputAction::Host(HostCommand::JumpNextAttention),
             KeyCode::Char('x') if no_ctrl_alt => {
@@ -586,29 +603,29 @@ impl InputRouter {
             searching,
             filter,
             session_filter,
-            selected,
-            scroll,
+            selected_block_id,
         } = &mut self.mode
         else {
             return InputAction::None;
         };
 
         let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
+        let entries = filtered_goto_entries(snap, query, *filter, session_filter.as_deref());
+        let count = entries.len();
+        let cur_idx = resolve_goto_selection(&entries, selected_block_id.as_deref());
+
         if *searching {
             match event.code {
                 KeyCode::Esc => {
                     if !query.is_empty() {
                         query.clear();
-                        *selected = 0;
-                        *scroll = 0;
+                        *selected_block_id = None;
                     } else {
                         *searching = false;
                     }
                 }
                 KeyCode::Enter => {
-                    let entries =
-                        filtered_goto_entries(snap, query, *filter, session_filter.as_deref());
-                    if let Some(chosen) = entries.get((*selected).min(entries.len().saturating_sub(1))) {
+                    if let Some(chosen) = entries.get(cur_idx) {
                         let cmd = HostCommand::JumpTo {
                             session_id: chosen.session_id.clone(),
                             window_id: chosen.window_id.clone(),
@@ -620,47 +637,39 @@ impl InputRouter {
                     *searching = false;
                 }
                 KeyCode::Up => {
-                    *selected = selected.saturating_sub(1);
+                    if count > 0 {
+                        let next = cur_idx.saturating_sub(1);
+                        *selected_block_id = Some(entries[next].block_id.clone());
+                    }
                 }
                 KeyCode::Down => {
-                    let count =
-                        filtered_goto_entries(snap, query, *filter, session_filter.as_deref()).len();
                     if count > 0 {
-                        *selected = (*selected + 1).min(count - 1);
+                        let next = (cur_idx + 1).min(count - 1);
+                        *selected_block_id = Some(entries[next].block_id.clone());
                     }
                 }
                 KeyCode::Backspace => {
                     query.pop();
-                    *selected = 0;
-                    *scroll = 0;
+                    *selected_block_id = None;
                 }
                 KeyCode::Char('u') if ctrl => {
                     query.clear();
-                    *selected = 0;
-                    *scroll = 0;
+                    *selected_block_id = None;
                 }
                 KeyCode::Char(c) if !ctrl => {
                     query.push(c);
-                    *selected = 0;
-                    *scroll = 0;
+                    *selected_block_id = None;
                 }
                 _ => {}
             }
             return InputAction::ModeChanged;
         }
 
-        let entries = filtered_goto_entries(snap, query, *filter, session_filter.as_deref());
-        let count = entries.len();
-        if count > 0 && *selected >= count {
-            *selected = count - 1;
-        }
-
         match event.code {
             KeyCode::Esc | KeyCode::Char('q') => {
                 if !query.is_empty() && event.code == KeyCode::Esc {
                     query.clear();
-                    *selected = 0;
-                    *scroll = 0;
+                    *selected_block_id = None;
                 } else {
                     self.mode = UiMode::Terminal;
                 }
@@ -669,7 +678,7 @@ impl InputRouter {
                 *searching = true;
             }
             KeyCode::Enter => {
-                if let Some(chosen) = entries.get(*selected) {
+                if let Some(chosen) = entries.get(cur_idx) {
                     let cmd = HostCommand::JumpTo {
                         session_id: chosen.session_id.clone(),
                         window_id: chosen.window_id.clone(),
@@ -681,25 +690,33 @@ impl InputRouter {
             }
             KeyCode::Char('j') | KeyCode::Down => {
                 if count > 0 {
-                    *selected = (*selected + 1).min(count - 1);
+                    let next = (cur_idx + 1).min(count - 1);
+                    *selected_block_id = Some(entries[next].block_id.clone());
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                *selected = selected.saturating_sub(1);
+                if count > 0 {
+                    let next = cur_idx.saturating_sub(1);
+                    *selected_block_id = Some(entries[next].block_id.clone());
+                }
             }
             KeyCode::PageDown => {
                 if count > 0 {
-                    *selected = (*selected + 8).min(count - 1);
+                    let next = (cur_idx + 8).min(count - 1);
+                    *selected_block_id = Some(entries[next].block_id.clone());
                 }
             }
             KeyCode::PageUp => {
-                *selected = selected.saturating_sub(8);
+                if count > 0 {
+                    let next = cur_idx.saturating_sub(8);
+                    *selected_block_id = Some(entries[next].block_id.clone());
+                }
             }
             // Left/Right jump to the first row of the previous/next session section without wrapping.
             KeyCode::Left => {
-                if let Some(cur) = entries.get(*selected) {
+                if let Some(cur) = entries.get(cur_idx) {
                     let cur_sid = &cur.session_id;
-                    if let Some(prev_end) = entries[..*selected]
+                    if let Some(prev_end) = entries[..cur_idx]
                         .iter()
                         .rposition(|e| &e.session_id != cur_sid)
                     {
@@ -708,51 +725,45 @@ impl InputRouter {
                             .iter()
                             .position(|e| &e.session_id == prev_sid)
                             .unwrap_or(prev_end);
-                        *selected = section_start;
+                        *selected_block_id = Some(entries[section_start].block_id.clone());
                     }
                 }
             }
             KeyCode::Right => {
-                if let Some(cur) = entries.get(*selected) {
+                if let Some(cur) = entries.get(cur_idx) {
                     let cur_sid = &cur.session_id;
-                    if let Some(rel) = entries[*selected + 1..]
+                    if let Some(rel) = entries[cur_idx + 1..]
                         .iter()
                         .position(|e| &e.session_id != cur_sid)
                     {
-                        *selected = *selected + 1 + rel;
+                        *selected_block_id = Some(entries[cur_idx + 1 + rel].block_id.clone());
                     }
                 }
             }
             // State quick-filters: b/e/w/d/i/a
             KeyCode::Char('b') => {
                 *filter = GotoFilter::Blocked;
-                *selected = 0;
-                *scroll = 0;
+                *selected_block_id = None;
             }
             KeyCode::Char('e') => {
                 *filter = GotoFilter::Error;
-                *selected = 0;
-                *scroll = 0;
+                *selected_block_id = None;
             }
             KeyCode::Char('w') => {
                 *filter = GotoFilter::Working;
-                *selected = 0;
-                *scroll = 0;
+                *selected_block_id = None;
             }
             KeyCode::Char('d') => {
                 *filter = GotoFilter::Done;
-                *selected = 0;
-                *scroll = 0;
+                *selected_block_id = None;
             }
             KeyCode::Char('i') => {
                 *filter = GotoFilter::Idle;
-                *selected = 0;
-                *scroll = 0;
+                *selected_block_id = None;
             }
             KeyCode::Char('a') => {
                 *filter = GotoFilter::All;
-                *selected = 0;
-                *scroll = 0;
+                *selected_block_id = None;
             }
             // `s` cycles session filter (None -> s1 -> s2 -> ... -> None) for >10 sessions.
             KeyCode::Char('s') => {
@@ -768,8 +779,7 @@ impl InputRouter {
                         .position(|s| s == cur)
                         .and_then(|pos| sids.get(pos + 1).cloned()),
                 };
-                *selected = 0;
-                *scroll = 0;
+                *selected_block_id = None;
             }
             _ => {}
         }
@@ -1279,6 +1289,7 @@ mod tests {
                 label: "work".into(),
                 active: true,
                 state: crate::rex::activity::ProgramState::Blocked,
+                attention_state: Some(crate::rex::activity::ProgramState::Blocked),
                 blocked_kind: Some(crate::rex::activity::BlockedKind::Permission),
                 progress: None,
                 unseen_bell: false,
@@ -1289,6 +1300,7 @@ mod tests {
                 label: "side".into(),
                 active: false,
                 state: crate::rex::activity::ProgramState::Idle,
+                attention_state: None,
                 blocked_kind: None,
                 progress: None,
                 unseen_bell: false,

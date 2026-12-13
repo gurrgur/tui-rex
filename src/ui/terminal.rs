@@ -315,6 +315,15 @@ fn draw_pane_header(
 
     let label = info.map(|i| i.label.as_str()).unwrap_or(&pane.block_id);
     let mut title = format!(" {}", sanitize_label(label, 24));
+    if zoomed && focused {
+        title.push_str(" [Zoomed]");
+    }
+    if let Some(i) = info
+        && !i.owned_by_self
+        && let Some(fr) = frame
+    {
+        title.push_str(&format!(" ({}x{})", fr.cols, fr.rows));
+    }
     if let Some(i) = info {
         if i.state != ProgramState::Idle {
             title.push_str(&format!(" · {}", i.state.label(i.blocked_kind)));
@@ -327,15 +336,6 @@ fn draw_pane_header(
         if let Some(msg) = i.status_msg.as_deref() {
             title.push_str(&format!(" — {}", sanitize_label(msg, 24)));
         }
-    }
-    if zoomed && focused {
-        title.push_str(" [Zoomed]");
-    }
-    if let Some(i) = info
-        && !i.owned_by_self
-        && let Some(fr) = frame
-    {
-        title.push_str(&format!(" ({}x{})", fr.cols, fr.rows));
     }
     let btn_reserved = if pane.zoom_btn.is_some() { 9 } else { 0 };
     let max_title = usize::from(area.width.saturating_sub(btn_reserved));

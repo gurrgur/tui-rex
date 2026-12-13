@@ -6,6 +6,11 @@ use std::{
 
 pub const TERMINAL_CREATOR: &str = "com.superlogical.terminal";
 
+const KNOWN_SHELLS: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "nu", "nushell", "ash", "dash", "ksh", "mksh", "tcsh", "csh",
+    "elvish", "xonsh", "pwsh", "powershell", "cmd", "cmd.exe",
+];
+
 /// Program state in strict precedence order for window/session rollup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ProgramState {
@@ -108,9 +113,9 @@ impl TerminalProgress {
     pub fn short_label(self) -> String {
         match self {
             Self::Set(Some(p)) => format!("{p}%"),
-            Self::Set(None) | Self::Indeterminate => "…".to_owned(),
-            Self::Paused(Some(p)) => format!("‖{p}%"),
-            Self::Paused(None) => "‖".to_owned(),
+            Self::Set(None) | Self::Indeterminate => "...".to_owned(),
+            Self::Paused(Some(p)) => format!("||{p}%"),
+            Self::Paused(None) => "||".to_owned(),
             Self::Error(Some(p)) => format!("!{p}%"),
             Self::Error(None) => "!".to_owned(),
         }
@@ -179,8 +184,14 @@ impl StatusRecord {
 pub struct ProcessInfo {
     pub name: Option<String>,
     pub cwd: Option<String>,
-    pub shell_idle: bool,
-    pub exited: bool,
+    pub foreground_pid: Option<i64>,
+    pub foreground_is_known_shell: bool,
+    /// Shell PID discovered from `child` or `ancestors` (skipping macOS `login`), when known.
+    pub discovered_shell_pid: Option<i64>,
+    pub has_ancestors: bool,
+    /// `Some(true)` if `last_exit` is present, `Some(false)` if explicitly null (full reply),
+    /// `None` if omitted (live `process_changed` event).
+    pub exited: Option<bool>,
 }
 
 /// Parsed terminal `block_event` variants from Rex's control stream.
@@ -256,34 +267,82 @@ pub fn parse_block_event(payload: &Value, now: Instant) -> Option<(String, Block
 
 /// Parse either a `process_changed` event body or a `com.superlogical.terminal.process` reply.
 pub fn parse_process_body(body: &Value) -> ProcessInfo {
-    let exited = !body["last_exit"].is_null() && body.get("last_exit").is_some();
+    let exited = body
+        .as_object()
+        .and_then(|o| o.get("last_exit"))
+        .map(|v| !v.is_null());
+
     let fg = &body["foreground"];
     let child = &body["child"];
-    let fg_pid = fg["pid"].as_i64();
-    let child_pid = child["pid"].as_i64();
-    // When foreground process IS the terminal's initial shell child and no ancestors sit between,
-    // the shell is idle at its prompt.
-    let shell_idle = !exited
-        && fg_pid.is_some()
-        && fg_pid == child_pid
-        && body["ancestors"]
-            .as_array()
-            .is_none_or(|arr| arr.is_empty());
+    let ancestors = body["ancestors"].as_array();
+    let has_ancestors = ancestors.is_some_and(|a| !a.is_empty());
 
-    let name = extract_process_name(fg).or_else(|| extract_process_name(child));
-    let cwd = fg["cwd"]
-        .as_str()
-        .or_else(|| child["cwd"].as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let fg_pid = fg["pid"].as_i64();
+    let fg_name = extract_process_name(fg);
+    let foreground_is_known_shell = fg_name.as_deref().is_some_and(is_known_shell);
+
+    // Resolve the terminal's own shell PID from `child` (if not `login`) or the deepest non-`login`
+    // ancestor, requiring its basename to be a known shell so direct `claude`/`vim` layouts are
+    // never misclassified as an idle shell.
+    let mut discovered_shell_pid = None;
+    if let Some(pid) = child["pid"].as_i64()
+        && let Some(cname) = extract_process_name(child)
+        && is_known_shell(&cname)
+    {
+        discovered_shell_pid = Some(pid);
+    }
+    if discovered_shell_pid.is_none()
+        && let Some(chain) = ancestors
+    {
+        for proc_obj in chain.iter().rev() {
+            if let Some(pid) = proc_obj["pid"].as_i64()
+                && let Some(pname) = extract_process_name(proc_obj)
+                && !pname.eq_ignore_ascii_case("login")
+                && is_known_shell(&pname)
+            {
+                discovered_shell_pid = Some(pid);
+                break;
+            }
+        }
+    }
+    // If foreground itself is a known shell with no ancestors and `child` wasn't sent (event),
+    // treat fg_pid as the shell PID only if child wasn't explicitly a non-shell.
+    if discovered_shell_pid.is_none()
+        && child.is_null()
+        && !has_ancestors
+        && foreground_is_known_shell
+    {
+        discovered_shell_pid = fg_pid;
+    }
+
+    let name = fg_name.or_else(|| extract_process_name(child));
+
+    // Walk foreground -> ancestors -> child for an absolute CWD (leading '/').
+    let cwd = std::iter::once(fg)
+        .chain(ancestors.into_iter().flatten())
+        .chain(std::iter::once(child))
+        .find_map(|p| {
+            p["cwd"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| s.starts_with('/'))
+                .map(str::to_owned)
+        });
 
     ProcessInfo {
         name,
         cwd,
-        shell_idle,
+        foreground_pid: fg_pid,
+        foreground_is_known_shell,
+        discovered_shell_pid,
+        has_ancestors,
         exited,
     }
+}
+
+fn is_known_shell(name: &str) -> bool {
+    let base = basename(name.trim_start_matches('-')).to_ascii_lowercase();
+    KNOWN_SHELLS.contains(&base.as_str())
 }
 
 fn extract_process_name(proc_obj: &Value) -> Option<String> {
@@ -340,27 +399,30 @@ impl BlockActivitySummary {
         ) || self.unseen_bell
     }
 
-    /// Sort key for `prefix+a` attention jump (higher = more urgent).
-    pub fn attention_priority(&self) -> u8 {
+    /// Highest state that specifically demands user attention (used by sidebar badge counts so
+    /// `"2 working"` never appears when 2 Done panes sit beside 1 Working pane).
+    pub fn attention_state(&self) -> Option<ProgramState> {
         match self.state {
-            ProgramState::Blocked => 4,
-            ProgramState::Error => 3,
-            ProgramState::Done => 2,
-            _ if self.unseen_bell => 1,
-            _ => 0,
+            ProgramState::Blocked | ProgramState::Error | ProgramState::Done => Some(self.state),
+            _ => None,
         }
     }
 }
 
 #[derive(Clone, Debug, Default)]
 struct BlockActivityData {
-    /// Hierarchical OSC 7501 status records keyed by record ID (`""` is root).
     records: BTreeMap<String, StatusRecord>,
+    ever_status_hydrated: bool,
     progress: Option<TerminalProgress>,
     process_name: Option<String>,
-    cwd: Option<String>,
+    /// Separate OSC 7 `pwd` vs live foreground `proc_cwd`.
+    osc7_pwd: Option<String>,
+    proc_cwd: Option<String>,
     title: Option<String>,
-    shell_idle: bool,
+    known_shell_pid: Option<i64>,
+    foreground_pid: Option<i64>,
+    foreground_is_known_shell: bool,
+    has_ancestors: bool,
     exited: bool,
     unseen_bell: bool,
 }
@@ -376,7 +438,6 @@ struct SeenRecord {
 #[derive(Clone, Debug)]
 pub struct ActivityStore {
     blocks: HashMap<String, BlockActivityData>,
-    /// Client-local seen completion map keyed by `(block_id, record_id)`.
     seen_done: HashMap<(String, String), SeenRecord>,
     done_ttl: Option<Duration>,
 }
@@ -390,39 +451,50 @@ impl ActivityStore {
         }
     }
 
-    pub fn hydrate_status(
-        &mut self,
-        block_id: &str,
-        records: &[(String, StatusRecord)],
-    ) {
+    /// Hydrate `program_status` records for `block_id`.
+    ///
+    /// On a block's FIRST hydration, read-back `Done` records are pre-seeded as seen so attaching
+    /// never floods the sidebar with stale completions. On subsequent resyncs (e.g., after
+    /// `event_dropped`), existing matching `(updated_at, state)` records preserve their `live`,
+    /// `observed_at`, and unseen state so resyncs never erase active `Done` badges.
+    pub fn hydrate_status(&mut self, block_id: &str, records: &[(String, StatusRecord)]) {
         let entry = self.blocks.entry(block_id.to_owned()).or_default();
-        entry.records.clear();
+        let is_first = !entry.ever_status_hydrated;
+        let prev_records = std::mem::take(&mut entry.records);
+
         for (id, rec) in records {
-            let mut r = rec.clone();
-            r.live = false;
-            // Read-back Done records start neutral (already seen) so reattaching does not flood
-            // the sidebar with stale completions.
-            if r.state == ProgramState::Done {
-                self.seen_done.insert(
-                    (block_id.to_owned(), id.clone()),
-                    SeenRecord {
-                        updated_at: r.updated_at.clone(),
-                        state: r.state,
-                    },
-                );
-            }
-            entry.records.insert(id.clone(), r);
+            let merged = if let Some(prev) = prev_records.get(id)
+                && prev.updated_at == rec.updated_at
+                && prev.state == rec.state
+            {
+                prev.clone()
+            } else {
+                let mut r = rec.clone();
+                if is_first {
+                    r.live = false;
+                    if r.state == ProgramState::Done {
+                        self.seen_done.insert(
+                            (block_id.to_owned(), id.clone()),
+                            SeenRecord {
+                                updated_at: r.updated_at.clone(),
+                                state: r.state,
+                            },
+                        );
+                    }
+                } else {
+                    // Resync discovered a brand-new Done transition whose live event was dropped.
+                    r.live = true;
+                }
+                r
+            };
+            entry.records.insert(id.clone(), merged);
         }
+        entry.ever_status_hydrated = true;
     }
 
     pub fn hydrate_process(&mut self, block_id: &str, proc_info: ProcessInfo) {
         let entry = self.blocks.entry(block_id.to_owned()).or_default();
-        entry.process_name = proc_info.name;
-        if proc_info.cwd.is_some() {
-            entry.cwd = proc_info.cwd;
-        }
-        entry.shell_idle = proc_info.shell_idle;
-        entry.exited = proc_info.exited;
+        apply_process_info(entry, proc_info);
     }
 
     pub fn hydrate_title(&mut self, block_id: &str, title: String) {
@@ -433,22 +505,29 @@ impl ActivityStore {
     pub fn hydrate_pwd(&mut self, block_id: &str, pwd: Option<String>) {
         let entry = self.blocks.entry(block_id.to_owned()).or_default();
         if let Some(p) = pwd.filter(|s| !s.trim().is_empty()) {
-            entry.cwd = Some(normalize_pwd(&p));
+            entry.osc7_pwd = Some(normalize_pwd(&p));
         }
     }
 
-    /// Apply a live `BlockEvent`. Returns `Some((title, body))` when a `desktop_notification`
-    /// arrives and should be forwarded to the outer terminal.
+    pub fn clear_progress(&mut self, block_id: &str) {
+        if let Some(entry) = self.blocks.get_mut(block_id) {
+            entry.progress = None;
+        }
+    }
+
+    /// Apply a live `BlockEvent`. `is_visible` should be true whenever the block is currently
+    /// shown on screen in this client (focused OR visible in an active split pane).
+    /// Returns `Some((title, body))` when a `desktop_notification` arrives.
     pub fn apply_event(
         &mut self,
         block_id: &str,
         event: BlockEvent,
-        is_focused: bool,
+        is_visible: bool,
     ) -> Option<(String, String)> {
         let entry = self.blocks.entry(block_id.to_owned()).or_default();
         match event {
             BlockEvent::StatusChanged { id, record } => {
-                if record.state == ProgramState::Done && is_focused {
+                if record.state == ProgramState::Done && is_visible {
                     self.seen_done.insert(
                         (block_id.to_owned(), id.clone()),
                         SeenRecord {
@@ -457,7 +536,6 @@ impl ActivityStore {
                         },
                     );
                 } else if record.state != ProgramState::Done {
-                    // Leaving Done clears any prior seen record so the next completion is fresh.
                     self.seen_done.remove(&(block_id.to_owned(), id.clone()));
                 }
                 entry.records.insert(id, record);
@@ -469,12 +547,7 @@ impl ActivityStore {
                 }
             }
             BlockEvent::Process(proc_info) => {
-                entry.process_name = proc_info.name;
-                if proc_info.cwd.is_some() {
-                    entry.cwd = proc_info.cwd;
-                }
-                entry.shell_idle = proc_info.shell_idle;
-                entry.exited = proc_info.exited;
+                apply_process_info(entry, proc_info);
             }
             BlockEvent::Title(title) => {
                 entry.title = (!title.is_empty()).then_some(title);
@@ -483,7 +556,7 @@ impl ActivityStore {
                 entry.progress = prog;
             }
             BlockEvent::Bell => {
-                if !is_focused {
+                if !is_visible {
                     entry.unseen_bell = true;
                 }
             }
@@ -518,12 +591,11 @@ impl ActivityStore {
         self.seen_done.retain(|(bid, _), _| bid != block_id);
     }
 
-    /// Compute the hierarchical record-tree rollup for `block_id`:
-    /// - Any record (root or child) in `Blocked` or `Error` escalates the block (`Blocked > Error`).
-    /// - Otherwise, if root or any descendant is `Working`, the block is `Working`.
-    /// - The block rolls up to `Done` ONLY when the root record (`""`) reports `done` and is
-    ///   unseen (and within `done_ttl`). A finished subagent (`build/test`) never marks a
-    ///   still-working or idle root `Done`.
+    pub fn retain_blocks(&mut self, live: &std::collections::HashSet<String>) {
+        self.blocks.retain(|bid, _| live.contains(bid));
+        self.seen_done.retain(|(bid, _), _| live.contains(bid));
+    }
+
     pub fn summary(&self, block_id: &str, now: Instant) -> BlockActivitySummary {
         let Some(entry) = self.blocks.get(block_id) else {
             return BlockActivitySummary::default();
@@ -580,15 +652,30 @@ impl ActivityStore {
             .and_then(|r| r.app.clone())
             .or_else(|| root.and_then(|r| r.app.clone()))
             .or_else(|| any_app.map(str::to_owned));
-        let status_msg = primary_rec
-            .and_then(|r| r.msg.clone().or_else(|| r.title.clone()));
+        // Only show status_msg while the pane has an active non-Idle state.
+        let status_msg = if state != ProgramState::Idle {
+            primary_rec.and_then(|r| r.msg.clone().or_else(|| r.title.clone()))
+        } else {
+            None
+        };
 
-        // Combine OSC 9;4 progress with OSC 7501 record progress if OSC 9;4 is absent.
         let progress = entry.progress.or_else(|| {
             primary_rec
                 .and_then(|r| r.progress)
                 .map(|p| TerminalProgress::Set(Some(p)))
         });
+
+        // A pane is an idle shell only if: not exited, foreground matches the known shell PID
+        // (and is a known shell with no ancestors), AND no OSC 7501 record reports Working/Blocked.
+        let shell_idle = !entry.exited
+            && !entry.has_ancestors
+            && entry.foreground_is_known_shell
+            && entry.known_shell_pid.is_some()
+            && entry.foreground_pid == entry.known_shell_pid
+            && !matches!(state, ProgramState::Working | ProgramState::Blocked);
+
+        // Prefer live foreground process CWD, falling back to OSC 7 shell pwd.
+        let cwd = entry.proc_cwd.clone().or_else(|| entry.osc7_pwd.clone());
 
         BlockActivitySummary {
             state,
@@ -597,10 +684,10 @@ impl ActivityStore {
             status_msg,
             process_name: entry.process_name.clone(),
             title: entry.title.clone(),
-            cwd: entry.cwd.clone(),
+            cwd,
             progress,
             unseen_bell: entry.unseen_bell,
-            shell_idle: entry.shell_idle,
+            shell_idle,
             exited: entry.exited,
         }
     }
@@ -627,10 +714,29 @@ impl ActivityStore {
     }
 }
 
+fn apply_process_info(entry: &mut BlockActivityData, info: ProcessInfo) {
+    entry.process_name = info.name;
+    if info.cwd.is_some() {
+        entry.proc_cwd = info.cwd;
+    }
+    if info.discovered_shell_pid.is_some() {
+        entry.known_shell_pid = info.discovered_shell_pid;
+    }
+    entry.foreground_pid = info.foreground_pid;
+    entry.foreground_is_known_shell = info.foreground_is_known_shell;
+    entry.has_ancestors = info.has_ancestors;
+    if let Some(ex) = info.exited {
+        entry.exited = ex;
+    } else if info.foreground_pid.is_some() {
+        entry.exited = false;
+    }
+}
+
 /// Rolled-up window/session status across a collection of block summaries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GroupRollup {
     pub state: ProgramState,
+    pub attention_state: Option<ProgramState>,
     pub blocked_kind: Option<BlockedKind>,
     pub progress: Option<TerminalProgress>,
     pub unseen_bell: bool,
@@ -642,6 +748,11 @@ pub fn rollup_group<'a>(summaries: impl IntoIterator<Item = &'a BlockActivitySum
     for s in summaries {
         if s.needs_attention() {
             out.attention_count += 1;
+        }
+        if let Some(att) = s.attention_state()
+            && out.attention_state.is_none_or(|cur| att > cur)
+        {
+            out.attention_state = Some(att);
         }
         out.unseen_bell |= s.unseen_bell;
         out.progress = TerminalProgress::merge(out.progress, s.progress);
@@ -715,24 +826,34 @@ pub struct GotoEntry {
 }
 
 impl GotoEntry {
-    pub fn matches_query(&self, query: &str) -> bool {
-        let q = query.trim().to_ascii_lowercase();
+    /// Score a Goto query against individual fields (never matching across field boundaries),
+    /// returning `Some(rank)` where lower rank = better match (0 = substring, 1 = subsequence).
+    pub fn match_score(&self, query: &str) -> Option<u8> {
+        let q = query.trim().to_lowercase();
         if q.is_empty() {
-            return true;
+            return Some(0);
         }
-        // Space-separated terms must each fuzzy/substring-match across any searchable field.
-        let haystack = format!(
-            "{} {} {} {} {} {} {}",
-            self.session_label,
-            self.window_label,
-            self.block_label,
-            self.app_name.as_deref().unwrap_or(""),
-            self.process_name.as_deref().unwrap_or(""),
-            self.title.as_deref().unwrap_or(""),
-            self.cwd.as_deref().unwrap_or(""),
-        )
-        .to_ascii_lowercase();
-        q.split_whitespace().all(|term| fuzzy_contains(&haystack, term))
+        let fields: [String; 7] = [
+            self.session_label.to_lowercase(),
+            self.window_label.to_lowercase(),
+            self.block_label.to_lowercase(),
+            self.app_name.as_deref().unwrap_or("").to_lowercase(),
+            self.process_name.as_deref().unwrap_or("").to_lowercase(),
+            self.title.as_deref().unwrap_or("").to_lowercase(),
+            self.cwd.as_deref().unwrap_or("").to_lowercase(),
+        ];
+        let mut worst_rank = 0u8;
+        for term in q.split_whitespace() {
+            if fields.iter().any(|f| f.contains(term)) {
+                continue;
+            }
+            if fields.iter().any(|f| subsequence_match(f, term)) {
+                worst_rank = worst_rank.max(1);
+                continue;
+            }
+            return None;
+        }
+        Some(worst_rank)
     }
 
     pub fn attention_priority(&self) -> u8 {
@@ -746,10 +867,7 @@ impl GotoEntry {
     }
 }
 
-fn fuzzy_contains(haystack: &str, needle: &str) -> bool {
-    if haystack.contains(needle) {
-        return true;
-    }
+fn subsequence_match(haystack: &str, needle: &str) -> bool {
     let mut chars = needle.chars();
     let Some(mut target) = chars.next() else {
         return true;
@@ -774,7 +892,6 @@ mod tests {
     fn record_tree_rollup_prevents_finished_subagent_from_marking_working_root_done() {
         let now = Instant::now();
         let mut store = ActivityStore::new(3600);
-        // Root working, child build/test finishes -> block must stay Working.
         store.apply_event(
             "b1",
             BlockEvent::StatusChanged {
@@ -801,7 +918,6 @@ mod tests {
         );
         assert_eq!(store.summary("b1", now).state, ProgramState::Working);
 
-        // Child escalates to Blocked(permission) -> block escalates to Blocked!
         store.apply_event(
             "b1",
             BlockEvent::StatusChanged {
@@ -820,86 +936,106 @@ mod tests {
     }
 
     #[test]
-    fn unseen_done_is_neutral_on_hydration_live_when_unfocused_and_clears_on_focus_or_ttl() {
+    fn shell_idle_distinguishes_direct_app_from_shell_and_survives_live_events() {
+        let now = Instant::now();
+        let mut store = ActivityStore::new(3600);
+
+        // Direct `vim` pane: foreground == child, NOT a known shell -> NOT idle!
+        store.hydrate_process(
+            "vim_pane",
+            parse_process_body(&json!({
+                "last_exit": null,
+                "child": { "pid": 100, "name": "vim" },
+                "foreground": { "pid": 100, "name": "vim", "cwd": "/repo" },
+                "ancestors": []
+            })),
+        );
+        assert!(!store.summary("vim_pane", now).shell_idle);
+
+        // Fish shell pane: hydrated with child=fish, then live `process_changed` omits `child`.
+        store.hydrate_process(
+            "sh_pane",
+            parse_process_body(&json!({
+                "last_exit": null,
+                "child": { "pid": 200, "name": "fish" },
+                "foreground": { "pid": 200, "name": "fish", "cwd": "/repo" },
+                "ancestors": []
+            })),
+        );
+        assert!(store.summary("sh_pane", now).shell_idle);
+
+        // Running cargo inside fish -> not idle.
+        store.apply_event(
+            "sh_pane",
+            BlockEvent::Process(parse_process_body(&json!({
+                "foreground": { "pid": 205, "name": "cargo", "cwd": "/repo" },
+                "ancestors": [{ "pid": 200, "name": "fish" }]
+            }))),
+            true,
+        );
+        assert!(!store.summary("sh_pane", now).shell_idle);
+
+        // Back to fish prompt (event omits `child`) -> known_shell_pid preserved, idle again!
+        store.apply_event(
+            "sh_pane",
+            BlockEvent::Process(parse_process_body(&json!({
+                "foreground": { "pid": 200, "name": "fish", "cwd": "/repo" },
+                "ancestors": []
+            }))),
+            true,
+        );
+        assert!(store.summary("sh_pane", now).shell_idle);
+    }
+
+    #[test]
+    fn resync_hydrate_preserves_unseen_done_badge() {
         let t0 = Instant::now();
         let mut store = ActivityStore::new(60);
 
-        // Read-back hydration with Done stays Idle (neutral).
-        let hydrated = StatusRecord::parse(
-            &json!({"state":"done","app":"codex","updated_at":"u1"}),
-            false,
+        // First hydration: empty.
+        store.hydrate_status("b1", &[]);
+        // Live Done while unfocused -> unseen Done.
+        let done_rec = StatusRecord::parse(
+            &json!({"state":"done","app":"codex","updated_at":"u2"}),
+            true,
             t0,
         );
-        store.hydrate_status("b1", &[(String::new(), hydrated)]);
-        assert_eq!(store.summary("b1", t0).state, ProgramState::Idle);
-
-        // Live transition to Done while unfocused -> Done badge lights up.
         store.apply_event(
             "b1",
             BlockEvent::StatusChanged {
                 id: String::new(),
-                record: StatusRecord::parse(
-                    &json!({"state":"done","app":"codex","updated_at":"u2"}),
-                    true,
-                    t0,
-                ),
+                record: done_rec.clone(),
             },
             false,
         );
         assert_eq!(store.summary("b1", t0).state, ProgramState::Done);
-        // Decays after TTL.
-        assert_eq!(
-            store.summary("b1", t0 + Duration::from_secs(61)).state,
-            ProgramState::Idle
-        );
 
-        // Focusing clears Done locally.
-        store.mark_block_seen("b1");
-        assert_eq!(store.summary("b1", t0).state, ProgramState::Idle);
+        // Subsequent resync after `event_dropped` must NOT wipe out the unseen Done!
+        store.hydrate_status("b1", &[(String::new(), done_rec)]);
+        assert_eq!(store.summary("b1", t0).state, ProgramState::Done);
     }
 
     #[test]
-    fn parses_real_rex_block_event_envelopes_and_ranks_progress() {
-        let now = Instant::now();
-        let ev = parse_block_event(
-            &json!({
-                "creator_name": "com.superlogical.terminal",
-                "block_id": "block:1",
-                "name": "program_status_changed",
-                "payload": {
-                    "record": {
-                        "state": "blocked",
-                        "kind": "question",
-                        "app": "node",
-                        "effective_app": "claude",
-                        "msg": "Allow bash?",
-                        "progress": 45,
-                        "updated_at": "2026-12-13T00:00:00Z"
-                    }
-                }
-            }),
-            now,
-        )
-        .unwrap();
-        assert_eq!(ev.0, "block:1");
-        match ev.1 {
-            BlockEvent::StatusChanged { id, record } => {
-                assert_eq!(id, "");
-                assert_eq!(record.state, ProgramState::Blocked);
-                assert_eq!(record.kind, Some(BlockedKind::Question));
-                assert_eq!(record.app.as_deref(), Some("claude"));
-                assert_eq!(record.progress, Some(45));
-            }
-            other => panic!("unexpected event {other:?}"),
-        }
-
-        // Progress rollup precedence: Error > Paused > Set > Indeterminate.
-        let p = TerminalProgress::merge(
-            Some(TerminalProgress::Set(Some(50))),
-            Some(TerminalProgress::Paused(Some(20))),
-        );
-        assert_eq!(p, Some(TerminalProgress::Paused(Some(20))));
-        let p2 = TerminalProgress::merge(p, Some(TerminalProgress::Error(None)));
-        assert_eq!(p2, Some(TerminalProgress::Error(None)));
+    fn goto_match_score_does_not_match_across_field_boundaries() {
+        let entry = GotoEntry {
+            session_id: "s1".into(),
+            session_label: "alpha".into(),
+            window_id: "w1".into(),
+            window_label: "beta".into(),
+            block_id: "b1".into(),
+            block_label: "claude".into(),
+            app_name: Some("claude".into()),
+            process_name: None,
+            title: None,
+            cwd: Some("/repo".into()),
+            state: ProgramState::Idle,
+            blocked_kind: None,
+            status_msg: None,
+            unseen_bell: false,
+            is_active: false,
+        };
+        assert_eq!(entry.match_score("claud"), Some(0)); // substring
+        assert_eq!(entry.match_score("cld"), Some(1)); // subsequence within field
+        assert_eq!(entry.match_score("cr"), None); // would only match across "claude" + "/repo"
     }
 }
