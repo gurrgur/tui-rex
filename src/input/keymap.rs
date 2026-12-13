@@ -70,7 +70,10 @@ impl Chord {
             "tab" => KeyCode::Tab,
             "enter" | "return" => KeyCode::Enter,
             "esc" | "escape" => KeyCode::Esc,
-            f if f.len() > 1 && f.starts_with('f') && f[1..].parse::<u8>().is_ok_and(|n| (1..=12).contains(&n)) => {
+            f if f.len() > 1
+                && f.starts_with('f')
+                && f[1..].parse::<u8>().is_ok_and(|n| (1..=12).contains(&n)) =>
+            {
                 KeyCode::F(f[1..].parse().unwrap())
             }
             k => {
@@ -82,8 +85,12 @@ impl Chord {
             }
         };
         let modless_ok = matches!(code, KeyCode::F(_));
-        if !modless_ok && !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) {
-            bail!("binding `{spec}` must include ctrl, alt or super (plain keys belong to the pane)");
+        if !modless_ok
+            && !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        {
+            bail!(
+                "binding `{spec}` must include ctrl, alt or super (plain keys belong to the pane)"
+            );
         }
         Ok(Self { mods, code })
     }
@@ -112,7 +119,8 @@ impl Chord {
     /// Without the kitty protocol a `ctrl+shift+<char>` press is the same byte as `ctrl+<char>`,
     /// so binding it would steal the plain ctrl chord from the pane (REDESIGN.md §3.4).
     pub fn needs_kitty(&self) -> bool {
-        self.mods.contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        self.mods
+            .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
             && matches!(self.code, KeyCode::Char(_))
     }
 
@@ -169,6 +177,7 @@ impl Keymap {
         let mut user_owner: HashMap<Chord, Command> = HashMap::new();
         for (name, binding) in keys {
             if name == "prefix" {
+                warnings.push("[keys] prefix is no longer used: rtui has no prefix key".into());
                 continue;
             }
             let id = match LEGACY_NAMES.iter().find(|(old, _)| old == name) {
@@ -222,7 +231,9 @@ impl Keymap {
     }
 
     pub fn defaults() -> Self {
-        Self::from_config(&BTreeMap::new()).expect("defaults are valid").0
+        Self::from_config(&BTreeMap::new())
+            .expect("defaults are valid")
+            .0
     }
 
     /// Drop chords a legacy (non-kitty) terminal cannot tell apart from pane keys.
@@ -235,7 +246,10 @@ impl Keymap {
 
     pub fn lookup(&self, event: &KeyEvent) -> Option<Command> {
         let chord = Chord::from_event(event)?;
-        self.bindings.iter().find(|(c, _)| *c == chord).map(|(_, cmd)| *cmd)
+        self.bindings
+            .iter()
+            .find(|(c, _)| *c == chord)
+            .map(|(_, cmd)| *cmd)
     }
 
     /// First chord per command, for palette/menu/status hints.
@@ -260,7 +274,12 @@ mod tests {
     fn keys(entries: &[(&str, &[&str])]) -> BTreeMap<String, KeyBinding> {
         entries
             .iter()
-            .map(|(k, v)| (k.to_string(), KeyBinding::Many(v.iter().map(|s| s.to_string()).collect())))
+            .map(|(k, v)| {
+                (
+                    k.to_string(),
+                    KeyBinding::Many(v.iter().map(|s| s.to_string()).collect()),
+                )
+            })
             .collect()
     }
 
@@ -273,16 +292,31 @@ mod tests {
         let km = Keymap::defaults();
         let cs = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
         // kitty alternate keys: Char('T') + CONTROL.
-        assert_eq!(km.lookup(&ev(KeyCode::Char('T'), KeyModifiers::CONTROL)), Some(Command::TabNew));
-        assert_eq!(km.lookup(&ev(KeyCode::Char('t'), cs)), Some(Command::TabNew));
-        assert_eq!(km.lookup(&ev(KeyCode::Char('t'), KeyModifiers::CONTROL)), None);
+        assert_eq!(
+            km.lookup(&ev(KeyCode::Char('T'), KeyModifiers::CONTROL)),
+            Some(Command::TabNew)
+        );
+        assert_eq!(
+            km.lookup(&ev(KeyCode::Char('t'), cs)),
+            Some(Command::TabNew)
+        );
+        assert_eq!(
+            km.lookup(&ev(KeyCode::Char('t'), KeyModifiers::CONTROL)),
+            None
+        );
         // legacy ESC P (alt+shift+p) and xterm modified pgup.
         assert_eq!(
-            km.lookup(&ev(KeyCode::Char('P'), KeyModifiers::ALT | KeyModifiers::SHIFT)),
+            km.lookup(&ev(
+                KeyCode::Char('P'),
+                KeyModifiers::ALT | KeyModifiers::SHIFT
+            )),
             Some(Command::PaletteCommands)
         );
         assert_eq!(km.lookup(&ev(KeyCode::PageUp, cs)), Some(Command::TabPrev));
-        assert_eq!(km.lookup(&ev(KeyCode::Char(' '), cs)), Some(Command::PaneCopyMode));
+        assert_eq!(
+            km.lookup(&ev(KeyCode::Char(' '), cs)),
+            Some(Command::PaneCopyMode)
+        );
         assert_eq!(
             km.lookup(&ev(KeyCode::Char('t'), cs | KeyModifiers::SUPER)),
             None,
@@ -296,9 +330,15 @@ mod tests {
         assert!(km.retain_legacy_safe() > 0);
         let cs = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
         assert_eq!(km.lookup(&ev(KeyCode::Char('t'), cs)), None);
-        assert_eq!(km.lookup(&ev(KeyCode::Left, cs)), Some(Command::PaneFocus(crate::ui::layout::NavDirection::Left)));
         assert_eq!(
-            km.lookup(&ev(KeyCode::Char('P'), KeyModifiers::ALT | KeyModifiers::SHIFT)),
+            km.lookup(&ev(KeyCode::Left, cs)),
+            Some(Command::PaneFocus(crate::ui::layout::NavDirection::Left))
+        );
+        assert_eq!(
+            km.lookup(&ev(
+                KeyCode::Char('P'),
+                KeyModifiers::ALT | KeyModifiers::SHIFT
+            )),
             Some(Command::PaletteCommands)
         );
     }
@@ -311,24 +351,41 @@ mod tests {
             ("goto", &["ctrl+shift+t", "prefix+g"]),
         ]))
         .unwrap();
-        assert_eq!(km.lookup(&ev(KeyCode::Char('t'), KeyModifiers::ALT)), Some(Command::TabNew));
+        assert_eq!(
+            km.lookup(&ev(KeyCode::Char('t'), KeyModifiers::ALT)),
+            Some(Command::TabNew)
+        );
         // Default ctrl+shift+t now belongs to the migrated `goto` entry.
         assert_eq!(
             km.lookup(&ev(KeyCode::Char('T'), KeyModifiers::CONTROL)),
             Some(Command::PaletteGoto)
         );
-        assert_eq!(km.lookup(&ev(KeyCode::Char('W'), KeyModifiers::CONTROL)), None, "unbound");
+        assert_eq!(
+            km.lookup(&ev(KeyCode::Char('W'), KeyModifiers::CONTROL)),
+            None,
+            "unbound"
+        );
         assert_eq!(warnings.len(), 2, "{warnings:?}");
 
         let err = Keymap::from_config(&keys(&[("tab.new", &["alt+x"]), ("tab.close", &["alt+x"])]));
         assert!(err.unwrap_err().to_string().contains("bound to both"));
         assert!(Keymap::from_config(&keys(&[("nope", &["alt+x"])])).is_err());
-        assert!(Keymap::from_config(&keys(&[("tab.new", &["t"])])).is_err(), "plain keys rejected");
+        assert!(
+            Keymap::from_config(&keys(&[("tab.new", &["t"])])).is_err(),
+            "plain keys rejected"
+        );
     }
 
     #[test]
     fn labels_round_trip() {
-        for spec in ["ctrl+shift+t", "alt+shift+p", "ctrl+shift+pageup", "ctrl+shift+space", "f1", "ctrl+shift+left"] {
+        for spec in [
+            "ctrl+shift+t",
+            "alt+shift+p",
+            "ctrl+shift+pageup",
+            "ctrl+shift+space",
+            "f1",
+            "ctrl+shift+left",
+        ] {
             assert_eq!(Chord::parse(spec).unwrap().label(), spec);
         }
     }

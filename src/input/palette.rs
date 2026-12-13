@@ -80,7 +80,12 @@ pub fn entries(
             })
             .collect();
         return ranked(cmds, q, |e| match e {
-            PaletteEntry::Command { cmd, title, category, .. } => {
+            PaletteEntry::Command {
+                cmd,
+                title,
+                category,
+                ..
+            } => {
                 vec![title.clone(), category.to_string(), cmd.id().to_owned()]
             }
             _ => Vec::new(),
@@ -94,7 +99,10 @@ pub fn entries(
         .filter_map(|(i, e)| e.match_score(query).map(|s| (s, i, e)))
         .collect();
     scored.sort_by_key(|(s, i, _)| (*s, *i));
-    scored.into_iter().map(|(_, _, e)| PaletteEntry::Goto(e.clone())).collect()
+    scored
+        .into_iter()
+        .map(|(_, _, e)| PaletteEntry::Goto(e.clone()))
+        .collect()
 }
 
 fn ranked(
@@ -129,7 +137,8 @@ fn destinations(dest: &Dest, snap: &HostSnapshot) -> Vec<PaletteEntry> {
                 .filter(|(_, w)| Some(w.window_id.as_str()) != own_window && !w.active)
                 .filter_map(|(i, w)| {
                     // Anchor beside the tab's focused pane, else its first known pane.
-                    let in_tab = |e: &&GotoEntry| e.host_id == snap.host_id && e.window_id == w.window_id;
+                    let in_tab =
+                        |e: &&GotoEntry| e.host_id == snap.host_id && e.window_id == w.window_id;
                     let anchor = snap
                         .goto_entries
                         .iter()

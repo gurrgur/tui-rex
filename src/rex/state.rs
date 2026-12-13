@@ -213,7 +213,7 @@ pub struct HostState {
     pub active_session_id: Option<String>,
     pub active_window_id: Option<String>,
     pub active_block_id: Option<String>,
-    /// Per-session last-visited window ID for `prefix+Tab` toggle.
+    /// Per-session last-visited window ID for the `tab.last` toggle.
     pub previous_window_by_session: HashMap<String, String>,
     /// Cached descriptions from `session.describe_block` for non-terminal blocks.
     pub block_descriptions: HashMap<String, String>,
@@ -410,7 +410,7 @@ impl HostState {
         out
     }
 
-    /// Select a local window within the active session, recording the previous window for `prefix+Tab`.
+    /// Select a local window within the active session, recording the previous window for `tab.last`.
     pub fn select_local_window(&mut self, window_id: String) -> bool {
         let Some(sid) = self.active_session_id.clone() else {
             return false;

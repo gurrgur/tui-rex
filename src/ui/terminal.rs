@@ -1,4 +1,5 @@
 use crate::{
+    commands::{Command, key_hint},
     input::keys::UiMode,
     rex::{
         activity::ProgramState,
@@ -38,7 +39,6 @@ pub struct OuterCursor {
 pub struct UiRenderConfig {
     pub chrome: ChromeLayoutConfig,
     pub tab_numbers: bool,
-    pub prefix_label: String,
     pub truecolor: bool,
 }
 
@@ -126,33 +126,7 @@ pub fn draw_workspace(
         fallback_block,
     );
 
-    let nav_rows = if matches!(mode, UiMode::Navigate { .. }) {
-        crate::input::keys::navigate_rows(snap)
-    } else {
-        Vec::new()
-    };
-    let navigate_selected: Option<(&str, Option<&str>)> = match mode {
-        UiMode::Navigate {
-            selected_host_id,
-            selected_session_id,
-        } => {
-            let idx = crate::input::keys::resolve_navigate_index(
-                &nav_rows,
-                selected_host_id.as_deref(),
-                selected_session_id.as_deref(),
-            );
-            nav_rows.get(idx).map(|r| match r {
-                crate::input::keys::NavigateRow::HostHeader { host_id } => (host_id.as_str(), None),
-                crate::input::keys::NavigateRow::Session {
-                    host_id,
-                    session_id,
-                    ..
-                } => (host_id.as_str(), Some(session_id.as_str())),
-            })
-        }
-        _ => None,
-    };
-    draw_sidebar(f, snap, &mut layout, &cfg.prefix_label, navigate_selected);
+    draw_sidebar(f, snap, &mut layout);
     draw_tab_bar(f, snap, &mut layout, mode, cfg.tab_numbers);
 
     let focused_block_id = snap.target.as_ref().map(|t| t.block_id.as_str());
@@ -205,8 +179,9 @@ pub fn draw_workspace(
                 layout.viewport_rect,
                 "Empty Session",
                 &format!(
-                    "Session `{label}` has no windows.\n\nPress `{} c` to create a tab or `{} q` to detach.",
-                    cfg.prefix_label, cfg.prefix_label
+                    "Session `{label}` has no windows.\n\nPress `{}` to create a tab or `{}` for commands.",
+                    key_hint(Command::TabNew),
+                    key_hint(Command::PaletteCommands)
                 ),
             );
         }
@@ -243,7 +218,6 @@ pub fn draw_workspace(
                     pane.content_rect,
                     info,
                     frame,
-                    &cfg.prefix_label,
                     cfg.truecolor,
                     copy_cursor,
                 );
@@ -275,11 +249,11 @@ pub fn draw_workspace(
     }
 
     if layout.status_bar_rect.height > 0 {
-        draw_status_bar(f, layout.status_bar_rect, snap, mode, &cfg.prefix_label);
+        draw_status_bar(f, layout.status_bar_rect, snap, mode);
     }
 
     // Overlays draw last and own the outer cursor (e.g., Prompt input bar).
-    let overlay_cursor = draw_overlay(f, total, mode, snap, &mut layout, &cfg.prefix_label);
+    let overlay_cursor = draw_overlay(f, total, mode, snap, &mut layout);
     let final_cursor = if mode.is_overlay() {
         overlay_cursor
     } else {
@@ -355,7 +329,6 @@ fn draw_floating_layer(
             pane.content_rect,
             info,
             frame,
-            &cfg.prefix_label,
             cfg.truecolor,
             copy_cursor,
         );
@@ -508,7 +481,6 @@ fn draw_pane_content(
     area: Rect,
     info: Option<&PaneInfo>,
     frame: Option<&Frame>,
-    prefix_label: &str,
     truecolor: bool,
     copy_cursor: Option<(u16, u16)>,
 ) -> Option<OuterCursor> {
@@ -519,8 +491,10 @@ fn draw_pane_content(
                 area,
                 "Stream Error",
                 &format!(
-                    "{}\n\nPress `{prefix_label} R` to retry.",
-                    sanitize_label(err, 200)
+                    "{}\n\nRun `{}` from the command palette ({}) to retry.",
+                    sanitize_label(err, 200),
+                    Command::HostRetry.spec().title,
+                    key_hint(Command::PaletteCommands)
                 ),
             );
             return None;
@@ -724,7 +698,6 @@ fn draw_status_bar(
     area: Rect,
     snap: &HostSnapshot,
     mode: &UiMode,
-    prefix_label: &str,
 ) {
     let mut spans = Vec::new();
     let title = match snap.target.as_ref() {
@@ -755,17 +728,17 @@ fn draw_status_bar(
                 .bg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ));
-    } else if !snap.shadowed_bindings.is_empty() && *mode == UiMode::Prefix {
+    } else if !snap.shadowed_bindings.is_empty() && *mode == UiMode::Terminal {
         spans.push(Span::styled(
-            format!(" ! {} shadows server keymap ({} ?) ", prefix_label, prefix_label),
+            format!(
+                " ! rtui shortcuts shadow {} rex binding(s): see Commands ",
+                snap.shadowed_bindings.len()
+            ),
             Style::default().fg(Color::Yellow),
         ));
     }
 
     let hint_text = match mode {
-        UiMode::Navigate { .. } => {
-            "  j/k: select · Enter: switch · N/R/D: new/rename/destroy · Esc: exit".to_owned()
-        }
         UiMode::Resize => "  h/j/k/l: resize 5% · Shift: 1% · Enter/Esc: exit".to_owned(),
         UiMode::Copy {
             block_id,
@@ -809,7 +782,7 @@ fn draw_status_bar(
             }
         }
         UiMode::ContextMenu { .. } => "  j/k: select · Enter: run · Esc: close".to_owned(),
-        _ => format!("  {prefix_label} ?: help · {prefix_label} q: detach"),
+        _ => format!("  {}: commands", key_hint(Command::PaletteCommands)),
     };
     spans.push(Span::styled(hint_text, Style::default().fg(Color::Gray)));
 
@@ -941,7 +914,6 @@ mod tests {
                 pane_headers: PaneHeaderMode::Hidden,
             },
             tab_numbers: true,
-            prefix_label: "ctrl+b".into(),
             truecolor: true,
         };
 

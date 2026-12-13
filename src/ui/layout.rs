@@ -577,7 +577,7 @@ pub enum NavDirection {
     Down,
 }
 
-/// Find the nearest neighboring pane in `dir` from `focused_id` (used for `prefix+H/J/K/L` swaps).
+/// Find the nearest neighboring pane in `dir` from `focused_id` (focus and swap commands).
 pub fn find_neighbor_block(
     panes: &[PaneSlot],
     focused_id: &str,
@@ -640,7 +640,7 @@ fn ranges_overlap(a0: u16, a1: u16, b0: u16, b1: u16) -> bool {
     a0 < b1 && b0 < a1
 }
 
-/// Target border resolved for keyboard Resize mode (`prefix+r`).
+/// Target border resolved for keyboard Resize mode.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResizeStepTarget {
     pub direction: SplitDirection,

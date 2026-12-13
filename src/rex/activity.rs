@@ -769,7 +769,7 @@ pub fn rollup_group<'a>(summaries: impl IntoIterator<Item = &'a BlockActivitySum
     out
 }
 
-/// State quick-filter in the Goto picker (`prefix+g`).
+/// State quick-filter in the palette's goto view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GotoFilter {
     #[default]
@@ -817,7 +817,7 @@ impl GotoFilter {
     }
 }
 
-/// Flattened block row for the Goto picker (`prefix+g`) and `prefix+a` attention queue.
+/// Flattened block row for the palette's goto view and the `pane.next_attention` queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GotoEntry {
     pub host_id: String,

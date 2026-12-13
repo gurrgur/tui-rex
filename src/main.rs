@@ -68,7 +68,6 @@ fn main() -> Result<()> {
 
     let mut persisted = UiStateStore::load_default();
     let endpoint = resolve_endpoint(cli.server.as_deref(), &cfg.connection.default_server);
-    let prefix = cfg.prefix_key()?;
     let (mut keymap, mut warnings) = cfg.keymap()?;
     let truecolor = detect_truecolor();
     let host_name = hostname_label();
@@ -110,8 +109,7 @@ fn main() -> Result<()> {
         );
     }
     set_chord_labels(keymap.labels());
-    let mut shortcut_specs = keymap.chord_specs();
-    shortcut_specs.push(cfg.prefix_spec().to_owned());
+    let shortcut_specs = keymap.chord_specs();
     let mut manager = HostManager::spawn(
         HostConfig {
             host_id: "local".to_owned(),
@@ -138,7 +136,6 @@ fn main() -> Result<()> {
         chrome,
         cfg.ui.tab_numbers,
         cfg.ui.forward_notifications,
-        cfg.prefix_spec().to_owned(),
         truecolor,
         move |rects| {
             let _ = vp_tx.send((rects, query_cell_px()));
@@ -153,7 +150,6 @@ fn main() -> Result<()> {
         &mut manager,
         vp_rx,
         render.mailbox(),
-        prefix,
         keymap,
         cfg.ui.close_confirm.clone(),
         &mut chrome,
@@ -198,14 +194,13 @@ async fn run_input_loop(
     manager: &mut HostManager,
     mut vp_rx: mpsc::UnboundedReceiver<ViewportUpdate>,
     mailbox: RenderMailbox,
-    prefix: rtui::config::PrefixKey,
     keymap: Keymap,
     close_confirm: String,
     chrome: &mut ChromeLayoutConfig,
 ) -> Result<()> {
     let mut current_snap = manager.latest();
     let mut events = EventStream::new();
-    let mut router = InputRouter::new(prefix, close_confirm, guard.kitty_enhanced())
+    let mut router = InputRouter::new(close_confirm, guard.kitty_enhanced())
         .with_keymap(keymap);
     let mut mouse = MouseController::default();
 
@@ -376,12 +371,6 @@ fn dispatch_action(
     mailbox: &RenderMailbox,
     current_snap: &mut HostSnapshot,
 ) -> bool {
-    if matches!(router.mode(), rtui::input::keys::UiMode::Navigate { .. })
-        && !chrome.sidebar_visible
-    {
-        chrome.sidebar_visible = true;
-        mailbox.set_chrome(*chrome);
-    }
     mailbox.set_mode(router.mode().clone());
     match action {
         InputAction::None | InputAction::ModeChanged => {}

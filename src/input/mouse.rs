@@ -98,17 +98,7 @@ impl MouseController {
             } else {
                 self.drag = None;
             }
-            if matches!(router.mode(), UiMode::Help { .. }) {
-                match event.kind {
-                    MouseEventKind::ScrollUp if router.scroll_help(-3, snap) => {
-                        actions.push(InputAction::ModeChanged);
-                    }
-                    MouseEventKind::ScrollDown if router.scroll_help(3, snap) => {
-                        actions.push(InputAction::ModeChanged);
-                    }
-                    _ => {}
-                }
-            } else if matches!(router.mode(), UiMode::Palette { .. }) {
+            if matches!(router.mode(), UiMode::Palette { .. }) {
                 let hit = layout
                     .palette_rows
                     .iter()
@@ -936,7 +926,6 @@ fn menu_items(cmds: &[Command], target: &Target, snap: &HostSnapshot) -> Vec<Con
 mod tests {
     use super::*;
     use crate::{
-        config::PrefixKey,
         rex::terminal::{Cell, CellWidthKind, Frame},
         ui::layout::PaneSlot,
     };
@@ -1002,7 +991,7 @@ mod tests {
         });
 
         let mut router =
-            InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), false);
+            InputRouter::new("never".into(), false);
         let mut mouse = MouseController::default();
 
         // Route 1: mouse_tracking -> block.event wheel

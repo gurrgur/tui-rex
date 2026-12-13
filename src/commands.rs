@@ -11,6 +11,11 @@ pub fn set_chord_labels(labels: HashMap<Command, String>) {
     let _ = CHORD_LABELS.set(labels);
 }
 
+/// How to trigger `cmd`: its chord, else its palette title.
+pub fn key_hint(cmd: Command) -> String {
+    chord_label(cmd).unwrap_or_else(|| cmd.spec().title.to_owned())
+}
+
 /// The chord bound to `cmd`, for display (`ctrl+shift+t`).
 pub fn chord_label(cmd: Command) -> Option<String> {
     CHORD_LABELS.get()?.get(&cmd).cloned()
@@ -81,9 +86,19 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Focused,
-    Block { block_id: String, label: String },
-    Window { window_id: String, label: String },
-    Session { host_id: String, session_id: String, label: String },
+    Block {
+        block_id: String,
+        label: String,
+    },
+    Window {
+        window_id: String,
+        label: String,
+    },
+    Session {
+        host_id: String,
+        session_id: String,
+        label: String,
+    },
 }
 
 pub struct Spec {
@@ -102,7 +117,12 @@ const fn spec(
     category: Category,
     default_keys: &'static [&'static str],
 ) -> Spec {
-    Spec { id, title, category, default_keys }
+    Spec {
+        id,
+        title,
+        category,
+        default_keys,
+    }
 }
 
 impl Command {
@@ -166,41 +186,67 @@ impl Command {
                 &["ctrl+shift+p", "alt+shift+p"],
             ),
             Self::PaletteGoto => spec("palette.goto", "Go to Pane…", C::View, &["ctrl+shift+g"]),
-            Self::PaneSplitRight => {
-                spec("pane.split_right", "Split Pane Right", C::Pane, &["ctrl+shift+d"])
-            }
-            Self::PaneSplitDown => {
-                spec("pane.split_down", "Split Pane Down", C::Pane, &["ctrl+shift+e"])
-            }
+            Self::PaneSplitRight => spec(
+                "pane.split_right",
+                "Split Pane Right",
+                C::Pane,
+                &["ctrl+shift+d"],
+            ),
+            Self::PaneSplitDown => spec(
+                "pane.split_down",
+                "Split Pane Down",
+                C::Pane,
+                &["ctrl+shift+e"],
+            ),
             Self::PaneClose => spec("pane.close", "Close Pane", C::Pane, &["ctrl+shift+w"]),
-            Self::PaneToggleZoom => {
-                spec("pane.toggle_zoom", "Maximize / Restore Pane", C::Pane, &["ctrl+shift+z"])
-            }
+            Self::PaneToggleZoom => spec(
+                "pane.toggle_zoom",
+                "Maximize / Restore Pane",
+                C::Pane,
+                &["ctrl+shift+z"],
+            ),
             Self::PaneFloat => spec("pane.float", "Float Pane / Minimize Layer", C::Pane, &[]),
-            Self::PaneFocus(Left) => {
-                spec("pane.focus_left", "Focus Pane Left", C::Pane, &["ctrl+shift+left"])
-            }
-            Self::PaneFocus(Down) => {
-                spec("pane.focus_down", "Focus Pane Below", C::Pane, &["ctrl+shift+down"])
-            }
-            Self::PaneFocus(Up) => {
-                spec("pane.focus_up", "Focus Pane Above", C::Pane, &["ctrl+shift+up"])
-            }
-            Self::PaneFocus(Right) => {
-                spec("pane.focus_right", "Focus Pane Right", C::Pane, &["ctrl+shift+right"])
-            }
+            Self::PaneFocus(Left) => spec(
+                "pane.focus_left",
+                "Focus Pane Left",
+                C::Pane,
+                &["ctrl+shift+left"],
+            ),
+            Self::PaneFocus(Down) => spec(
+                "pane.focus_down",
+                "Focus Pane Below",
+                C::Pane,
+                &["ctrl+shift+down"],
+            ),
+            Self::PaneFocus(Up) => spec(
+                "pane.focus_up",
+                "Focus Pane Above",
+                C::Pane,
+                &["ctrl+shift+up"],
+            ),
+            Self::PaneFocus(Right) => spec(
+                "pane.focus_right",
+                "Focus Pane Right",
+                C::Pane,
+                &["ctrl+shift+right"],
+            ),
             Self::PaneSwap(Left) => spec("pane.swap_left", "Swap Pane Left", C::Pane, &[]),
             Self::PaneSwap(Down) => spec("pane.swap_down", "Swap Pane Down", C::Pane, &[]),
             Self::PaneSwap(Up) => spec("pane.swap_up", "Swap Pane Up", C::Pane, &[]),
             Self::PaneSwap(Right) => spec("pane.swap_right", "Swap Pane Right", C::Pane, &[]),
             Self::PaneResize => spec("pane.resize", "Resize Pane…", C::Pane, &[]),
             Self::PaneMoveTo => spec("pane.move_to", "Move Pane to…", C::Pane, &[]),
-            Self::PaneCopyMode => {
-                spec("pane.copy_mode", "Copy Mode", C::Pane, &["ctrl+shift+space"])
-            }
+            Self::PaneCopyMode => spec(
+                "pane.copy_mode",
+                "Copy Mode",
+                C::Pane,
+                &["ctrl+shift+space"],
+            ),
             Self::PaneYankScreen => spec("pane.yank_screen", "Yank Visible Screen", C::Pane, &[]),
             Self::PaneDisown => spec("pane.disown", "Disown Pane", C::Pane, &[]),
-            Self::PaneUndoClose => spec("pane.undo_close", "Undo Close", C::Pane, &["ctrl+shift+u"]),
+            Self::PaneUndoClose => {
+                spec("pane.undo_close", "Undo Close", C::Pane, &["ctrl+shift+u"])
+            }
             Self::PaneNextAttention => spec(
                 "pane.next_attention",
                 "Jump to Pane Needing Attention",
@@ -251,9 +297,12 @@ impl Command {
             Self::SessionNew => spec("session.new", "New Session", C::Session, &["ctrl+shift+n"]),
             Self::SessionRename => spec("session.rename", "Rename Session", C::Session, &[]),
             Self::SessionDestroy => spec("session.destroy", "Destroy Session", C::Session, &[]),
-            Self::ViewToggleSidebar => {
-                spec("view.toggle_sidebar", "Toggle Sidebar", C::View, &["ctrl+shift+b"])
-            }
+            Self::ViewToggleSidebar => spec(
+                "view.toggle_sidebar",
+                "Toggle Sidebar",
+                C::View,
+                &["ctrl+shift+b"],
+            ),
             Self::HostRetry => spec("host.retry", "Retry Connection", C::Host, &[]),
             Self::HostDetach => spec("host.detach", "Detach", C::Host, &["ctrl+shift+q"]),
         }
@@ -276,13 +325,23 @@ impl Command {
                     snap.zoomed_block_id.as_deref() == Some(b)
                         || snap.floating_zoomed_block_id.as_deref() == Some(b)
                 });
-                if zoomed { "Restore Pane" } else { "Maximize Pane" }.into()
+                if zoomed {
+                    "Restore Pane"
+                } else {
+                    "Maximize Pane"
+                }
+                .into()
             }
             Self::PaneFloat => {
                 let floating = block
                     .and_then(|b| snap.panes.get(b))
                     .is_some_and(|p| p.floating_layer_id.is_some());
-                if floating { "Minimize Layer" } else { "Float Pane" }.into()
+                if floating {
+                    "Minimize Layer"
+                } else {
+                    "Float Pane"
+                }
+                .into()
             }
             _ => self.spec().title.into(),
         }
@@ -293,7 +352,9 @@ impl Command {
         let block = resolve_block(target, snap);
         let terminal_block = block.is_some_and(|b| {
             snap.panes.get(b).map_or(
-                snap.target.as_ref().is_some_and(|t| t.block_id == b && t.is_terminal),
+                snap.target
+                    .as_ref()
+                    .is_some_and(|t| t.block_id == b && t.is_terminal),
                 |p| p.is_terminal,
             )
         });
@@ -337,7 +398,11 @@ pub fn resolve_block<'a>(target: &'a Target, snap: &'a HostSnapshot) -> Option<&
 pub fn resolve_window<'a>(target: &'a Target, snap: &'a HostSnapshot) -> Option<&'a str> {
     match target {
         Target::Window { window_id, .. } => Some(window_id),
-        _ => snap.windows.iter().find(|w| w.active).map(|w| w.window_id.as_str()),
+        _ => snap
+            .windows
+            .iter()
+            .find(|w| w.active)
+            .map(|w| w.window_id.as_str()),
     }
 }
 

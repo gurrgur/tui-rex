@@ -1,7 +1,6 @@
 use crate::{
     commands::{Command, Target, resolve_block, resolve_window},
     input::palette::{self, Dest, PaletteEntry},
-    config::PrefixKey,
     input::keymap::Keymap,
     rex::{
         activity::GotoFilter,
@@ -10,7 +9,6 @@ use crate::{
     },
     ui::{
         layout::{NavDirection, find_resize_border},
-        overlays::help_line_count,
         terminal::sanitize_label,
     },
 };
@@ -79,15 +77,9 @@ pub struct ContextMenuItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiMode {
     Terminal,
-    Prefix,
-    /// Persistent sidebar navigation mode (`prefix+w`) across all hosts and sessions.
-    Navigate {
-        selected_host_id: Option<String>,
-        selected_session_id: Option<String>,
-    },
-    /// Keyboard split-border resize mode (`prefix+r`).
+    /// Keyboard split-border resize mode ("Resize Pane…").
     Resize,
-    /// Copy / Yank / Scrollback mode (`prefix+[`).
+    /// Copy / Yank / Scrollback mode.
     Copy {
         block_id: String,
         cursor_x: u16,
@@ -106,11 +98,6 @@ pub enum UiMode {
         y: u16,
         items: Vec<ContextMenuItem>,
         selected: usize,
-    },
-    Help {
-        filter: String,
-        scroll: usize,
-        searching: bool,
     },
     /// Command palette: `>` commands, goto panes, or a destination picker (REDESIGN.md §4).
     Palette {
@@ -151,7 +138,6 @@ impl UiMode {
         matches!(
             self,
             Self::ContextMenu { .. }
-                | Self::Help { .. }
                 | Self::Palette { .. }
                 | Self::Prompt { .. }
                 | Self::Confirm { .. }
@@ -161,12 +147,9 @@ impl UiMode {
 
     pub fn chip_label(&self) -> Option<&'static str> {
         match self {
-            Self::Prefix => Some("PREFIX"),
-            Self::Navigate { .. } => Some("NAVIGATE"),
             Self::Resize => Some("RESIZE"),
             Self::Copy { .. } => Some("COPY"),
             Self::ContextMenu { .. } => Some("MENU"),
-            Self::Help { .. } => Some("HELP"),
             Self::Palette { .. } => Some("PALETTE"),
             Self::Prompt { .. } => Some("PROMPT"),
             Self::Confirm { .. } => Some("CONFIRM"),
@@ -200,82 +183,6 @@ pub fn filtered_rex_prompt_items<'a>(
                     .is_some_and(|d| d.to_lowercase().contains(&q))
         })
         .collect()
-}
-
-/// One selectable row in Navigate mode (`prefix+w`), supporting both multi-host headers and
-/// sessions across every connected host.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NavigateRow {
-    HostHeader {
-        host_id: String,
-    },
-    Session {
-        host_id: String,
-        session_id: String,
-        label: String,
-        active: bool,
-    },
-}
-
-/// Build the flat list of visible sidebar rows for Navigate mode (`prefix+w`).
-pub fn navigate_rows(snap: &HostSnapshot) -> Vec<NavigateRow> {
-    let mut rows = Vec::new();
-    if snap.host_groups.len() > 1 {
-        for g in &snap.host_groups {
-            rows.push(NavigateRow::HostHeader {
-                host_id: g.host_id.clone(),
-            });
-            if !g.collapsed {
-                for s in &g.sessions {
-                    rows.push(NavigateRow::Session {
-                        host_id: g.host_id.clone(),
-                        session_id: s.session_id.clone(),
-                        label: s.label.clone(),
-                        active: s.active,
-                    });
-                }
-            }
-        }
-    } else {
-        for s in &snap.sessions {
-            rows.push(NavigateRow::Session {
-                host_id: snap.host_id.clone(),
-                session_id: s.session_id.clone(),
-                label: s.label.clone(),
-                active: s.active,
-            });
-        }
-    }
-    rows
-}
-
-/// Resolve the highlighted row index in `navigate_rows(snap)` from `(selected_host_id, selected_session_id)`.
-pub fn resolve_navigate_index(
-    rows: &[NavigateRow],
-    selected_host_id: Option<&str>,
-    selected_session_id: Option<&str>,
-) -> usize {
-    if rows.is_empty() {
-        return 0;
-    }
-    if let (Some(hid), Some(sid)) = (selected_host_id, selected_session_id)
-        && let Some(pos) = rows.iter().position(|r| {
-            matches!(r, NavigateRow::Session { host_id, session_id, .. } if host_id == hid && session_id == sid)
-        })
-    {
-        return pos;
-    }
-    if let Some(hid) = selected_host_id
-        && selected_session_id.is_none()
-        && let Some(pos) = rows
-            .iter()
-            .position(|r| matches!(r, NavigateRow::HostHeader { host_id } if host_id == hid))
-    {
-        return pos;
-    }
-    rows.iter()
-        .position(|r| matches!(r, NavigateRow::Session { active: true, .. }))
-        .unwrap_or(0)
 }
 
 #[derive(Clone, Debug)]
@@ -323,29 +230,27 @@ pub enum InputAction {
         block_id: Option<String>,
         dir: NavDirection,
     },
-    /// Detach (`prefix+q`) and exit `rtui` cleanly.
+    /// Detach and exit `rtui` cleanly.
     Detach,
     /// Retry connecting or restarting errored streams.
     Retry,
 }
 
 pub struct InputRouter {
-    prefix: PrefixKey,
     keymap: Keymap,
     close_confirm: String,
     mode: UiMode,
     kitty_enhanced: bool,
     /// Normalized keys whose press was forwarded to the pane; prevents leaking Release events for
-    /// keys consumed by Prefix mode or overlays.
+    /// keys consumed by bound chords or overlays.
     forwarded_presses: HashSet<KeyCode>,
     /// `pane.send_next_key`: forward the next key unmatched, even if it is a bound chord.
     send_next_key: bool,
 }
 
 impl InputRouter {
-    pub fn new(prefix: PrefixKey, close_confirm: String, kitty_enhanced: bool) -> Self {
+    pub fn new(close_confirm: String, kitty_enhanced: bool) -> Self {
         Self {
-            prefix,
             keymap: Keymap::default(),
             close_confirm,
             mode: UiMode::Terminal,
@@ -362,19 +267,6 @@ impl InputRouter {
 
     pub fn mode(&self) -> &UiMode {
         &self.mode
-    }
-
-    pub fn scroll_help(&mut self, delta: isize, snap: &HostSnapshot) -> bool {
-        if let UiMode::Help { filter, scroll, .. } = &mut self.mode {
-            let max_lines = help_line_count(filter, snap);
-            if delta < 0 {
-                *scroll = scroll.saturating_sub(delta.unsigned_abs());
-            } else {
-                *scroll = scroll.saturating_add(delta as usize).min(max_lines);
-            }
-            return true;
-        }
-        false
     }
 
     pub fn scroll_palette(&mut self, delta: isize, snap: &HostSnapshot) -> bool {
@@ -544,7 +436,7 @@ impl InputRouter {
     }
 
     /// Synchronize `UiMode::RexPrompt` with `snap.active_prompt`: opens automatically when a new
-    /// `rex.ui` prompt arrives while in Terminal/Prefix mode (deferred during Copy or other modals
+    /// `rex.ui` prompt arrives while in Terminal mode (deferred during Copy or other modals
     /// so live selections/inputs are never clobbered), clears `pending` on rejection, and dismisses
     /// automatically when the server ends the prompt. Returns `true` if `self.mode` changed.
     pub fn sync_rex_prompt(&mut self, snap: &HostSnapshot) -> bool {
@@ -561,7 +453,7 @@ impl InputRouter {
                 }
                 false
             }
-            (UiMode::Terminal | UiMode::Prefix, Some(prompt)) => {
+            (UiMode::Terminal, Some(prompt)) => {
                 let init_input = prompt.value.clone().unwrap_or_default();
                 let cursor = init_input.len();
                 let selected_ids = match &prompt.kind {
@@ -935,19 +827,6 @@ impl InputRouter {
                 *cursor = at + clean.len();
                 InputAction::ModeChanged
             }
-            UiMode::Help {
-                filter,
-                scroll,
-                searching: true,
-            } => {
-                let clean = sanitize_label(text, 64);
-                if clean.is_empty() {
-                    return InputAction::None;
-                }
-                filter.push_str(&clean);
-                *scroll = 0;
-                InputAction::ModeChanged
-            }
             UiMode::Palette { query, selected, .. } => {
                 let clean = sanitize_label(text, 64);
                 if clean.is_empty() {
@@ -1047,12 +926,9 @@ impl InputRouter {
 
         match self.mode.clone() {
             UiMode::Terminal => self.handle_terminal_key(event, norm_code, snap),
-            UiMode::Prefix => self.handle_prefix_key(event, norm_code, snap),
-            UiMode::Navigate { .. } => self.handle_navigate_key(event, snap),
             UiMode::Resize => self.handle_resize_key(event, snap),
             UiMode::Copy { .. } => self.handle_copy_key(event, snap),
             UiMode::ContextMenu { .. } => self.handle_context_menu_key(event, snap),
-            UiMode::Help { .. } => self.handle_help_key(event, snap),
             UiMode::Palette { .. } => self.handle_palette_key(event, snap),
             UiMode::Prompt { .. } => self.handle_prompt_key(event),
             UiMode::Confirm { .. } => self.handle_confirm_key(event),
@@ -1066,13 +942,6 @@ impl InputRouter {
         norm_code: KeyCode,
         snap: &HostSnapshot,
     ) -> InputAction {
-        if self.is_prefix(&event) {
-            if event.kind == KeyEventKind::Repeat {
-                return InputAction::None;
-            }
-            self.mode = UiMode::Prefix;
-            return InputAction::ModeChanged;
-        }
         if self.send_next_key {
             self.send_next_key = false;
         } else if let Some(cmd) = self.keymap.lookup(&event) {
@@ -1091,252 +960,6 @@ impl InputRouter {
                 InputAction::SendKey(payload)
             }
             None => InputAction::None,
-        }
-    }
-
-    fn handle_prefix_key(
-        &mut self,
-        event: KeyEvent,
-        norm_code: KeyCode,
-        snap: &HostSnapshot,
-    ) -> InputAction {
-        // Holding down the prefix key emits Repeat events under Kitty protocol; ignore them so
-        // holding ctrl+b doesn't immediately fire double-prefix literal.
-        if event.kind == KeyEventKind::Repeat {
-            return InputAction::None;
-        }
-        self.mode = UiMode::Terminal;
-        if self.is_prefix(&event) {
-            return match key_event_to_rex_payload(&event, self.kitty_enhanced) {
-                Some(payload) => {
-                    if self.kitty_enhanced && event.kind == KeyEventKind::Press {
-                        self.forwarded_presses.insert(norm_code);
-                    }
-                    InputAction::SendKey(payload)
-                }
-                None => InputAction::ModeChanged,
-            };
-        }
-
-        if event
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        {
-            return InputAction::ModeChanged;
-        }
-        use NavDirection::{Down, Left, Right, Up};
-        let cmd = match event.code {
-            KeyCode::Char('q') => Command::HostDetach,
-            KeyCode::Char('R') => Command::HostRetry,
-            KeyCode::Char('b') => Command::ViewToggleSidebar,
-            KeyCode::Char('c') => Command::TabNew,
-            KeyCode::Char('v') => Command::PaneSplitRight,
-            KeyCode::Char('-') => Command::PaneSplitDown,
-            KeyCode::Char('h') | KeyCode::Left => Command::PaneFocus(Left),
-            KeyCode::Char('j') | KeyCode::Down => Command::PaneFocus(Down),
-            KeyCode::Char('k') | KeyCode::Up => Command::PaneFocus(Up),
-            KeyCode::Char('l') | KeyCode::Right => Command::PaneFocus(Right),
-            KeyCode::Char('H') => Command::PaneSwap(Left),
-            KeyCode::Char('J') => Command::PaneSwap(Down),
-            KeyCode::Char('K') => Command::PaneSwap(Up),
-            KeyCode::Char('L') => Command::PaneSwap(Right),
-            KeyCode::Char('z') => Command::PaneToggleZoom,
-            KeyCode::Char('f') => Command::PaneFloat,
-            KeyCode::Char('u') => Command::PaneUndoClose,
-            KeyCode::Char('n') => Command::TabNext,
-            KeyCode::Char('p') => Command::TabPrev,
-            KeyCode::Tab => Command::TabLast,
-            KeyCode::Char(d @ '1'..='9') => Command::TabSelect(d as u8 - b'0'),
-            KeyCode::Char('g') => Command::PaletteGoto,
-            KeyCode::Char('a') => Command::PaneNextAttention,
-            KeyCode::Char('x') => Command::PaneClose,
-            KeyCode::Char('X') => Command::TabClose,
-            KeyCode::Char('N') => Command::SessionNew,
-            KeyCode::Char('W') => Command::SessionRename,
-            KeyCode::Char('D') => Command::SessionDestroy,
-            KeyCode::Char('T') => Command::TabRename,
-            KeyCode::Char('r') => Command::PaneResize,
-            KeyCode::Char('[') => Command::PaneCopyMode,
-            KeyCode::Char('o') => Command::PaneFocusBack,
-            KeyCode::Char('w') => {
-                let active_sid = snap
-                    .sessions
-                    .iter()
-                    .find(|s| s.active)
-                    .or_else(|| snap.sessions.first())
-                    .map(|s| s.session_id.clone());
-                self.mode = UiMode::Navigate {
-                    selected_host_id: Some(snap.host_id.clone()),
-                    selected_session_id: active_sid,
-                };
-                return InputAction::ModeChanged;
-            }
-            KeyCode::Char('?') => {
-                self.mode = UiMode::Help {
-                    filter: String::new(),
-                    scroll: 0,
-                    searching: false,
-                };
-                return InputAction::ModeChanged;
-            }
-            _ => return InputAction::ModeChanged,
-        };
-        match self.run_command(cmd, &Target::Focused, snap) {
-            // Prefix actions always redraw (the PREFIX chip disappears).
-            InputAction::None => InputAction::ModeChanged,
-            act => act,
-        }
-    }
-
-    fn handle_navigate_key(&mut self, event: KeyEvent, snap: &HostSnapshot) -> InputAction {
-        let UiMode::Navigate {
-            selected_host_id,
-            selected_session_id,
-        } = &mut self.mode
-        else {
-            return InputAction::None;
-        };
-
-        let rows = navigate_rows(snap);
-        let count = rows.len();
-        let cur_idx = resolve_navigate_index(
-            &rows,
-            selected_host_id.as_deref(),
-            selected_session_id.as_deref(),
-        );
-        let no_ctrl_alt = !event
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-
-        match event.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                self.mode = UiMode::Terminal;
-                InputAction::ModeChanged
-            }
-            KeyCode::Char('j') | KeyCode::Down if no_ctrl_alt => {
-                if count > 0 {
-                    let next = (cur_idx + 1).min(count - 1);
-                    match &rows[next] {
-                        NavigateRow::HostHeader { host_id } => {
-                            *selected_host_id = Some(host_id.clone());
-                            *selected_session_id = None;
-                        }
-                        NavigateRow::Session {
-                            host_id,
-                            session_id,
-                            ..
-                        } => {
-                            *selected_host_id = Some(host_id.clone());
-                            *selected_session_id = Some(session_id.clone());
-                        }
-                    }
-                }
-                InputAction::ModeChanged
-            }
-            KeyCode::Char('k') | KeyCode::Up if no_ctrl_alt => {
-                if count > 0 {
-                    let next = cur_idx.saturating_sub(1);
-                    match &rows[next] {
-                        NavigateRow::HostHeader { host_id } => {
-                            *selected_host_id = Some(host_id.clone());
-                            *selected_session_id = None;
-                        }
-                        NavigateRow::Session {
-                            host_id,
-                            session_id,
-                            ..
-                        } => {
-                            *selected_host_id = Some(host_id.clone());
-                            *selected_session_id = Some(session_id.clone());
-                        }
-                    }
-                }
-                InputAction::ModeChanged
-            }
-            KeyCode::Tab if no_ctrl_alt => {
-                if snap.host_groups.len() > 1
-                    && let Some(row) = rows.get(cur_idx)
-                {
-                    let hid = match row {
-                        NavigateRow::HostHeader { host_id }
-                        | NavigateRow::Session { host_id, .. } => host_id.clone(),
-                    };
-                    InputAction::ToggleHostCollapse(hid)
-                } else {
-                    InputAction::None
-                }
-            }
-            KeyCode::Enter => {
-                let chosen = rows.get(cur_idx).cloned();
-                match chosen {
-                    Some(NavigateRow::HostHeader { host_id }) => {
-                        InputAction::ToggleHostCollapse(host_id)
-                    }
-                    Some(NavigateRow::Session {
-                        host_id,
-                        session_id,
-                        ..
-                    }) => {
-                        self.mode = UiMode::Terminal;
-                        InputAction::SelectHostSession {
-                            host_id,
-                            session_id,
-                        }
-                    }
-                    None => {
-                        self.mode = UiMode::Terminal;
-                        InputAction::ModeChanged
-                    }
-                }
-            }
-            KeyCode::Char('N') if no_ctrl_alt => {
-                self.mode = UiMode::Prompt {
-                    kind: PromptKind::NewSession,
-                    input: String::new(),
-                    cursor: 0,
-                };
-                InputAction::ModeChanged
-            }
-            KeyCode::Char('R') if no_ctrl_alt => {
-                if let Some(NavigateRow::Session {
-                    host_id,
-                    session_id,
-                    label,
-                    active,
-                }) = rows.get(cur_idx).cloned()
-                {
-                    let raw = if active && host_id == snap.host_id {
-                        snap.active_session_raw_label.as_deref().unwrap_or("")
-                    } else {
-                        &label
-                    };
-                    let cur = sanitize_label(raw, 128);
-                    let len = cur.len();
-                    self.mode = UiMode::Prompt {
-                        kind: PromptKind::RenameSession {
-                            host_id,
-                            session_id,
-                        },
-                        input: cur,
-                        cursor: len,
-                    };
-                }
-                InputAction::ModeChanged
-            }
-            KeyCode::Char('D') if no_ctrl_alt => {
-                if let Some(NavigateRow::Session {
-                    host_id,
-                    session_id,
-                    label,
-                    ..
-                }) = rows.get(cur_idx).cloned()
-                {
-                    self.request_destroy_session(host_id, session_id, &label)
-                } else {
-                    InputAction::ModeChanged
-                }
-            }
-            _ => InputAction::None,
         }
     }
 
@@ -1793,68 +1416,6 @@ impl InputRouter {
         }
     }
 
-    fn handle_help_key(&mut self, event: KeyEvent, snap: &HostSnapshot) -> InputAction {
-        let UiMode::Help {
-            filter,
-            scroll,
-            searching,
-        } = &mut self.mode
-        else {
-            return InputAction::None;
-        };
-
-        if *searching {
-            match event.code {
-                KeyCode::Esc => {
-                    if !filter.is_empty() {
-                        filter.clear();
-                        *scroll = 0;
-                    } else {
-                        *searching = false;
-                    }
-                }
-                KeyCode::Enter => *searching = false,
-                KeyCode::Backspace => {
-                    filter.pop();
-                    *scroll = 0;
-                }
-                KeyCode::Char('u') if event.modifiers.contains(KeyModifiers::CONTROL) => {
-                    filter.clear();
-                    *scroll = 0;
-                }
-                KeyCode::Char(c) if !event.modifiers.contains(KeyModifiers::CONTROL) => {
-                    filter.push(c);
-                    *scroll = 0;
-                }
-                _ => {}
-            }
-            return InputAction::ModeChanged;
-        }
-
-        let max_lines = help_line_count(filter, snap);
-        match event.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => {
-                if !filter.is_empty() && event.code == KeyCode::Esc {
-                    filter.clear();
-                    *scroll = 0;
-                } else {
-                    self.mode = UiMode::Terminal;
-                }
-            }
-            KeyCode::Char('/') => {
-                *searching = true;
-            }
-            KeyCode::Char('j') | KeyCode::Down => {
-                *scroll = scroll.saturating_add(1).min(max_lines);
-            }
-            KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
-            KeyCode::PageDown => *scroll = scroll.saturating_add(8).min(max_lines),
-            KeyCode::PageUp => *scroll = scroll.saturating_sub(8),
-            _ => {}
-        }
-        InputAction::ModeChanged
-    }
-
     fn handle_palette_key(&mut self, event: KeyEvent, snap: &HostSnapshot) -> InputAction {
         let UiMode::Palette {
             query,
@@ -2236,17 +1797,6 @@ impl InputRouter {
             }
         }
     }
-
-    fn is_prefix(&self, event: &KeyEvent) -> bool {
-        let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = event.modifiers.contains(KeyModifiers::ALT);
-        let shift = event.modifiers.contains(KeyModifiers::SHIFT);
-        let other = KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META;
-        if ctrl != self.prefix.ctrl || alt != self.prefix.alt || shift || event.modifiers.intersects(other) {
-            return false;
-        }
-        matches!(event.code, KeyCode::Char(c) if c.to_ascii_lowercase() == self.prefix.ch)
-    }
 }
 
 /// With kitty `REPORT_ALTERNATE_KEYS`, crossterm replaces a shifted key with its shifted
@@ -2626,73 +2176,36 @@ mod tests {
     }
 
     #[test]
-    fn prefix_repeat_does_not_fire_literal_and_consumed_release_does_not_leak() {
+    fn bound_chord_release_does_not_leak_and_plain_ctrl_b_reaches_the_pane() {
         let snap = empty_snap();
-        let mut router = InputRouter::new(
-            PrefixKey::parse("ctrl+b").unwrap(),
-            "if_running".into(),
-            true,
-        );
-        router.handle_key(
-            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
-            false,
-            &snap,
-        );
-        // Holding prefix sends Repeat -> must stay in Prefix mode, not emit SendKey!
+        let mut router = InputRouter::new("if_running".into(), true).with_keymap(Keymap::defaults());
+        let zoom = |kind| KeyEvent::new_with_kind(KeyCode::Char('Z'), KeyModifiers::CONTROL, kind);
         assert!(matches!(
-            router.handle_key(
-                KeyEvent::new_with_kind(
-                    KeyCode::Char('b'),
-                    KeyModifiers::CONTROL,
-                    KeyEventKind::Repeat,
-                ),
-                false,
-                &snap
-            ),
-            InputAction::None
-        ));
-        assert_eq!(*router.mode(), UiMode::Prefix);
-
-        assert!(matches!(
-            router.handle_key(
-                KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
-                false,
-                &snap
-            ),
+            router.handle_key(zoom(KeyEventKind::Press), false, &snap),
             InputAction::Host(HostCommand::ToggleZoom { .. })
         ));
         assert!(matches!(
-            router.handle_key(
-                KeyEvent::new_with_kind(
-                    KeyCode::Char('z'),
-                    KeyModifiers::NONE,
-                    KeyEventKind::Release,
-                ),
-                false,
-                &snap
-            ),
+            router.handle_key(zoom(KeyEventKind::Repeat), false, &snap),
             InputAction::None
         ));
+        let release = KeyEvent::new_with_kind(KeyCode::Char('z'), KeyModifiers::CONTROL, KeyEventKind::Release);
+        assert!(matches!(router.handle_key(release, false, &snap), InputAction::None));
+
+        // There is no prefix: ctrl+b is an ordinary pane key.
+        match router.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), false, &snap) {
+            InputAction::SendKey(v) => assert_eq!((v["key"].as_str(), v["mods"].as_str()), (Some("key_b"), Some("ctrl"))),
+            other => panic!("expected SendKey, got {other:?}"),
+        }
+        assert_eq!(*router.mode(), UiMode::Terminal);
     }
 
     #[test]
     fn prompt_supports_readline_paste_and_grapheme_editing() {
         let snap = empty_snap();
-        let mut router = InputRouter::new(
-            PrefixKey::parse("ctrl+b").unwrap(),
-            "never".into(),
+        let mut router = InputRouter::new("never".into(),
             false,
         );
-        router.handle_key(
-            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
-            false,
-            &snap,
-        );
-        router.handle_key(
-            KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
-            false,
-            &snap,
-        );
+        router.run_command(Command::SessionNew, &Target::Focused, &snap);
         assert!(matches!(
             router.handle_paste("foo\nbar"),
             InputAction::ModeChanged
@@ -2780,18 +2293,12 @@ mod tests {
             },
         ];
 
-        let mut router =
-            InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), false);
-        router.handle_key(
-            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
-            false,
-            &snap,
-        );
-        router.handle_key(
-            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
-            false,
-            &snap,
-        );
+        let mut router = InputRouter::new("never".into(), false).with_keymap(Keymap::defaults());
+        // ctrl+shift+g (kitty alternate-key form) opens the goto view.
+        assert!(matches!(
+            router.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::CONTROL), false, &snap),
+            InputAction::HydrateAllForGoto
+        ));
         let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
         // Goto view: typing filters panes across sessions; Enter jumps.
         for c in "tail".chars() {
@@ -2855,7 +2362,7 @@ mod tests {
             });
         }
         let mut router =
-            InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), false);
+            InputRouter::new("never".into(), false);
         let target = Target::Window {
             window_id: "w1".into(),
             label: "agents".into(),
@@ -2875,7 +2382,7 @@ mod tests {
     fn confirm_needs_fresh_press() {
         let snap = empty_snap();
         let mut router =
-            InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "always".into(), true);
+            InputRouter::new("always".into(), true);
         router.request_close_block("b1".into(), "pane", &snap);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         assert!(matches!(router.handle_key(enter, false, &snap), InputAction::None));
@@ -2891,99 +2398,26 @@ mod tests {
     }
 
     #[test]
-    fn prefix_q_detaches_and_double_prefix_forwards_literal() {
+    fn detach_chord_and_no_server_keys() {
         let snap = empty_snap();
-        let mut router = InputRouter::new(
-            PrefixKey::parse("ctrl+b").unwrap(),
-            "never".into(),
-            false,
-        );
-        router.handle_key(
-            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
-            false,
-            &snap,
-        );
+        let mut router = InputRouter::new("never".into(), true).with_keymap(Keymap::defaults());
         assert!(matches!(
-            router.handle_key(
-                KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
-                false,
-                &snap
-            ),
+            router.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::CONTROL), false, &snap),
             InputAction::Detach
         ));
-
-        let mut router = InputRouter::new(
-            PrefixKey::parse("ctrl+b").unwrap(),
-            "never".into(),
-            false,
-        );
-        router.handle_key(
-            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
-            false,
-            &snap,
-        );
-        match router.handle_key(
-            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
-            false,
-            &snap,
-        ) {
-            InputAction::SendKey(v) => {
-                assert_eq!(v["key"], "key_b");
-                assert_eq!(v["mods"], "ctrl");
-            }
-            other => panic!("expected SendKey, got {other:?}"),
-        }
-        assert_eq!(*router.mode(), UiMode::Terminal);
+        // Without a server, plain q still detaches and r retries.
+        assert!(matches!(
+            router.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), true, &snap),
+            InputAction::Detach
+        ));
+        assert!(matches!(
+            router.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), true, &snap),
+            InputAction::Retry
+        ));
     }
 
     #[test]
-    fn navigate_mode_steps_sessions_and_switches_on_enter() {
-        let mut snap = empty_snap();
-        snap.sessions = vec![
-            crate::rex::state::SessionItem {
-                session_id: "s1".into(),
-                label: "work".into(),
-                active: true,
-                state: crate::rex::activity::ProgramState::Idle,
-                attention_state: None,
-                blocked_kind: None,
-                progress: None,
-                unseen_bell: false,
-                attention_count: 0,
-            },
-            crate::rex::state::SessionItem {
-                session_id: "s2".into(),
-                label: "side".into(),
-                active: false,
-                state: crate::rex::activity::ProgramState::Idle,
-                attention_state: None,
-                blocked_kind: None,
-                progress: None,
-                unseen_bell: false,
-                attention_count: 0,
-            },
-        ];
-        let mut router =
-            InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), false);
-        router.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), false, &snap);
-        router.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE), false, &snap);
-        assert!(matches!(router.mode(), UiMode::Navigate { .. }));
-        router.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), false, &snap);
-        match router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap) {
-            InputAction::SelectHostSession {
-                host_id,
-                session_id,
-            } => {
-                assert_eq!(host_id, "local");
-                assert_eq!(session_id, "s2");
-            }
-            other => panic!("expected SelectHostSession(local, s2), got {other:?}"),
-        }
-        assert_eq!(*router.mode(), UiMode::Terminal);
-    }
-
-    #[test]
-    fn resize_mode_steps_ratio_5pct_and_1pct_with_shift_and_prefix_o_reverses() {
+    fn resize_mode_from_palette_steps_ratio_5pct_and_1pct_with_shift() {
         let mut snap = empty_snap();
         snap.target = Some(crate::rex::state::ActiveTarget {
             session_id: "s1".into(),
@@ -3015,15 +2449,13 @@ mod tests {
         });
 
         let mut router =
-            InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), false);
-        router.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), false, &snap);
-        assert!(matches!(
-            router.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE), false, &snap),
-            InputAction::Host(HostCommand::FocusHistoryReverse)
-        ));
-
-        router.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), false, &snap);
-        router.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), false, &snap);
+            InputRouter::new("never".into(), false);
+        // Palette: "resize" -> Resize Pane… enters Resize mode.
+        router.run_command(Command::PaletteCommands, &Target::Focused, &snap);
+        for c in "resize".chars() {
+            router.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), false, &snap);
+        }
+        router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap);
         assert_eq!(*router.mode(), UiMode::Resize);
 
         match router.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), false, &snap) {
@@ -3057,9 +2489,8 @@ mod tests {
             owner: None,
         });
         let mut router =
-            InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), false);
-        router.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), false, &snap);
-        router.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE), false, &snap);
+            InputRouter::new("never".into(), false);
+        router.run_command(Command::PaneCopyMode, &Target::Focused, &snap);
         assert!(matches!(router.mode(), UiMode::Copy { .. }));
 
         // Prompt arriving during Copy mode must be deferred so live selection isn't clobbered.
@@ -3116,16 +2547,16 @@ mod tests {
 
     /// Kitty alternate-key events (`Char('P') + CONTROL`) must reach chords and panes with SHIFT.
     #[test]
-    fn router_restores_shift_for_chords_prefix_and_forwarding() {
+    fn router_restores_shift_for_chords_and_forwarding() {
         let snap = empty_snap();
-        // Defaults bind ctrl+shift+g (goto); unbind ctrl+shift+b to test the prefix collision.
+        // Defaults bind ctrl+shift+g (goto); unbind ctrl+shift+b so it falls through to the pane.
         let keys = [(
             "view.toggle_sidebar".to_owned(),
             crate::input::keymap::KeyBinding::Many(Vec::new()),
         )]
         .into_iter()
         .collect();
-        let mut router = InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), true)
+        let mut router = InputRouter::new("never".into(), true)
             .with_keymap(Keymap::from_config(&keys).unwrap().0);
         let ev = |c, kind| KeyEvent::new_with_kind(KeyCode::Char(c), KeyModifiers::CONTROL, kind);
 
@@ -3135,7 +2566,7 @@ mod tests {
         ));
         router.mode = UiMode::Terminal;
 
-        // ctrl+shift+b is not the ctrl+b prefix; it goes to the pane with shift.
+        // An unbound ctrl+shift+b goes to the pane with shift.
         let InputAction::SendKey(p) = router.handle_key(ev('B', KeyEventKind::Press), false, &snap) else {
             panic!("ctrl+shift+b should be forwarded");
         };
@@ -3154,7 +2585,7 @@ mod tests {
     #[test]
     fn send_next_key_forwards_one_bound_chord() {
         let snap = empty_snap();
-        let mut router = InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), true)
+        let mut router = InputRouter::new("never".into(), true)
             .with_keymap(Keymap::defaults());
         let new_tab = KeyEvent::new(KeyCode::Char('T'), KeyModifiers::CONTROL);
         router.run_command(Command::PaneSendNextKey, &Target::Focused, &snap);
@@ -3168,7 +2599,7 @@ mod tests {
     #[test]
     fn shifted_symbol_release_pairs_with_press() {
         let snap = empty_snap();
-        let mut router = InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), true);
+        let mut router = InputRouter::new("never".into(), true);
         let press = KeyEvent::new_with_kind(KeyCode::Char('!'), KeyModifiers::SHIFT, KeyEventKind::Press);
         let release = KeyEvent::new_with_kind(KeyCode::Char('1'), KeyModifiers::NONE, KeyEventKind::Release);
         assert!(matches!(router.handle_key(press, false, &snap), InputAction::SendKey(_)));
@@ -3184,7 +2615,7 @@ mod tests {
         )]
         .into_iter()
         .collect();
-        let mut router = InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), true)
+        let mut router = InputRouter::new("never".into(), true)
             .with_keymap(Keymap::from_config(&keys).unwrap().0);
 
         let press = KeyEvent::new_with_kind(

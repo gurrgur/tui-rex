@@ -69,48 +69,6 @@ impl Default for UiConfig {
 /// `[keys]`: command id -> chord list (REDESIGN.md §3.5). Parsed by `Keymap::from_config`.
 pub type KeysConfig = BTreeMap<String, KeyBinding>;
 
-/// Parsed prefix chord (currently supports `ctrl+<ascii>` or `alt+<ascii>`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PrefixKey {
-    pub ctrl: bool,
-    pub alt: bool,
-    pub ch: char,
-}
-
-impl PrefixKey {
-    pub fn parse(spec: &str) -> Result<Self> {
-        let lower = spec.trim().to_ascii_lowercase();
-        let parts: Vec<&str> = lower.split('+').filter(|p| !p.is_empty()).collect();
-        if parts.is_empty() {
-            bail!("empty prefix keybinding");
-        }
-        let mut ctrl = false;
-        let mut alt = false;
-        for &m in &parts[..parts.len() - 1] {
-            match m {
-                "ctrl" | "control" => ctrl = true,
-                "alt" | "meta" => alt = true,
-                other => bail!("unsupported prefix modifier `{other}` in `{spec}`"),
-            }
-        }
-        let key = parts[parts.len() - 1];
-        let mut chars = key.chars();
-        let ch = match (chars.next(), chars.next()) {
-            (Some(c), None) if c.is_ascii_graphic() => c,
-            _ => bail!("unsupported prefix key `{key}` in `{spec}`"),
-        };
-        if !ctrl && !alt {
-            bail!("prefix key `{spec}` must include ctrl or alt");
-        }
-        if ctrl && !alt && matches!(ch, 'i' | 'm' | '[') {
-            bail!(
-                "prefix key `{spec}` cannot be distinguished from Tab/Enter/Esc on legacy terminals"
-            );
-        }
-        Ok(Self { ctrl, alt, ch })
-    }
-}
-
 impl Config {
     pub fn default_path() -> Option<PathBuf> {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
@@ -141,7 +99,6 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.prefix_key()?;
         self.keymap()?;
         if self.ui.sidebar_width < 14 || self.ui.sidebar_width > 50 {
             bail!(
@@ -171,17 +128,6 @@ impl Config {
             );
         }
         Ok(())
-    }
-
-    pub fn prefix_spec(&self) -> &str {
-        match self.keys.get("prefix") {
-            Some(KeyBinding::One(s)) => s,
-            _ => "ctrl+b",
-        }
-    }
-
-    pub fn prefix_key(&self) -> Result<PrefixKey> {
-        PrefixKey::parse(self.prefix_spec())
     }
 
     /// Effective keymap plus one-time warnings (legacy names, ignored entries).
@@ -218,30 +164,5 @@ mod tests {
         let text = toml::to_string_pretty(&cfg).unwrap();
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(cfg, parsed);
-    }
-
-    #[test]
-    fn prefix_parsing_validates_modifiers_and_key() {
-        assert_eq!(
-            PrefixKey::parse("ctrl+b").unwrap(),
-            PrefixKey {
-                ctrl: true,
-                alt: false,
-                ch: 'b'
-            }
-        );
-        assert_eq!(
-            PrefixKey::parse("Alt+A").unwrap(),
-            PrefixKey {
-                ctrl: false,
-                alt: true,
-                ch: 'a'
-            }
-        );
-        assert!(PrefixKey::parse("b").is_err());
-        assert!(PrefixKey::parse("ctrl+enter").is_err());
-        assert!(PrefixKey::parse("ctrl+i").is_err());
-        assert!(PrefixKey::parse("ctrl+m").is_err());
-        assert!(PrefixKey::parse("ctrl+[").is_err());
     }
 }

@@ -319,10 +319,10 @@ If any of these calls is rejected (conflict or not found), the result is a notic
 | Step | Commit | Depends on |
 |---|---|---|
 | 0 | **Spikes.** Decoding test fixtures (§3.4) and the shift-recovery fix. Document the rex capabilities (`move_block`, `transfer_window`, `session.move` constraints) as tests against the live M4 test server. **Done:** `tests/key_decoding.rs` and `tests/live_rex_capabilities.rs`. Every assumption in §5 that these tests cover holds | none |
-| 1 | **Registry and config migration.** Explicit-ID `HostCommand` variants. No behaviour change | 0 |
-| 2 | **Palette.** Typed entries, goto merged in, destination picker, Confirm hardening | 1 |
-| 3 | **Keymap defaults.** Legacy guard, `alt+shift+p` fallback, `pane.send_next_key` | 0, 1 |
-| 4 | **Remove modes.** Drop `Prefix` and `Navigate`; Resize is entered from the palette and menus. Update Help, `DESIGN.md` and the README (including emulator and tmux notes) | 2, 3 |
+| 1 | **Registry.** Explicit-ID `HostCommand` variants. No behaviour change. **Done** (`src/commands.rs`); config migration moved to step 3, where the keymap lives | 0 |
+| 2 | **Palette.** Typed entries, goto merged in, destination picker, Confirm hardening. **Done** (`src/input/palette.rs`). The goto view always types into the query, so the old `b/e/w/d/i/a` letter filters became `Tab` cycling, and the session filter and `←`/`→` section jumps were dropped | 1 |
+| 3 | **Keymap defaults.** Legacy guard, `alt+shift+p` fallback, `pane.send_next_key`, `[keys]` migration. **Done** (`src/input/keymap.rs`) | 0, 1 |
+| 4 | **Remove modes.** Drop `Prefix` and `Navigate`; Resize is entered from the palette and menus. **Done.** The Help overlay was removed instead of regenerated: the palette's commands view lists every command with its chord. There is no README, so the emulator and tmux notes went into `DESIGN.md` §5 | 2, 3 |
 | 5 | **Header buttons and chrome buttons.** Icon sets, folding, hover hints, scrolling flat menus, `pane_headers = "always"` | 1 |
 | 6 | **Drag lifecycle.** Pending, threshold, cancel and revalidation; click-on-release for tabs, sessions and headers | 5 |
 | 7 | **Tab and session drags.** Reorder, transfer and insertion markers | 6 |

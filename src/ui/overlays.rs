@@ -19,54 +19,10 @@ use ratatui::{
     Frame as RatatuiFrame,
     layout::Rect,
     style::{Color, Modifier, Style},
-    text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 
-const HELP_ENTRIES: &[(&str, &str)] = &[
-    ("g", "Open Goto picker (all panes & agents)"),
-    ("a", "Jump to next pane needing attention"),
-    ("o", "Jump back in server focus history"),
-    ("w", "Navigate sidebar (j/k, Enter, N/R/D)"),
-    ("r", "Resize mode (h/j/k/l 5%, Shift 1%)"),
-    ("[", "Copy / Yank mode (scrollback, search, prompt jumps)"),
-    ("c", "New tab (window)"),
-    ("v / -", "Split pane right / below"),
-    ("h / j / k / l", "Focus pane left / down / up / right"),
-    ("H / J / K / L", "Swap pane left / down / up / right"),
-    ("z", "Toggle zoom on focused pane"),
-    ("f", "Float focused pane / minimize floating layer"),
-    ("x / X", "Close focused pane / active tab"),
-    ("u", "Undo last close (pane, tab, or session)"),
-    ("n / p / 1..9 / Tab", "Next / prev / numbered / last tab"),
-    ("T", "Rename active tab"),
-    ("N / W / D", "New / rename / destroy session"),
-    ("b", "Toggle workspace sidebar"),
-    ("Right-click", "Context menu on pane, tab, or session"),
-    ("R", "Retry errored terminal streams"),
-    ("q", "Detach (leave Rex sessions running)"),
-    ("?", "Toggle this keybind help"),
-];
-
-/// Return total rendered line count in the Help overlay for scroll clamping.
-pub fn help_line_count(filter: &str, snap: &HostSnapshot) -> usize {
-    let needle = filter.to_ascii_lowercase();
-    let mut count = 2;
-    if !snap.shadowed_bindings.is_empty() {
-        count += 2 + snap.shadowed_bindings.len();
-    }
-    for &(keys, desc) in HELP_ENTRIES {
-        if needle.is_empty()
-            || keys.to_ascii_lowercase().contains(&needle)
-            || desc.to_ascii_lowercase().contains(&needle)
-        {
-            count += 1;
-        }
-    }
-    count
-}
-
-/// Draw any active modal overlay (`Help`, `Goto`, `Prompt`, `Confirm`) centered over `total`.
+/// Draw any active modal overlay (palette, menu, prompt, confirm) centered over `total`.
 /// Populates `layout.palette_rows` when the palette is active and returns an `OuterCursor` for text prompts.
 pub fn draw_overlay(
     f: &mut RatatuiFrame<'_>,
@@ -74,17 +30,8 @@ pub fn draw_overlay(
     mode: &UiMode,
     snap: &HostSnapshot,
     layout: &mut ComputedLayout,
-    prefix_label: &str,
 ) -> Option<OuterCursor> {
     match mode {
-        UiMode::Help {
-            filter,
-            scroll,
-            searching,
-        } => {
-            draw_help_overlay(f, total, filter, *scroll, *searching, snap, prefix_label);
-            None
-        }
         UiMode::Palette {
             query,
             filter,
@@ -142,11 +89,7 @@ pub fn draw_overlay(
                 None
             }
         }
-        UiMode::Terminal
-        | UiMode::Prefix
-        | UiMode::Navigate { .. }
-        | UiMode::Resize
-        | UiMode::Copy { .. } => None,
+        UiMode::Terminal | UiMode::Resize | UiMode::Copy { .. } => None,
     }
 }
 
@@ -378,91 +321,6 @@ fn draw_palette_overlay(
         blinking: true,
         shape: CursorShape::Bar,
     })
-}
-
-fn draw_help_overlay(
-    f: &mut RatatuiFrame<'_>,
-    total: Rect,
-    filter: &str,
-    scroll: usize,
-    searching: bool,
-    snap: &HostSnapshot,
-    prefix_label: &str,
-) {
-    let area = centered_rect(total, 68, 22);
-    f.render_widget(Clear, area);
-
-    let needle = filter.to_ascii_lowercase();
-    let mut lines: Vec<Line<'_>> = Vec::new();
-
-    let search_header = if searching {
-        format!(
-            "Filter: /{}_  (Enter done, Esc clear)",
-            sanitize_label(filter, 32)
-        )
-    } else if !filter.is_empty() {
-        format!(
-            "Filter: `{}`  (/ edit, Esc clear)",
-            sanitize_label(filter, 32)
-        )
-    } else {
-        format!("Prefix: `{prefix_label}`  (/ filter, j/k scroll, Esc/q close)")
-    };
-    lines.push(Line::from(Span::styled(
-        search_header,
-        Style::default().fg(Color::Yellow),
-    )));
-    lines.push(Line::raw(""));
-
-    if !snap.shadowed_bindings.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "Warning: prefix shadows Rex server keymap bindings:",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )));
-        for b in &snap.shadowed_bindings {
-            lines.push(Line::from(Span::styled(
-                format!("  ! {}", sanitize_label(b, 58)),
-                Style::default().fg(Color::Yellow),
-            )));
-        }
-        lines.push(Line::raw(""));
-    }
-
-    for &(keys, desc) in HELP_ENTRIES {
-        let full_key = format!("{prefix_label} {keys}");
-        if !needle.is_empty()
-            && !full_key.to_ascii_lowercase().contains(&needle)
-            && !desc.to_ascii_lowercase().contains(&needle)
-        {
-            continue;
-        }
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{full_key:<26}"),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(desc),
-        ]));
-    }
-
-    let max_scroll = lines
-        .len()
-        .saturating_sub(usize::from(area.height.saturating_sub(2)));
-    let clamped_scroll = scroll.min(max_scroll) as u16;
-
-    let widget = Paragraph::new(lines)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Keybindings ")
-                .border_style(Style::default().fg(Color::Cyan)),
-        )
-        .scroll((clamped_scroll, 0));
-    f.render_widget(widget, area);
 }
 
 fn draw_prompt_overlay(
@@ -851,6 +709,44 @@ fn draw_rex_prompt_overlay(
                 }),
             );
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{commands::Command, input::palette::Dest};
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn render(mode: &UiMode, w: u16, h: u16) -> String {
+        let snap = HostSnapshot::initial("unix:///tmp/rex.sock".into());
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        let mut layout = ComputedLayout::default();
+        term.draw(|f| {
+            draw_overlay(f, f.area(), mode, &snap, &mut layout);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        buf.content().iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn palette_views_render_at_small_and_normal_sizes() {
+        let palette = |query: &str, dest| UiMode::Palette {
+            query: query.into(),
+            filter: GotoFilter::All,
+            selected: None,
+            dest,
+        };
+        let commands = render(&palette(">", None), 100, 30);
+        assert!(commands.contains("Commands"));
+        assert!(commands.contains(Command::TabNew.spec().title));
+        assert!(render(&palette("", None), 100, 30).contains("No matching panes."));
+        let dest = Some(Dest::TabToSession { window_id: "w1".into() });
+        assert!(render(&palette("", dest), 100, 30).contains("Move Tab to Session"));
+        for (w, h) in [(12, 5), (30, 8), (1, 1)] {
+            render(&palette(">tab", None), w, h);
         }
     }
 }

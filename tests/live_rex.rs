@@ -473,7 +473,7 @@ async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
     }
 
     // Switch to the other tab, verify SessionItem + goto_entries show Blocked rollup, then press
-    // `JumpNextAttention` (`prefix+a`) -> must jump back!
+    // `JumpNextAttention` (`pane.next_attention`) -> must jump back!
     host.send(HostCommand::NextWindow);
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {

@@ -122,7 +122,7 @@ Rex Server (1+ hosts)
 ## 4. UI Layout and Visual Hierarchy
 
 ```
-┌─ Sessions (prefix+b) ──┬─ [1:agents ●] [2:logs] [3:server] [+] ────── [LOCAL] [PREFIX] ┐
+┌─ Sessions ─────────────┬─ [1:agents ●] [2:logs] [3:server] [+] ────── [LOCAL] [RESIZE] ┐
 │ ▾ local                │ ┌─ claude · working ──────────┬─ bash ──────────────────────┐ │
 │   ! rtui     blocked   │ │                             │                             │ │
 │   ◐ rex-rune working   │ │   ghostty_vt cell grid      │   ghostty_vt cell grid      │ │
@@ -135,29 +135,29 @@ Rex Server (1+ hosts)
 
 ### Chrome Regions
 
-1. **Workspace Sidebar** (left, collapsible via `prefix+b`, draggable width, default 24 cols; auto-collapses below `sidebar_auto_collapse_cols`, default 90):
+1. **Workspace Sidebar** (left, collapsible via `ctrl+shift+b`, draggable width, default 24 cols; auto-collapses below `sidebar_auto_collapse_cols`, default 90):
    - Groups Rex sessions by host (single-host omits the host header row).
    - Displays sanitized session label + rolled-up agent status badge and attention count.
-   - Supports session create/rename/destroy in Navigate mode or context menu.
+   - Supports session create/rename/destroy via the command palette or context menu.
 
 2. **Top Tab Strip** (1 row):
    - Active session's Rex windows in server order (`1..9` index prefix, configurable).
    - Each tab pill shows its sanitized label (or derived foreground process / directory title), highest-priority status cue, and compact OSC 9;4 progress glyph when active.
    - Trailing `+` creates a window (`session.new_window`).
-   - Right-aligned chips in fixed order: active mode (`PREFIX`, `NAV`, `RESIZE`, `COPY`), server-backed zoom chip (`ZOOM`, derived solely from `window.tiled_zoomed_block_id`), waiting `rex.ui` prompt chip, input-stall notice, and connection health (`STALE` / `RECONNECTING` / `OFFLINE`).
+   - Right-aligned chips in fixed order: active mode (`RESIZE`, `COPY`, `PALETTE`, …), server-backed zoom chip (`ZOOM`, derived solely from `window.tiled_zoomed_block_id`), waiting `rex.ui` prompt chip, input-stall notice, and connection health (`STALE` / `RECONNECTING` / `OFFLINE`).
 
 3. **Pane Viewport**:
    - Renders Rex's split tree with thin single-cell dividers (`│`, `─`, `┼`)—no double borders around panes.
    - **Non-terminal blocks** (`com.superlogical.fs`, `onboarding`, `tunnel`, etc.): retained in split-tree geometry and rendered as a clean placeholder pane showing block label, creator flavor, and summary from `session.describe_block` (so mixed windows never break layout math or disappear).
    - **Pane header** (1 row, `auto` / `always` / `hidden`; `auto` hides for a single unzoomed pane): block label or foreground process, activity state (`blocked: permission`, `working`, `done`, `error`), OSC 9;4 progress indicator, unowned crop size badge when applicable, and compact `[z]`/`[x]` click targets.
    - **Cursor & focus cue**: inspect `ghostty_vt::render::Cursor` (`visible`, `blinking`, `at_wide_tail`, `password_input`, `visual_style`). Hide the outer cursor when `!visible`, the cursor cell falls outside an unowned pane's crop, or `password_input` is set; snap `at_wide_tail` to the wide-character head cell; map `(visual_style, blinking)` to `SetCursorStyle::{Steady,Blinking}{Block,Underline,Bar}`. Pair with an accented pane header/divider segment.
-   - **Zoom (`prefix+z`)**: calls `session.zoom_block` and renders strictly from `window.tiled_zoomed_block_id`.
+   - **Zoom (`ctrl+shift+z`)**: calls `session.zoom_block` and renders strictly from `window.tiled_zoomed_block_id`.
    - **Floating layers**: Rex floating layers (`session.float_block`, `session.new_layer`, API ≥ 13) render as z-ordered bordered overlays above tiled panes, supporting move/resize (`session.resize_layer`) and raise/minimize (`session.raise_layer`, `session.set_layer_state`).
 
 4. **Overlays**:
-   - **Goto Picker (`prefix+g`)**: centered modal enumerating every block across all connected hosts and sessions, grouped by session (split panes appear as distinct rows). Supports `/` live fuzzy search (session, window, block, process, CWD), `s` session filter (for >10 sessions), state quick-filters outside search (`b` blocked, `e` error, `w` working, `d` done, `i` idle, `a` all), `Left`/`Right` section jumps, mouse click/scroll, and a location footer (`host · session · window · cwd`).
+   - **Command Palette (`ctrl+shift+p` / `alt+shift+p`)**: `>` lists every registry command with its chord; deleting `>` (or `ctrl+shift+g`) switches to the goto view of every pane across hosts and sessions (fuzzy search, `Tab` cycles the state filter, location footer). Destination pickers back "Move Pane to…" / "Move Tab to Session…". See `REDESIGN.md` §4.
    - **Context Menu**: right-click popup tailored to target (Pane: Split right/down, Zoom, Rename, Float, Disown, Yank/Copy, Close, Undo close; Tab: Rename, Move, Transfer to session, Close; Session: New tab, Rename, Destroy).
-   - **Keybind Help (`prefix+?`)**: searchable overlay of active bindings, highlighting any `rtui` binding that shadows a server Lua binding fetched via `client.keymap`.
+   - **Shadowed server bindings**: on connect, `client.keymap` is compared against every bound chord; shadowed Lua bindings are flagged in the status bar and listed in the palette footer.
    - **Inline Prompt / Confirm Dialog**: single-line cursor-editable field (Emacs/readline shortcuts, grapheme-aware) for renames, new sessions, and close confirmation. Note that `block.close` replies return `{ block_id, revision }` (not undo metadata), and servers ≥ API 33 ignore the legacy `undoable` flag; `rtui` tracks undo eligibility client-side, coalesces close against in-flight focus/layout RPCs, handles `keep_last` `bad_request` cleanly on the last pane, and surfaces a brief `prefix+u` undo hint.
 
 ---
@@ -171,7 +171,7 @@ Enabled by default (`[ui] mouse_capture = true`; disableable for pure keyboard w
 - **Shared `Rect → block-cell` transform**: a single mapping function translates outer terminal `(col, row)` into block-relative `(x, y)` cells for rendering and mouse forwarding, applying unowned crop offsets, viewport clipping, and wide-cell snapping.
   - **New hit-tests outside the cropped pane region are dropped**, never clamped.
   - **Active selection drags and divider drags clamp** coordinates to the pane/split edges so dragging past a border stays smooth.
-- **Modal overlay capture**: while any overlay (Goto, context menu, help, prompt) is open, pane mouse forwarding is completely suppressed so clicks/wheels never leak through.
+- **Modal overlay capture**: while any overlay (palette, context menu, prompt) is open, pane mouse forwarding is completely suppressed so clicks/wheels never leak through.
 - **Click**: focuses sidebar session, tab, pane, or overlay item. Pressing inside a pane claims ownership (`mode="take"`) and focuses (`session.focus_block`); motion, release, and wheel events do **not** claim ownership or steal focus.
 - **Drag divider**: hit-testing a divider resolves `(direction, before_block_id, after_block_id)` directly from the layout tree. Target `ratio ∈ (0, 1)` is computed from split geometry minus divider/header cells, sent via `session.resize_pane` with at most **one in-flight request per border per frame**, deduplicating stale replies by `revision`.
 - **Wheel (three routes, matching `rex-rune`)**:
@@ -181,59 +181,49 @@ Enabled by default (`[ui] mouse_capture = true`; disableable for pure keyboard w
   4. Otherwise → scroll local `ghostty_vt` scrollback.
 - **Drag-select & `Shift` rule**: dragging inside a pane creates a live coordinate-anchored selection (survives output redraws; clears on resize or alt-screen flip) and copies on release via OSC 52 (+ optional `arboard`, capped with honest `"copied (truncated)"` feedback when exceeding safe OSC 52 size limits). `Shift+drag` overrides pane mouse reporting; **forwarded mouse `mods` (`"+"`-joined string, never a bitmask) must always strip `shift`** because forwarding Shift leaves server button reporting stuck for the block.
 
-### Keyboard State Machine
+### Keyboard Model (prefix-free)
+
+There is no prefix key. Superseded design: see `REDESIGN.md` §3.
 
 ```
-                  prefix (ctrl+b)
-  ┌───────────┐ ──────────────────► ┌──────────┐
-  │ Terminal  │ ◄────────────────── │  Prefix  │
-  └───────────┘   one-shot action   └──────────┘
-       ▲  ▲       or Esc / timeout    │  │  │  │
-       │  │                           │  │  │  └─► [g] Goto Picker
-       │  │   Esc / q / action        │  │  └────► [[] Copy / Yank Mode
-       │  └───────────────────────────┤  └───────► [r] Resize Mode
-       │                              └──────────► [w] Navigate Mode
-       └────── direct chords (e.g. ctrl+alt+h/j/k/l) bypass Prefix
+  ┌───────────┐  bound chord (ctrl+shift+…)  ──► run registry command (src/commands.rs)
+  │ Terminal  │  palette / menu "Resize Pane…" ──► Resize mode   (Esc/Enter back)
+  └───────────┘  palette / menu "Copy Mode"    ──► Copy mode     (Esc back)
+        │        anything else                 ──► forwarded to the pane
+        └── overlays: Palette, ContextMenu, Prompt, Confirm, RexPrompt
 ```
 
 1. **Terminal Mode (default):**
-   - Intercepts only the configured `prefix` key (default `ctrl+b`) and user-configured direct chords; `prefix` twice sends literal `ctrl+b` to the pane. On connect, fetch `client.keymap` and warn in `prefix+?` (and optionally a one-time toast) if `rtui`'s prefix shadows a server Lua binding.
+   - Matches the keymap (`src/input/keymap.rs`): registry defaults overridden by `[keys]`. Kitty's alternate-key reporting drops SHIFT from shifted letters, so `restore_shift` re-adds it before matching and forwarding. Without the kitty protocol, `ctrl+shift+<char>` chords are disabled (they are the same byte as `ctrl+<char>`); `alt+shift+p` and modified arrows/pgup/pgdn still work. `pane.send_next_key` forwards one bound chord to the pane.
    - **Pipelined logical `client.key` forwarding:** Normal keys are sent through `client.key` (requiring active session attachment) via a **bounded fire-and-forward queue (`MAX_IN_FLIGHT = 64`)**—never awaiting each keystroke synchronously, because Rex Lua handlers can run up to 5 s before timing out. An 8 s staleness timer aborts wedged in-flight input and surfaces an `"input stalled"` chip without replaying keys. Reserve `block.event(type="key")` strictly for explicit `send_key` bypasses.
    - **Logical payload & `crossterm` reality:** Send `{ key, mods, consumed_mods, text, unshifted_codepoint, composing: false, action: "press|repeat|release" }`, letting **Rex's server-side libghostty** encode Kitty keyboard, application cursor, and application keypad bytes. Because `crossterm` exposes logical `KeyCode` rather than physical scancodes or IME composition events, `rtui` sends `composing: false`, uses `key: "unidentified"` for unmapped keys, and populates `text` + `unshifted_codepoint` for accurate layout-dependent typing (noting that Rex Lua bindings keyed on physical W3C codes are best-effort under non-US layouts).
    - **Outer Kitty protocol negotiation:** Probe `crossterm::terminal::supports_keyboard_enhancement()` at startup; push enhancement flags only when supported, forward `release` events only when the outer terminal reports them, and pop flags on every exit/suspend path.
    - Bracketed pastes forward via `block.event(type="paste")`.
 
-2. **Prefix Mode (Herdr defaults):**
+2. **Default chords** (every command is also in the palette; see `src/commands.rs`):
 
-   | Binding | Action | Rex API |
-   | --- | --- | --- |
-   | `c` | New tab | `session.new_window` |
-   | `v` / `-` | Split right / below | `session.new_split` |
-   | `h` / `j` / `k` / `l` | Focus pane direction | `session.focus_direction` |
-   | `H` / `J` / `K` / `L` | Swap pane direction | `session.swap_blocks` |
-   | `z` | Toggle pane zoom | `session.zoom_block` |
-   | `x` / `X` | Close pane / tab | `block.close` / `session.close_window` |
-   | `u` | Undo last close | `client.undo_close` |
-   | `n` / `p` / `1..9` / `Tab` | Next / prev / numbered / last tab | `session.focus_next_window` / `focus_previous_window` / `focus_window` |
-   | `a` | Jump to next pane needing attention | local attention queue (`Blocked > Error > unseen Done`) → `session.focus_block` |
-   | `T` | Rename tab | `session.set_window_label` |
-   | `N` / `W` / `D` | New / rename / destroy session | `session.create` / `session.set_label` / `session.destroy` |
-   | `w` | Enter Navigate mode (sidebar) | local mode |
-   | `r` | Enter Resize mode | local mode → `session.resize_pane` |
-   | `[` | Enter Copy / Yank mode | local mode (`terminal.format` / `ghostty_vt`) |
-   | `g` | Open Goto picker | local overlay → `session.focus_block` |
-   | `b` | Toggle sidebar | local layout |
-   | `o` | Jump back in focus history | `focus_history.reverse` (API ≥ 19) |
-   | `q` | Detach (`rtui` exits cleanly) | clean shutdown |
-   | `?` | Searchable keybind help | local overlay |
+   | Chord | Command |
+   | --- | --- |
+   | `ctrl+shift+p`, `alt+shift+p` | Command palette |
+   | `ctrl+shift+g` | Go to pane |
+   | `ctrl+shift+t` / `ctrl+shift+n` | New tab / new session |
+   | `ctrl+shift+w` | Close pane |
+   | `ctrl+shift+d` / `ctrl+shift+e` | Split right / down |
+   | `ctrl+shift+z` | Maximize / restore pane |
+   | `ctrl+shift+←↑↓→` | Focus pane |
+   | `ctrl+shift+pageup` / `pagedown` | Previous / next tab |
+   | `ctrl+shift+a` | Jump to pane needing attention |
+   | `ctrl+shift+b` | Toggle sidebar |
+   | `ctrl+shift+space` | Copy mode |
+   | `ctrl+shift+u` | Undo close |
+   | `ctrl+shift+q` | Detach |
 
-3. **Navigate Mode (`prefix+w`):**
-   Focuses the sidebar persistently: `j`/`k` traverse sessions/hosts, `Enter` switches to the highlighted session and returns to Terminal mode, `N`/`R`/`D` create/rename/destroy sessions, `Tab` expands/collapses hosts, `Esc` returns.
+   **Terminal setup.** Many emulators bind `ctrl+shift+t/n/w/p/…` themselves (kitty's `kitty_mod`, Windows Terminal, GNOME Terminal, Konsole, Ghostty on Linux); an intercepted chord never reaches rtui, so unbind it in the emulator or remap it in `[keys]`. Inside tmux, set `extended-keys on` and `extended-keys-format csi-u`, otherwise rtui sees legacy input. `alt+shift+p` and the palette always work.
 
-4. **Resize Mode (`prefix+r`):**
+3. **Resize Mode ("Resize Pane…"):**
    Resolves the adjacent `(direction, before_block_id, after_block_id)` border for the focused pane from the layout tree and steps `ratio` (`5%` per press, `1%` with Shift, clamped `(0.05, 0.95)`) via serialized `session.resize_pane` calls. `Esc`/`Enter` exits.
 
-5. **Copy / Yank Mode (`prefix+[`):**
+4. **Copy / Yank Mode ("Copy Mode", `ctrl+shift+space`):**
    Delivered incrementally to keep v1 lean:
    - **v1 baseline:** quick yank of screen or scrollback via `com.superlogical.terminal.format` (`area`, API ≥ 37) + `blob_read` for large payloads, plus mouse drag-select (`Shift+drag` override) and scrollback paging (`PgUp`/`PgDn`/`Ctrl+u`/`Ctrl+d`) with alt-screen viewport awareness (`scrollback: None` on alt screen, auto-exit on screen-switch epoch).
    - **Phase 4 extension (if needed):** full vim motions (`h/j/k/l/w/b/e/{/}`), smart-case `/` / `?` search via `ghostty_vt` primitives, and OSC 133 prompt jumps (`[`/`]`, backed by the vendored `DeltaPrompt` patch).
@@ -285,7 +275,7 @@ src/
 │   ├── state.rs       # Host → Session → Window → LayoutTree → Block (terminal + placeholder) & ownership
 │   └── activity.rs    # Hierarchical ProgramState tree rollup, progress rollup, (BlockId, RecordId) seen map
 ├── input/
-│   ├── mode.rs        # Terminal / Prefix / Navigate / Resize / Copy / Goto / Menu / Prompt state machine
+│   ├── keys.rs        # Terminal / Resize / Copy / Palette / Menu / Prompt state machine
 │   ├── keys.rs        # crossterm KeyEvent → logical client.key payload + Kitty enhancement probe
 │   └── mouse.rs       # Shared Rect→block-cell transform, hit-testing, 3-route wheel, divider/select drag
 └── ui/
@@ -293,7 +283,7 @@ src/
     ├── terminal.rs    # ghostty_vt::RenderState → owned Frame (CellWide + grapheme_width + SYNC_OUTPUT hold)
     ├── sidebar.rs     # Host/session tree with rolled-up agent badges
     ├── tabs.rs        # Window tab strip + mode / server-zoom / prompt / stall / stale chips
-    └── overlays.rs    # Goto picker, context menu, keybind help (with keymap shadow warnings), dialogs
+    └── overlays.rs    # command palette, context menu, dialogs
 ```
 
 ### Threading and Backpressure Model (Eliminating `!Send` & 8 MiB Lag Hazards)
@@ -306,7 +296,7 @@ src/
 
 A single RAII `TerminalGuard` owns outer-terminal state (raw mode, alt screen, mouse capture, bracketed paste, Kitty enhancement flags, BSU active flag):
 - **Panic hook**: installed *before* entering raw mode; calls `TerminalGuard::restore()` **first**, then delegates to the previous panic hook so backtraces print cleanly to the normal screen.
-- **`SIGINT` / `SIGTERM` / `prefix+q`**: stop host runtimes cleanly (closing sockets lets the server hand off block ownership cleanly), persist last active `host / session / window` to `state.json`, run `TerminalGuard::restore()`, exit 0.
+- **`SIGINT` / `SIGTERM` / `ctrl+shift+q`**: stop host runtimes cleanly (closing sockets lets the server hand off block ownership cleanly), persist last active `host / session / window` to `state.json`, run `TerminalGuard::restore()`, exit 0.
 - **`SIGTSTP` / `SIGCONT`**: on suspend, end any active BSU bracket, pop Kitty keyboard flags, disable mouse/bracketed paste, leave alt screen, restore raw mode, and re-raise `SIGTSTP`. On `SIGCONT`, re-enter alt screen, re-apply probed modes, force full `ratatui` clear + repaint, and check outer terminal size for pending resizes.
 
 ---
@@ -335,9 +325,9 @@ osc52_max_bytes = 65536      # Fallback to arboard / report "(truncated)" above 
 forward_notifications = true
 
 [keys]
-prefix = "ctrl+b"
-# Optional prefix-free direct chords:
-# focus_pane_left = ["prefix+h", "ctrl+alt+h"]
+# Command id -> chords; replaces that command's defaults. [] unbinds.
+# "pane.split_right" = ["ctrl+shift+d", "alt+shift+d"]
+# "host.detach" = []
 ```
 
 ### Autostart and Multi-Host Discovery
@@ -348,6 +338,8 @@ prefix = "ctrl+b"
 ---
 
 ## 9. Phased Implementation Plan
+
+> Phases 1–4 record the original prefix-based build. The prefix, Navigate mode, Help overlay and Goto picker have since been replaced by the command palette and keymap (`REDESIGN.md`).
 
 ### Phase 1: Vertical Slice (Attach, Stream, Safe Lifecycle)
 - Cargo workspace setup (`rexrs` rev 37 pinned, vendored patched `ghostty-vt =0.8.0`, `ratatui`, `crossterm`, `tokio`, `tokio-tungstenite`).

@@ -296,17 +296,17 @@ pub enum HostCommand {
         block_id: String,
         take_ownership: bool,
     },
-    /// Jump straight to `(session_id, window_id, block_id)` from Goto picker (`prefix+g`).
+    /// Jump straight to `(session_id, window_id, block_id)` from the palette's goto view.
     JumpTo {
         session_id: String,
         window_id: String,
         block_id: String,
     },
-    /// Jump to highest-priority pane needing attention (`prefix+a`: Blocked > Error > unseen Done > Bell).
+    /// Jump to highest-priority pane needing attention (`pane.next_attention`: Blocked > Error > unseen Done > Bell).
     JumpNextAttention,
     /// Trigger lazy full hydration (`process`/`title`/`pwd`) for background sessions when Goto opens.
     HydrateAllForGoto,
-    /// Step backward through Rex server focus history (`prefix+o`, API >= 19).
+    /// Step backward through Rex server focus history (`pane.focus_back`, API >= 19).
     FocusHistoryReverse,
     /// Upgrade a passive background remote host into full active mode (attach + open streams).
     Activate,
@@ -2714,7 +2714,7 @@ async fn run_connected_session(
                 } else if hydrate_all_requested
                     && let Some((sid, bid)) = state.unhydrated_full_blocks(true).into_iter().next()
                 {
-                    // Priority 4: full background hydration requested by Goto picker (`prefix+g`).
+                    // Priority 4: full background hydration requested by the palette.
                     if hydrate_one_block(&mut client, &mut state, &sid, &bid, None, false).await {
                         state.status_hydrated_blocks.insert(bid.clone());
                         state.full_hydrated_blocks.insert(bid);

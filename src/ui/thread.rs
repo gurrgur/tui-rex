@@ -310,7 +310,6 @@ impl RenderThread {
         chrome: ChromeLayoutConfig,
         tab_numbers: bool,
         forward_notifications: bool,
-        prefix_label: String,
         truecolor: bool,
         on_pane_viewports: impl Fn(HashMap<String, (u16, u16)>) + Send + 'static,
     ) -> Result<Self> {
@@ -351,7 +350,6 @@ impl RenderThread {
                     let render_cfg = UiRenderConfig {
                         chrome: chrome_cfg,
                         tab_numbers,
-                        prefix_label: prefix_label.clone(),
                         truecolor,
                     };
 
