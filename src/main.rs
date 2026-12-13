@@ -236,6 +236,12 @@ async fn run_input_loop(
                     manager.set_pane_viewports(rects, cell_px);
                 }
             }
+            () = drag_tick(mouse.deadline()) => {
+                mouse.tick(std::time::Instant::now());
+                if let Some(pointer) = mouse.take_pointer() {
+                    mailbox.set_pointer(pointer);
+                }
+            }
             ev = events.next() => {
                 let Some(Ok(ev)) = ev else {
                     break;
@@ -273,6 +279,12 @@ async fn run_input_loop(
             vp_opt = vp_rx.recv() => {
                 if let Some((rects, cell_px)) = vp_opt {
                     manager.set_pane_viewports(rects, cell_px);
+                }
+            }
+            () = drag_tick(mouse.deadline()) => {
+                mouse.tick(std::time::Instant::now());
+                if let Some(pointer) = mouse.take_pointer() {
+                    mailbox.set_pointer(pointer);
                 }
             }
             ev = events.next() => {
@@ -323,6 +335,13 @@ fn handle_crossterm_event(
     current_snap: &mut HostSnapshot,
 ) -> bool {
     match ev {
+        // Esc cancels a tab/session/pane drag instead of reaching the pane.
+        Event::Key(key) if mouse.is_dragging() && key.code == crossterm::event::KeyCode::Esc => {
+            mouse.cancel_drag();
+            if let Some(pointer) = mouse.take_pointer() {
+                mailbox.set_pointer(pointer);
+            }
+        }
         Event::Key(key) => {
             let in_no_server = matches!(
                 current_snap.status,
@@ -363,6 +382,9 @@ fn handle_crossterm_event(
         }
         Event::Resize(_, _) => {
             mouse.cancel_drag();
+            if let Some(pointer) = mouse.take_pointer() {
+                mailbox.set_pointer(pointer);
+            }
             mailbox.request_full_repaint();
         }
         _ => {}
@@ -453,6 +475,14 @@ fn dispatch_action(
         InputAction::Detach => return true,
     }
     false
+}
+
+/// Resolves at the mouse controller's next deadline (drag peek dwell), never when there is none.
+async fn drag_tick(deadline: Option<std::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at.into()).await,
+        None => std::future::pending().await,
+    }
 }
 
 fn hostname_label() -> String {
