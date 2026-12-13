@@ -315,7 +315,8 @@ mouse_capture = true
 sidebar_visible = true
 sidebar_width = 24
 sidebar_auto_collapse_cols = 90
-pane_headers = "auto"        # "auto" | "always" | "hidden"
+pane_headers = "always"      # "auto" | "always" | "hidden"
+icons = "nerd"               # header button glyphs: "nerd" | "unicode" | "ascii"
 tab_numbers = true
 close_confirm = "if_running" # "always" | "if_running" | "never"
 done_badge_ttl_secs = 3600   # 0 = no decay

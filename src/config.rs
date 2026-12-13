@@ -38,6 +38,8 @@ pub struct UiConfig {
     pub sidebar_width: u16,
     pub sidebar_auto_collapse_cols: u16,
     pub pane_headers: String,
+    /// Pane-header button glyphs: `nerd` (Nerd Font), `unicode`, or `ascii`.
+    pub icons: String,
     pub tab_numbers: bool,
     pub close_confirm: String,
     pub done_badge_ttl_secs: u64,
@@ -54,7 +56,8 @@ impl Default for UiConfig {
             sidebar_visible: true,
             sidebar_width: 24,
             sidebar_auto_collapse_cols: 90,
-            pane_headers: "auto".to_owned(),
+            pane_headers: "always".to_owned(),
+            icons: "nerd".to_owned(),
             tab_numbers: true,
             close_confirm: "if_running".to_owned(),
             done_badge_ttl_secs: 3600,
@@ -111,6 +114,9 @@ impl Config {
                 "invalid ui.osc52_max_bytes `{}` (expected <= 10485760)",
                 self.ui.osc52_max_bytes
             );
+        }
+        if !matches!(self.ui.icons.as_str(), "nerd" | "unicode" | "ascii") {
+            bail!("invalid ui.icons `{}` (expected nerd|unicode|ascii)", self.ui.icons);
         }
         if !matches!(self.ui.pane_headers.as_str(), "auto" | "always" | "hidden") {
             bail!(

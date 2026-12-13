@@ -1,12 +1,13 @@
 use crate::{
-    commands::{Command, Target},
+    commands::{Command, Target, chord_label},
     input::keys::{
         ContextMenuItem, InputAction, InputRouter, UiMode,
         key_event_to_rex_payload,
     },
     rex::host::{HostCommand, HostSnapshot, ScrollAction, YankScope},
     ui::layout::{
-        ComputedLayout, DividerSlot, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, find_neighbor_block,
+        ComputedLayout, DividerSlot, HeaderButton, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH,
+        PointerUi, find_neighbor_block,
         pane_cell_at,
         ratio_from_drag, rect_contains,
     },
@@ -14,7 +15,9 @@ use crate::{
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
+use ratatui::layout::Rect;
 use serde_json::json;
+use std::time::{Duration, Instant};
 
 const WHEEL_SCROLL_LINES: isize = 3;
 
@@ -61,12 +64,49 @@ pub struct MouseController {
     drag: Option<ActiveDrag>,
     /// Last forwarded hover `(block_id, x, y)` so unchanged cells don't emit duplicate motions.
     last_hover_cell: Option<(String, u16, u16)>,
+    /// Hover/drag feedback for the render thread; `pointer_dirty` = not yet sent.
+    pointer: PointerUi,
+    pointer_dirty: bool,
+    /// Last left press `(when, col, row)`, for double-click detection.
+    last_click: Option<(Instant, u16, u16)>,
 }
+
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 impl MouseController {
     pub fn cancel_drag(&mut self) {
         self.drag = None;
         self.last_hover_cell = None;
+        self.set_pointer(PointerUi::default());
+    }
+
+    /// Pointer feedback changed since the last call (send it to the render thread).
+    pub fn take_pointer(&mut self) -> Option<PointerUi> {
+        std::mem::take(&mut self.pointer_dirty).then(|| self.pointer.clone())
+    }
+
+    fn set_pointer(&mut self, pointer: PointerUi) {
+        if self.pointer != pointer {
+            self.pointer = pointer;
+            self.pointer_dirty = true;
+        }
+    }
+
+    fn set_hover(&mut self, hover: Option<(Rect, String)>) {
+        if self.pointer.hover != hover {
+            self.pointer.hover = hover;
+            self.pointer_dirty = true;
+        }
+    }
+
+    fn is_double_click(&mut self, col: u16, row: u16) -> bool {
+        let now = Instant::now();
+        let double = self
+            .last_click
+            .is_some_and(|(at, c, r)| (c, r) == (col, row) && now.duration_since(at) < DOUBLE_CLICK);
+        // A double click consumes the pair, so a third click starts over.
+        self.last_click = (!double).then_some((now, col, row));
+        double
     }
 
     pub fn handle_mouse(
@@ -78,6 +118,12 @@ impl MouseController {
     ) -> MouseOutcome {
         let col = event.column;
         let row = event.row;
+
+        if router.mode().is_overlay() {
+            self.set_hover(None);
+        } else if matches!(event.kind, MouseEventKind::Moved) {
+            self.set_hover(hover_target(layout, snap, col, row));
+        }
 
         // Modal overlay capture: emit a synthetic release if a PaneMouse drag was active so the
         // server never gets stuck with a pressed button, then suppress all pane forwarding.
@@ -208,6 +254,22 @@ impl MouseController {
         self.drag = None;
 
         if button == MouseButton::Left {
+            // 0. Chrome buttons: `+` new session, `⌘` command palette.
+            if let Some((_, host)) = layout
+                .new_session_btns
+                .iter()
+                .find(|(r, _)| rect_contains(*r, col, row))
+            {
+                return MouseOutcome::Actions(vec![router.open_new_session(host.clone())]);
+            }
+            if layout.palette_btns.iter().any(|r| rect_contains(*r, col, row)) {
+                return MouseOutcome::Actions(vec![router.run_command(
+                    Command::PaletteCommands,
+                    &Target::Focused,
+                    snap,
+                )]);
+            }
+
             // 1. Sidebar border drag.
             if layout.sidebar_border_x == Some(col)
                 && layout
@@ -387,19 +449,29 @@ impl MouseController {
         };
 
         if button == MouseButton::Left {
-            if pane.zoom_btn.is_some_and(|r| rect_contains(r, col, row)) {
-                return MouseOutcome::Actions(vec![InputAction::Host(HostCommand::ToggleZoom {
-                    block_id: Some(pane.block_id.clone()),
-                })]);
+            if let Some(&(hb, r)) = pane.buttons.iter().find(|(_, r)| rect_contains(*r, col, row)) {
+                let target = block_target(snap, &pane.block_id);
+                return MouseOutcome::Actions(match header_button_command(hb) {
+                    Some(cmd) => vec![router.run_command(cmd, &target, snap)],
+                    None => {
+                        let items = pane_menu_items(layout, snap, &pane.block_id);
+                        router.open_context_menu("Pane".into(), r.x, r.y + 1, items);
+                        vec![InputAction::ModeChanged]
+                    }
+                });
             }
-            if pane.close_btn.is_some_and(|r| rect_contains(r, col, row)) {
-                let label = snap
-                    .panes
-                    .get(&pane.block_id)
-                    .map(|p| p.label.as_str())
-                    .unwrap_or("pane");
-                let act = router.request_close_block(pane.block_id.clone(), label, snap);
-                return MouseOutcome::Actions(vec![act]);
+            if pane.title_rect.is_some_and(|r| rect_contains(r, col, row)) {
+                let double = self.is_double_click(col, row);
+                let mut acts = vec![InputAction::Host(HostCommand::FocusBlock {
+                    block_id: pane.block_id.clone(),
+                    take_ownership: true,
+                })];
+                if double {
+                    acts.push(InputAction::Host(HostCommand::ToggleZoom {
+                        block_id: Some(pane.block_id.clone()),
+                    }));
+                }
+                return MouseOutcome::Actions(acts);
             }
         }
 
@@ -447,39 +519,7 @@ impl MouseController {
 
         if button == MouseButton::Right {
             let mut acts = router.copy_exit_actions();
-            let label = snap
-                .panes
-                .get(&pane.block_id)
-                .map(|p| p.label.clone())
-                .unwrap_or_else(|| "pane".into());
-            let target = Target::Block {
-                block_id: pane.block_id.clone(),
-                label,
-            };
-            use crate::ui::layout::NavDirection::{Down, Left, Right, Up};
-            let swaps: Vec<Command> = [Left, Right, Up, Down]
-                .into_iter()
-                .filter(|&d| find_neighbor_block(&layout.panes, &pane.block_id, d).is_some())
-                .map(Command::PaneSwap)
-                .collect();
-            let mut cmds = vec![
-                Command::PaneSplitRight,
-                Command::PaneSplitDown,
-                Command::PaneToggleZoom,
-            ];
-            cmds.extend(swaps);
-            cmds.extend([
-                Command::PaneMoveTo,
-                Command::PaneResize,
-                Command::PaneFloat,
-                Command::PaneCopyMode,
-                Command::PaneYankScreen,
-                Command::PaneDisown,
-                Command::PaneUndoClose,
-                Command::PaneClose,
-                Command::PaletteCommands,
-            ]);
-            let items = menu_items(&cmds, &target, snap);
+            let items = pane_menu_items(layout, snap, &pane.block_id);
             router.open_context_menu("Pane".into(), col, row, items);
             acts.push(InputAction::Host(HostCommand::FocusBlock {
                 block_id: pane.block_id.clone(),
@@ -913,6 +953,97 @@ fn mouse_wire_payload(
 }
 
 /// Menu rows for the enabled `cmds` on `target`, titled for the target's current state.
+/// The pane menu (right-click and the header's menu button), REDESIGN.md §5.2.
+fn pane_menu_items(layout: &ComputedLayout, snap: &HostSnapshot, block_id: &str) -> Vec<ContextMenuItem> {
+    let label = snap
+        .panes
+        .get(block_id)
+        .map(|p| p.label.clone())
+        .unwrap_or_else(|| "pane".into());
+    let target = Target::Block {
+        block_id: block_id.to_owned(),
+        label,
+    };
+    use crate::ui::layout::NavDirection::{Down, Left, Right, Up};
+    let mut cmds = vec![
+        Command::PaneSplitRight,
+        Command::PaneSplitDown,
+        Command::PaneToggleZoom,
+    ];
+    cmds.extend(
+        [Left, Right, Up, Down]
+            .into_iter()
+            .filter(|&d| find_neighbor_block(&layout.panes, block_id, d).is_some())
+            .map(Command::PaneSwap),
+    );
+    cmds.extend([
+        Command::PaneMoveTo,
+        Command::PaneResize,
+        Command::PaneFloat,
+        Command::PaneCopyMode,
+        Command::PaneYankScreen,
+        Command::PaneDisown,
+        Command::PaneUndoClose,
+        Command::PaneClose,
+        Command::PaletteCommands,
+    ]);
+    menu_items(&cmds, &target, snap)
+}
+
+/// Block target with its current label, for header buttons.
+fn block_target(snap: &HostSnapshot, block_id: &str) -> Target {
+    Target::Block {
+        block_id: block_id.to_owned(),
+        label: snap
+            .panes
+            .get(block_id)
+            .map(|p| p.label.clone())
+            .unwrap_or_else(|| "pane".into()),
+    }
+}
+
+/// `None` = the menu button (opens the pane menu).
+fn header_button_command(b: HeaderButton) -> Option<Command> {
+    match b {
+        HeaderButton::SplitRight => Some(Command::PaneSplitRight),
+        HeaderButton::SplitDown => Some(Command::PaneSplitDown),
+        HeaderButton::Zoom => Some(Command::PaneToggleZoom),
+        HeaderButton::Close => Some(Command::PaneClose),
+        HeaderButton::Menu => None,
+    }
+}
+
+/// The button under the pointer and its status-bar hint (REDESIGN.md §5.1, §6).
+fn hover_target(layout: &ComputedLayout, snap: &HostSnapshot, col: u16, row: u16) -> Option<(Rect, String)> {
+    let hit = |r: &Rect| rect_contains(*r, col, row);
+    if let Some(r) = layout.palette_btns.iter().find(|r| hit(r)) {
+        return Some((*r, command_hint(Command::PaletteCommands, &Target::Focused, snap)));
+    }
+    if let Some((r, _)) = layout.new_session_btns.iter().find(|(r, _)| hit(r)) {
+        return Some((*r, command_hint(Command::SessionNew, &Target::Focused, snap)));
+    }
+    if let Some(r) = layout.new_tab_btn.filter(|r| hit(r)) {
+        return Some((r, command_hint(Command::TabNew, &Target::Focused, snap)));
+    }
+    let pane = layout.pane_at(col, row)?;
+    let &(b, r) = pane.buttons.iter().find(|(_, r)| hit(r))?;
+    let target = block_target(snap, &pane.block_id);
+    let hint = match header_button_command(b) {
+        Some(cmd) => command_hint(cmd, &target, snap),
+        None => "Pane Menu".to_owned(),
+    };
+    Some((r, hint))
+}
+
+/// Status-bar hint for a command button: `Split Pane Right · ctrl+shift+d`.
+fn command_hint(cmd: Command, target: &Target, snap: &HostSnapshot) -> String {
+    let title = cmd.menu_title(target, snap);
+    match chord_label(cmd) {
+        Some(chord) => format!("{title} · {chord}"),
+        None => title,
+    }
+}
+
 fn menu_items(cmds: &[Command], target: &Target, snap: &HostSnapshot) -> Vec<ContextMenuItem> {
     cmds.iter()
         .filter(|c| c.enabled(target, snap))
@@ -937,6 +1068,78 @@ mod tests {
     };
     use ratatui::layout::Rect;
     use std::sync::Arc;
+
+    fn header_layout() -> (ComputedLayout, HostSnapshot) {
+        let chrome = crate::ui::layout::ChromeLayoutConfig {
+            sidebar_visible: false,
+            sidebar_width: 20,
+            sidebar_auto_collapse_cols: 0,
+            pane_headers: crate::ui::layout::PaneHeaderMode::Always,
+        };
+        let layout = crate::ui::layout::compute_layout(Rect::new(0, 0, 60, 20), chrome, None, None, Some("b1"));
+        let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
+        snap.target = Some(crate::rex::state::ActiveTarget {
+            session_id: "s1".into(),
+            session_label: "s1".into(),
+            window_id: "w1".into(),
+            window_label: "w1".into(),
+            block_id: "b1".into(),
+            block_label: "sh".into(),
+            creator_name: "com.superlogical.terminal".into(),
+            is_terminal: true,
+            owner: None,
+        });
+        (layout, snap)
+    }
+
+    fn left(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn header_buttons_run_commands_hover_hints_and_title_double_click_zooms() {
+        let (layout, snap) = header_layout();
+        let mut router = InputRouter::new("never".into(), false);
+        let mut mouse = MouseController::default();
+        let pane = &layout.panes[0];
+        let (b, r) = pane.buttons[0];
+        assert_eq!(b, HeaderButton::SplitRight);
+
+        mouse.handle_mouse(left(MouseEventKind::Moved, r.x, r.y), &layout, &snap, &mut router);
+        let pointer = mouse.take_pointer().expect("hover changed");
+        assert_eq!(pointer.hover.as_ref().map(|(_, h)| h.as_str()), Some("Split Pane Right"));
+        assert!(mouse.take_pointer().is_none(), "unchanged hover is not resent");
+
+        match mouse.handle_mouse(left(MouseEventKind::Down(MouseButton::Left), r.x, r.y), &layout, &snap, &mut router) {
+            MouseOutcome::Actions(a) => assert!(matches!(
+                &a[0],
+                InputAction::Host(HostCommand::Split { anchor_block_id: Some(b), .. }) if b == "b1"
+            )),
+            other => panic!("{other:?}"),
+        }
+
+        let t = pane.title_rect.unwrap();
+        let click = left(MouseEventKind::Down(MouseButton::Left), t.x + 1, t.y);
+        let MouseOutcome::Actions(first) = mouse.handle_mouse(click, &layout, &snap, &mut router) else {
+            panic!("title click");
+        };
+        assert_eq!(first.len(), 1, "single click only focuses");
+        mouse.handle_mouse(left(MouseEventKind::Up(MouseButton::Left), t.x + 1, t.y), &layout, &snap, &mut router);
+        let MouseOutcome::Actions(second) = mouse.handle_mouse(click, &layout, &snap, &mut router) else {
+            panic!("title double click");
+        };
+        assert!(second.iter().any(|a| matches!(a, InputAction::Host(HostCommand::ToggleZoom { .. }))));
+
+        // Menu button opens the pane menu.
+        let (_, m) = *pane.buttons.iter().find(|(b, _)| *b == HeaderButton::Menu).unwrap();
+        mouse.handle_mouse(left(MouseEventKind::Down(MouseButton::Left), m.x, m.y), &layout, &snap, &mut router);
+        assert!(matches!(router.mode(), UiMode::ContextMenu { .. }));
+    }
 
     fn test_frame(mouse_tracking: bool, alt_screen: bool, alternate_scroll: bool) -> Arc<Frame> {
         let cell = Cell {
@@ -992,8 +1195,8 @@ mod tests {
             outer_rect: Rect::new(0, 0, 10, 5),
             header_rect: None,
             content_rect: Rect::new(0, 0, 10, 5),
-            zoom_btn: None,
-            close_btn: None,
+            title_rect: None,
+            buttons: Vec::new(),
         });
 
         let mut router =

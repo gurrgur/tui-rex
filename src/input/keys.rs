@@ -25,7 +25,10 @@ const CONFIRM_ARM_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptKind {
-    NewSession,
+    /// `host_id: None` = the active host.
+    NewSession {
+        host_id: Option<String>,
+    },
     RenameSession {
         host_id: String,
         session_id: String,
@@ -38,7 +41,7 @@ pub enum PromptKind {
 impl PromptKind {
     pub fn title(&self) -> &'static str {
         match self {
-            Self::NewSession => "New Session (optional label)",
+            Self::NewSession { .. } => "New Session (optional label)",
             Self::RenameSession { .. } => "Rename Session",
             Self::RenameWindow { .. } => "Rename Tab",
         }
@@ -553,6 +556,11 @@ impl InputRouter {
         false
     }
 
+    /// New-session prompt for `host_id` (`None` = active host), from the sidebar `+` buttons.
+    pub fn open_new_session(&mut self, host_id: Option<String>) -> InputAction {
+        self.open_prompt(PromptKind::NewSession { host_id }, "")
+    }
+
     pub fn hover_context_menu(&mut self, index: usize) -> bool {
         if let UiMode::ContextMenu {
             items, selected, ..
@@ -759,7 +767,13 @@ impl InputRouter {
                     before_window_id: before.map(|w| w.window_id.clone()),
                 })
             }
-            Command::SessionNew => self.open_prompt(PromptKind::NewSession, ""),
+            Command::SessionNew => {
+                let host_id = match target {
+                    Target::Session { host_id, .. } => Some(host_id.clone()),
+                    _ => None,
+                };
+                self.open_prompt(PromptKind::NewSession { host_id }, "")
+            }
             Command::SessionRename | Command::SessionDestroy => {
                 let (host_id, session_id, label, raw) = match target {
                     Target::Session {
@@ -1566,9 +1580,15 @@ impl InputRouter {
                 let value = input.trim().to_owned();
                 self.mode = UiMode::Terminal;
                 return match kind {
-                    PromptKind::NewSession => InputAction::Host(HostCommand::CreateSession {
-                        label: (!value.is_empty()).then_some(value),
-                    }),
+                    PromptKind::NewSession { host_id } => {
+                        let cmd = HostCommand::CreateSession {
+                            label: (!value.is_empty()).then_some(value),
+                        };
+                        match host_id {
+                            Some(host_id) => InputAction::HostTo { host_id, cmd },
+                            None => InputAction::Host(cmd),
+                        }
+                    }
                     PromptKind::RenameSession {
                         host_id,
                         session_id,

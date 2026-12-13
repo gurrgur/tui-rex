@@ -227,6 +227,8 @@ pub struct HostState {
     pub activity: ActivityStore,
     pub seq_floors: SeqFloors,
     pub pending_self_focus: Option<String>,
+    /// Blocks-per-window limit learned from a `conflict` (REDESIGN.md §5.4); reset on reconnect.
+    pub block_limit: Option<usize>,
 }
 
 impl Default for HostState {
@@ -252,6 +254,7 @@ impl HostState {
             activity: ActivityStore::new(done_badge_ttl_secs),
             seq_floors: SeqFloors::default(),
             pending_self_focus: None,
+            block_limit: None,
         }
     }
 
@@ -616,6 +619,32 @@ impl HostState {
         view.windows
             .iter()
             .find(|w| w.window_id.as_deref() == Some(wid))
+    }
+
+    /// Tiled layout per window of the active session.
+    pub fn window_layouts(&self) -> HashMap<String, ViewLayoutNode> {
+        let Some(view) = self
+            .active_session_id
+            .as_deref()
+            .and_then(|sid| self.views.get(sid))
+        else {
+            return HashMap::new();
+        };
+        view.windows
+            .iter()
+            .filter_map(|w| Some((w.window_id.clone()?, tiled_layer(w)?.layout.clone()?)))
+            .collect()
+    }
+
+    /// Number of blocks in the window containing `block_id` (any session).
+    pub fn window_block_count_of(&self, block_id: &str) -> Option<usize> {
+        self.views.values().flat_map(|v| v.windows.iter()).find_map(|w| {
+            let blocks = w.layers.iter().flat_map(|l| l.blocks.iter());
+            blocks
+                .clone()
+                .any(|b| b.block_id.as_deref() == Some(block_id))
+                .then(|| blocks.count())
+        })
     }
 
     pub fn active_layout_root(&self) -> Option<ViewLayoutNode> {

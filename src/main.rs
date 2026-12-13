@@ -17,6 +17,7 @@ use rtui::{
     },
     state_store::UiStateStore,
     ui::{
+        icons::IconSet,
         layout::{ChromeLayoutConfig, PaneHeaderMode, find_neighbor_block},
         thread::{RenderMailbox, RenderThread, TerminalGuard, query_cell_px, restore_outer_terminal},
     },
@@ -137,6 +138,7 @@ fn main() -> Result<()> {
         cfg.ui.tab_numbers,
         cfg.ui.forward_notifications,
         truecolor,
+        IconSet::parse(&cfg.ui.icons),
         move |rects| {
             let _ = vp_tx.send((rects, query_cell_px()));
         },
@@ -348,6 +350,9 @@ fn handle_crossterm_event(
                         }
                     }
                 }
+            }
+            if let Some(pointer) = mouse.take_pointer() {
+                mailbox.set_pointer(pointer);
             }
         }
         Event::Paste(text) => {

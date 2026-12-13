@@ -34,14 +34,69 @@ pub struct ChromeLayoutConfig {
     pub pane_headers: PaneHeaderMode,
 }
 
+/// Window buttons in a pane header (REDESIGN.md §5.1), left to right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderButton {
+    SplitRight,
+    SplitDown,
+    Zoom,
+    Menu,
+    Close,
+}
+
+impl HeaderButton {
+    /// Display order, left to right.
+    pub const ORDER: [HeaderButton; 5] = [
+        Self::SplitRight,
+        Self::SplitDown,
+        Self::Zoom,
+        Self::Menu,
+        Self::Close,
+    ];
+    /// Which buttons survive as the header narrows (first = last to fold away).
+    const KEEP: [HeaderButton; 5] = [
+        Self::Close,
+        Self::Menu,
+        Self::Zoom,
+        Self::SplitRight,
+        Self::SplitDown,
+    ];
+}
+
+/// Cells per header button: glyph + one space.
+pub const HEADER_BUTTON_W: u16 = 2;
+/// Title cells kept before buttons fold into the menu.
+const HEADER_MIN_TITLE: u16 = 6;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaneSlot {
     pub block_id: String,
     pub outer_rect: Rect,
     pub header_rect: Option<Rect>,
+    /// Header area left of the buttons: click focuses, drag moves, double-click zooms.
+    pub title_rect: Option<Rect>,
     pub content_rect: Rect,
-    pub zoom_btn: Option<Rect>,
-    pub close_btn: Option<Rect>,
+    pub buttons: Vec<(HeaderButton, Rect)>,
+}
+
+/// Mouse feedback the render thread draws (hover highlight + hint, drag preview, tab peek).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PointerUi {
+    /// Hovered button and its status-bar hint (`Split Pane Right · ctrl+shift+d`).
+    pub hover: Option<(Rect, String)>,
+    pub drop: Option<DropPreview>,
+    /// Window drawn instead of the active one while a pane drag dwells on its tab (client-local).
+    pub peek_window: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DropPreview {
+    /// Area to shade (drop zone) or a 1-cell insertion marker.
+    pub rect: Rect,
+    pub marker: bool,
+    pub valid: bool,
+    /// Status-bar text: what releasing here does, or why it can't.
+    pub label: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -120,6 +175,10 @@ pub struct ComputedLayout {
     pub sidebar_border_x: Option<u16>,
     pub tab_bar_rect: Rect,
     pub new_tab_btn: Option<Rect>,
+    /// `+` buttons creating a session (`None` = active host).
+    pub new_session_btns: Vec<(Rect, Option<String>)>,
+    /// `⌘` buttons opening the command palette.
+    pub palette_btns: Vec<Rect>,
     pub viewport_rect: Rect,
     pub status_bar_rect: Rect,
     pub panes: Vec<PaneSlot>,
@@ -399,42 +458,48 @@ fn should_show_header(mode: PaneHeaderMode, pane_count: usize, zoomed: bool) -> 
 }
 
 fn build_pane_slot(block_id: String, outer_rect: Rect, show_header: bool) -> PaneSlot {
-    if show_header && outer_rect.height >= 2 {
-        let header_rect = Rect::new(outer_rect.x, outer_rect.y, outer_rect.width, 1);
-        let content_rect = Rect::new(
-            outer_rect.x,
-            outer_rect.y + 1,
-            outer_rect.width,
-            outer_rect.height - 1,
-        );
-        // Right-aligned `[z] [x]` compact buttons when header is wide enough (>= 12 cols).
-        let (zoom_btn, close_btn) = if header_rect.width >= 12 {
-            let close_x = header_rect.x + header_rect.width - 3;
-            let zoom_x = close_x.saturating_sub(4);
-            (
-                Some(Rect::new(zoom_x, header_rect.y, 3, 1)),
-                Some(Rect::new(close_x, header_rect.y, 3, 1)),
-            )
-        } else {
-            (None, None)
-        };
-        PaneSlot {
-            block_id,
-            outer_rect,
-            header_rect: Some(header_rect),
-            content_rect,
-            zoom_btn,
-            close_btn,
-        }
-    } else {
-        PaneSlot {
+    if !(show_header && outer_rect.height >= 2) {
+        return PaneSlot {
             block_id,
             outer_rect,
             header_rect: None,
+            title_rect: None,
             content_rect: outer_rect,
-            zoom_btn: None,
-            close_btn: None,
-        }
+            buttons: Vec::new(),
+        };
+    }
+    let header = Rect::new(outer_rect.x, outer_rect.y, outer_rect.width, 1);
+    let content_rect = Rect::new(
+        outer_rect.x,
+        outer_rect.y + 1,
+        outer_rect.width,
+        outer_rect.height - 1,
+    );
+    // Fold buttons into the menu as the header narrows; close stays down to 4 cells.
+    let fit = (header.width.saturating_sub(HEADER_MIN_TITLE) / HEADER_BUTTON_W) as usize;
+    let count = if header.width >= 4 { fit.clamp(1, 5) } else { 0 };
+    let kept = &HeaderButton::KEEP[..count];
+    let shown: Vec<HeaderButton> = HeaderButton::ORDER
+        .into_iter()
+        .filter(|b| kept.contains(b))
+        .collect();
+    let buttons_w = shown.len() as u16 * HEADER_BUTTON_W;
+    let mut x = header.x + header.width - buttons_w;
+    let buttons = shown
+        .into_iter()
+        .map(|b| {
+            let r = Rect::new(x, header.y, HEADER_BUTTON_W, 1);
+            x += HEADER_BUTTON_W;
+            (b, r)
+        })
+        .collect();
+    PaneSlot {
+        block_id,
+        outer_rect,
+        header_rect: Some(header),
+        title_rect: Some(Rect::new(header.x, header.y, header.width - buttons_w, 1)),
+        content_rect,
+        buttons,
     }
 }
 
@@ -800,6 +865,27 @@ pub fn pane_cell_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_buttons_fold_into_menu_as_header_narrows() {
+        let shown = |w: u16| -> Vec<HeaderButton> {
+            build_pane_slot("b".into(), Rect::new(0, 0, w, 5), true)
+                .buttons
+                .iter()
+                .map(|(b, _)| *b)
+                .collect()
+        };
+        use HeaderButton::*;
+        assert_eq!(shown(40), vec![SplitRight, SplitDown, Zoom, Menu, Close]);
+        assert_eq!(shown(12), vec![Zoom, Menu, Close]);
+        assert_eq!(shown(10), vec![Menu, Close]);
+        assert_eq!(shown(4), vec![Close]);
+        assert!(shown(3).is_empty());
+        let slot = build_pane_slot("b".into(), Rect::new(5, 2, 40, 5), true);
+        let last = slot.buttons.last().unwrap().1;
+        assert_eq!(last.x + last.width, 45, "buttons end at the header's right edge");
+        assert_eq!(slot.title_rect.unwrap().width, 40 - 10);
+    }
     use crate::rex::terminal::Cell;
     use rexrs::api::session::Split;
 

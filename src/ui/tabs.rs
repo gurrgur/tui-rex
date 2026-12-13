@@ -24,6 +24,7 @@ pub fn draw_tab_bar(
     layout: &mut ComputedLayout,
     mode: &UiMode,
     tab_numbers: bool,
+    icons: crate::ui::icons::IconSet,
 ) {
     let area = layout.tab_bar_rect;
     if area.width == 0 || area.height == 0 {
@@ -103,6 +104,18 @@ pub fn draw_tab_bar(
     }
 
     let mut right_edge = area.x + area.width;
+    // Far right: palette button.
+    if area.width >= 30 {
+        let r = Rect::new(right_edge - 3, area.y, 3, 1);
+        buf.set_string(
+            r.x,
+            r.y,
+            format!(" {} ", icons.palette()),
+            Style::default().fg(Color::White).bg(Color::DarkGray),
+        );
+        layout.palette_btns.push(r);
+        right_edge -= 4;
+    }
     for (text, style) in chips.into_iter().rev() {
         let w = display_width(&text) as u16;
         if right_edge.saturating_sub(area.x) < w + 1 {

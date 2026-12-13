@@ -2,7 +2,8 @@ use crate::{
     input::keys::UiMode,
     rex::{host::HostSnapshot, terminal::CursorShape},
     ui::{
-        layout::{ChromeLayoutConfig, ComputedLayout},
+        icons::IconSet,
+        layout::{ChromeLayoutConfig, ComputedLayout, PointerUi},
         terminal::{OuterCursor, UiRenderConfig, draw_workspace, sanitize_label},
     },
 };
@@ -193,6 +194,7 @@ struct MailboxInner {
     snapshot: HostSnapshot,
     mode: UiMode,
     chrome: ChromeLayoutConfig,
+    pointer: PointerUi,
     force_clear: bool,
     paused: bool,
     rendering: bool,
@@ -214,6 +216,7 @@ impl RenderMailbox {
                     snapshot: initial,
                     mode: UiMode::Terminal,
                     chrome,
+                    pointer: PointerUi::default(),
                     force_clear: false,
                     paused: false,
                     rendering: false,
@@ -254,6 +257,16 @@ impl RenderMailbox {
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if guard.mode != mode {
             guard.mode = mode;
+            guard.dirty = true;
+            cv.notify_all();
+        }
+    }
+
+    pub fn set_pointer(&self, pointer: PointerUi) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.pointer != pointer {
+            guard.pointer = pointer;
             guard.dirty = true;
             cv.notify_all();
         }
@@ -319,6 +332,7 @@ impl RenderThread {
         tab_numbers: bool,
         forward_notifications: bool,
         truecolor: bool,
+        icons: IconSet,
         on_pane_viewports: impl Fn(HashMap<String, (u16, u16)>) + Send + 'static,
     ) -> Result<Self> {
         let mailbox = RenderMailbox::new(initial, chrome);
@@ -338,7 +352,7 @@ impl RenderThread {
                 let (lock, cv) = &*worker_box.inner;
 
                 loop {
-                    let (snap, mode, chrome_cfg, force_clear) = {
+                    let (snap, mode, chrome_cfg, pointer, force_clear) = {
                         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while (!guard.dirty || guard.paused) && !guard.shutdown {
                             guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
@@ -349,16 +363,19 @@ impl RenderThread {
                         let s = guard.snapshot.clone();
                         let m = guard.mode.clone();
                         let c = guard.chrome;
+                        let p = guard.pointer.clone();
                         let fc = std::mem::take(&mut guard.force_clear);
                         guard.dirty = false;
                         guard.rendering = true;
-                        (s, m, c, fc)
+                        (s, m, c, p, fc)
                     };
 
                     let render_cfg = UiRenderConfig {
                         chrome: chrome_cfg,
                         tab_numbers,
                         truecolor,
+                        icons,
+                        pointer,
                     };
 
                     let mut computed: Option<ComputedLayout> = None;

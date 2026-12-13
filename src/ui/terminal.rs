@@ -8,8 +8,9 @@ use crate::{
         terminal::{CellWidthKind, CursorInfo, CursorShape, Frame},
     },
     ui::{
+        icons::IconSet,
         layout::{
-            ChromeLayoutConfig, ComputedLayout, DividerSlot, FloatingLayerSlot, PaneSlot,
+            ChromeLayoutConfig, DropPreview, HeaderButton, PointerUi, ComputedLayout, DividerSlot, FloatingLayerSlot, PaneSlot,
             compute_layout_with_layers, crop_row_start, rect_contains,
         },
         overlays::draw_overlay,
@@ -40,6 +41,8 @@ pub struct UiRenderConfig {
     pub chrome: ChromeLayoutConfig,
     pub tab_numbers: bool,
     pub truecolor: bool,
+    pub icons: IconSet,
+    pub pointer: PointerUi,
 }
 
 /// Strip C0/C1 control characters, Unicode line/paragraph separators, and bidi overrides from
@@ -116,18 +119,27 @@ pub fn draw_workspace(
 ) -> (ComputedLayout, Option<OuterCursor>) {
     let total = f.area();
     let fallback_block = snap.target.as_ref().map(|t| t.block_id.as_str());
-    let mut layout = compute_layout_with_layers(
-        total,
-        cfg.chrome,
-        snap.layout_root.as_ref(),
-        snap.zoomed_block_id.as_deref(),
-        snap.floating_zoomed_block_id.as_deref(),
-        &snap.floating_layers,
-        fallback_block,
-    );
+    // While a pane drag dwells on another tab, show that tab's tiled layout (client-local peek).
+    let peek_root = cfg
+        .pointer
+        .peek_window
+        .as_ref()
+        .and_then(|w| snap.window_layouts.get(w));
+    let mut layout = match peek_root {
+        Some(root) => compute_layout_with_layers(total, cfg.chrome, Some(root), None, None, &[], None),
+        None => compute_layout_with_layers(
+            total,
+            cfg.chrome,
+            snap.layout_root.as_ref(),
+            snap.zoomed_block_id.as_deref(),
+            snap.floating_zoomed_block_id.as_deref(),
+            &snap.floating_layers,
+            fallback_block,
+        ),
+    };
 
     draw_sidebar(f, snap, &mut layout);
-    draw_tab_bar(f, snap, &mut layout, mode, cfg.tab_numbers);
+    draw_tab_bar(f, snap, &mut layout, mode, cfg.tab_numbers, cfg.icons);
 
     let focused_block_id = snap.target.as_ref().map(|t| t.block_id.as_str());
 
@@ -202,7 +214,8 @@ pub fn draw_workspace(
                 let info = snap.panes.get(&pane.block_id);
                 let frame = snap.frames.get(&pane.block_id).map(|arc| arc.as_ref());
                 if let Some(hdr) = pane.header_rect {
-                    draw_pane_header(f, hdr, pane, info, frame, is_focused, any_zoomed);
+                    let label = pane_label(snap, &pane.block_id);
+                    draw_pane_header(f, hdr, pane, info, &label, frame, is_focused, any_zoomed, cfg.icons);
                 }
                 let copy_cursor = match mode {
                     UiMode::Copy {
@@ -249,8 +262,9 @@ pub fn draw_workspace(
     }
 
     if layout.status_bar_rect.height > 0 {
-        draw_status_bar(f, layout.status_bar_rect, snap, mode);
+        draw_status_bar(f, &mut layout, snap, mode, cfg);
     }
+    draw_pointer(f, &cfg.pointer);
 
     // Overlays draw last and own the outer cursor (e.g., Prompt input bar).
     let overlay_cursor = draw_overlay(f, total, mode, snap, &mut layout);
@@ -313,7 +327,8 @@ fn draw_floating_layer(
         let info = snap.panes.get(&pane.block_id);
         let frame = snap.frames.get(&pane.block_id).map(|arc| arc.as_ref());
         if let Some(hdr) = pane.header_rect {
-            draw_pane_header(f, hdr, pane, info, frame, is_focused, false);
+            let label = pane_label(snap, &pane.block_id);
+            draw_pane_header(f, hdr, pane, info, &label, frame, is_focused, false, cfg.icons);
         }
         let copy_cursor = match mode {
             UiMode::Copy {
@@ -394,14 +409,63 @@ fn draw_dividers(f: &mut RatatuiFrame<'_>, dividers: &[DividerSlot]) {
     }
 }
 
+/// Header label: the pane's label, else its goto entry (peeked tabs), else the block id.
+fn pane_label(snap: &HostSnapshot, block_id: &str) -> String {
+    snap.panes
+        .get(block_id)
+        .map(|i| i.label.clone())
+        .or_else(|| {
+            snap.goto_entries
+                .iter()
+                .find(|e| e.block_id == block_id)
+                .map(|e| e.block_label.clone())
+        })
+        .unwrap_or_else(|| block_id.to_owned())
+}
+
+/// Hover highlight and drag preview, drawn over the workspace (below overlays).
+fn draw_pointer(f: &mut RatatuiFrame<'_>, pointer: &PointerUi) {
+    let buf = f.buffer_mut();
+    let area = *buf.area();
+    let clip = |r: Rect| r.intersection(area);
+    if let Some((r, _)) = &pointer.hover {
+        for p in clip(*r).positions() {
+            if let Some(cell) = buf.cell_mut(p) {
+                let st = cell.style();
+                cell.set_style(st.add_modifier(Modifier::REVERSED));
+            }
+        }
+    }
+    if let Some(DropPreview {
+        rect, marker, valid, ..
+    }) = &pointer.drop
+    {
+        let color = if *valid { Color::Cyan } else { Color::Red };
+        let r = clip(*rect);
+        for p in r.positions() {
+            if let Some(cell) = buf.cell_mut(p) {
+                if *marker {
+                    cell.set_symbol(if r.width == 1 { "┃" } else { "━" })
+                        .set_style(Style::default().fg(color).add_modifier(Modifier::BOLD));
+                } else {
+                    cell.set_bg(if *valid { Color::Rgb(0, 70, 90) } else { Color::Rgb(90, 20, 20) });
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_pane_header(
     f: &mut RatatuiFrame<'_>,
     area: Rect,
     pane: &PaneSlot,
     info: Option<&PaneInfo>,
+    label: &str,
     frame: Option<&Frame>,
     focused: bool,
     zoomed: bool,
+    icons: IconSet,
 ) {
     let buf = f.buffer_mut();
     let state = info.map_or(ProgramState::Idle, |i| i.state);
@@ -435,7 +499,6 @@ fn draw_pane_header(
         }
     }
 
-    let label = info.map(|i| i.label.as_str()).unwrap_or(&pane.block_id);
     let mut title = format!(" {}", sanitize_label(label, 24));
     if zoomed && focused {
         title.push_str(" [Zoomed]");
@@ -464,15 +527,12 @@ fn draw_pane_header(
             title.push_str(&format!(" — {}", sanitize_label(msg, 24)));
         }
     }
-    let btn_reserved = if pane.zoom_btn.is_some() { 9 } else { 0 };
-    let max_title = usize::from(area.width.saturating_sub(btn_reserved));
+    let max_title = usize::from(pane.title_rect.map_or(area.width, |r| r.width));
     buf.set_string(area.x, area.y, sanitize_label(&title, max_title), style);
 
-    if let Some(zb) = pane.zoom_btn {
-        buf.set_string(zb.x, zb.y, if zoomed { "[R]" } else { "[z]" }, style);
-    }
-    if let Some(cb) = pane.close_btn {
-        buf.set_string(cb.x, cb.y, "[x]", style);
+    for (b, r) in &pane.buttons {
+        let glyph = icons.button(*b, zoomed && *b == HeaderButton::Zoom);
+        buf.set_string(r.x, r.y, glyph, style);
     }
 }
 
@@ -695,10 +755,28 @@ pub fn gate_cursor(
 
 fn draw_status_bar(
     f: &mut RatatuiFrame<'_>,
-    area: Rect,
+    layout: &mut ComputedLayout,
     snap: &HostSnapshot,
     mode: &UiMode,
+    cfg: &UiRenderConfig,
 ) {
+    let full = layout.status_bar_rect;
+    // Right edge: clickable palette button.
+    let btn_text = format!(" {} Commands ", cfg.icons.palette());
+    let btn_w = sanitize_label(&btn_text, 64).chars().count() as u16;
+    let area = if full.width > btn_w + 20 {
+        let btn = Rect::new(full.x + full.width - btn_w, full.y, btn_w, 1);
+        f.buffer_mut().set_string(
+            btn.x,
+            btn.y,
+            &btn_text,
+            Style::default().fg(Color::Black).bg(Color::Gray),
+        );
+        layout.palette_btns.push(btn);
+        Rect::new(full.x, full.y, full.width - btn_w, 1)
+    } else {
+        full
+    };
     let mut spans = Vec::new();
     let title = match snap.target.as_ref() {
         Some(t) => format!(
@@ -720,7 +798,21 @@ fn draw_status_bar(
         Style::default().fg(Color::White).bg(Color::DarkGray),
     ));
 
-    if let Some(notice) = snap.notice.as_deref() {
+    // Pointer feedback outranks notices: it describes what the mouse is about to do.
+    if let Some(drop) = &cfg.pointer.drop {
+        spans.push(Span::styled(
+            format!(" {} ", sanitize_label(&drop.label, 60)),
+            Style::default()
+                .fg(Color::Black)
+                .bg(if drop.valid { Color::Cyan } else { Color::Red })
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if let Some((_, hint)) = &cfg.pointer.hover {
+        spans.push(Span::styled(
+            format!(" {} ", sanitize_label(hint, 60)),
+            Style::default().fg(Color::Black).bg(Color::Cyan),
+        ));
+    } else if let Some(notice) = snap.notice.as_deref() {
         spans.push(Span::styled(
             format!(" {} ", sanitize_label(notice, 48)),
             Style::default()
@@ -915,6 +1007,8 @@ mod tests {
             },
             tab_numbers: true,
             truecolor: true,
+            icons: IconSet::Unicode,
+            pointer: PointerUi::default(),
         };
 
         // Row 0 is tab bar, row 1..=2 is pane viewport, row 3 is status bar.

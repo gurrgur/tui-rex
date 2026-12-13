@@ -138,6 +138,10 @@ pub struct HostSnapshot {
     pub sessions: Vec<SessionItem>,
     pub windows: Vec<WindowTab>,
     pub layout_root: Option<ViewLayoutNode>,
+    /// Tiled layout of every window in the active session (drag peeking draws other tabs).
+    pub window_layouts: HashMap<String, ViewLayoutNode>,
+    /// Blocks-per-window limit learned from a `conflict` reply (the API doesn't expose it).
+    pub block_limit: Option<usize>,
     pub zoomed_block_id: Option<String>,
     pub floating_zoomed_block_id: Option<String>,
     pub floating_layers: Vec<FloatingLayerInfo>,
@@ -184,6 +188,8 @@ impl HostSnapshot {
             sessions: Vec::new(),
             windows: Vec::new(),
             layout_root: None,
+            window_layouts: HashMap::new(),
+            block_limit: None,
             zoomed_block_id: None,
             floating_zoomed_block_id: None,
             floating_layers: Vec::new(),
@@ -3869,6 +3875,8 @@ fn publish_snapshot(
         sessions,
         windows: state.window_tabs(now),
         layout_root: state.active_layout_root(),
+        window_layouts: state.window_layouts(),
+        block_limit: state.block_limit,
         zoomed_block_id: state.active_zoomed_block_id(),
         floating_zoomed_block_id: state.active_floating_zoomed_block_id(),
         floating_layers: state.active_floating_layers(),

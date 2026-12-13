@@ -58,9 +58,16 @@ pub fn draw_sidebar(
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
     );
+    let btn_style = Style::default().fg(Color::White).bg(Color::DarkGray);
+    let multi_host = snap.host_groups.len() > 1;
+    // `+` on the title creates a session on the active host (per-host `+` when multi-host).
+    if !multi_host && area.width >= 12 {
+        let r = Rect::new(area.x + area.width - 3, area.y, 3, 1);
+        buf.set_string(r.x, r.y, " + ", btn_style);
+        layout.new_session_btns.push((r, None));
+    }
 
     let mut row_y = area.y + 1;
-    let multi_host = snap.host_groups.len() > 1;
     if multi_host {
         for group in &snap.host_groups {
             if row_y >= area.y + area.height {
@@ -93,9 +100,14 @@ pub fn draw_sidebar(
             buf.set_string(
                 area.x,
                 row_y,
-                sanitize_label(&hdr, usize::from(area.width)),
+                sanitize_label(&hdr, usize::from(area.width.saturating_sub(3))),
                 hdr_style,
             );
+            if area.width >= 12 {
+                let r = Rect::new(area.x + area.width - 3, row_y, 3, 1);
+                buf.set_string(r.x, r.y, " + ", btn_style);
+                layout.new_session_btns.push((r, Some(group.host_id.clone())));
+            }
             row_y += 1;
 
             if group.collapsed {
@@ -133,6 +145,17 @@ pub fn draw_sidebar(
             );
             row_y += 1;
         }
+    }
+
+    if row_y < area.y + area.height {
+        let r = Rect::new(area.x, row_y, area.width, 1);
+        buf.set_string(
+            r.x,
+            r.y,
+            sanitize_label(" + New session", usize::from(area.width)),
+            Style::default().fg(Color::DarkGray),
+        );
+        layout.new_session_btns.push((r, None));
     }
 
     if let Some(border_x) = layout.sidebar_border_x {
