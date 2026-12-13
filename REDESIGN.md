@@ -94,16 +94,19 @@ Many terminal emulators bind `ctrl+shift+t/n/w/p/…` themselves: kitty's defaul
 - **Shift recovery (fixes a real bug):** rtui requests `REPORT_ALTERNATE_KEYS` (`ui/thread.rs:181`). With it, crossterm 0.29 replaces the key with the shifted character and **clears SHIFT** (`crossterm/src/event/sys/unix/parse.rs:594-605`). So `ctrl+shift+p` arrives as `Char('P') + CONTROL`.
   - The matcher must treat an uppercase ASCII letter with modifiers as having SHIFT, before it normalizes case.
   - The same applies to shifted symbols, which arrive as their shifted character.
-  - Forwarding to the pane is unchanged.
+  - The same loss affected forwarding: panes received `ctrl+shift+p` as `ctrl+p`. Fixed in step 0 by `restore_shift` at the `InputRouter::handle_key` entry, so the matcher and the pane both see SHIFT.
 - **Legacy ctrl+letter:** a plain `ctrl+letter` byte carries no shift information. Without kitty, `ctrl+shift+<letter>` chords are disabled so they cannot steal `ctrl+<letter>` from pane programs. Shift is never inferred from plain control bytes.
 - **Legacy, modifiers kept:** xterm-style modified arrows and pgup/pgdn (`CSI 1;6A`) do carry modifiers. Those chords stay enabled.
 - **tmux:** rtui inside tmux needs `extended-keys on` with `extended-keys-format csi-u`. Otherwise it behaves as legacy. This is documented.
 - **One-time notice when the protocol is missing:** `ctrl+shift letter shortcuts off (no kitty keyboard protocol); alt+shift+p for commands`.
-- **Test matrix** (step 0 in §7): feed recorded byte sequences through crossterm's parser and assert the matcher result for each of:
-  - kitty CSI-u with and without alternate keys
-  - legacy xterm
-  - tmux with and without extended-keys
-  - nested rtui
+- **Test matrix** (done in step 0, `tests/key_decoding.rs`): recorded byte sequences go through crossterm's real parser, by way of a child process reading from a raw pty. The test asserts both the decoded event and the matcher result. Covered:
+  - kitty CSI-u, with and without alternate keys, plus repeat, caps lock and super
+  - tmux `csi-u` (no alternate-key field)
+  - legacy ctrl, alt and alt+shift
+  - xterm modified arrows and pgup
+- **Nested rtui** is not covered: the inner rtui receives whatever rex's terminal encodes, so it is tested against rex rather than crossterm.
+- **Shifted symbols are layout-dependent.** `ctrl+shift+1` arrives as `ctrl+!` on a US layout, so chords on shifted symbols must name the shifted character.
+- **Caps Lock on legacy terminals:** `ESC P` (alt+shift+p) can also come from caps lock plus alt+p. This is accepted.
 
 ### 3.5 Config and migration
 
@@ -315,7 +318,7 @@ If any of these calls is rejected (conflict or not found), the result is a notic
 
 | Step | Commit | Depends on |
 |---|---|---|
-| 0 | **Spikes.** Decoding test fixtures (§3.4) and the shift-recovery fix. Document the rex capabilities (`move_block`, `transfer_window`, `session.move` constraints) as tests against the live M4 test server | none |
+| 0 | **Spikes.** Decoding test fixtures (§3.4) and the shift-recovery fix. Document the rex capabilities (`move_block`, `transfer_window`, `session.move` constraints) as tests against the live M4 test server. **Done:** `tests/key_decoding.rs` and `tests/live_rex_capabilities.rs`. Every assumption in §5 that these tests cover holds | none |
 | 1 | **Registry and config migration.** Explicit-ID `HostCommand` variants. No behaviour change | 0 |
 | 2 | **Palette.** Typed entries, goto merged in, destination picker, Confirm hardening | 1 |
 | 3 | **Keymap defaults.** Legacy guard, `alt+shift+p` fallback, `pane.send_next_key` | 0, 1 |
