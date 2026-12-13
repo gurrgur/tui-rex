@@ -924,31 +924,6 @@ fn draw_status_bar(
     }
     let area = Rect::new(area.x, area.y, right - area.x, 1);
     let mut spans = Vec::new();
-    let active_tab = snap.windows.iter().find(|w| w.active);
-    let title = match snap.target.as_ref() {
-        Some(t) => format!(
-            " {} · {} · {} ",
-            sanitize_label(&t.session_label, 20),
-            sanitize_label(active_tab.map_or("Tab", |w| w.label.as_str()), 24),
-            sanitize_label(&pane_label(snap, &t.block_id), 20),
-        ),
-        None if active_tab.is_some() => format!(
-            " {} · {} ",
-            sanitize_label(snap.active_session_label.as_deref().unwrap_or("Session"), 20),
-            sanitize_label(active_tab.map_or("Tab", |w| w.label.as_str()), 24),
-        ),
-        None => format!(
-            " {} ",
-            snap.active_session_label
-                .as_deref()
-                .map(|s| sanitize_label(s, 32))
-                .unwrap_or_else(|| sanitize_label(&snap.endpoint, 40))
-        ),
-    };
-    spans.push(Span::styled(
-        title,
-        Style::default().fg(Color::White).bg(Color::DarkGray),
-    ));
 
     // Pointer feedback outranks notices: it describes what the mouse is about to do.
     if let Some(drop) = &cfg.pointer.drop {
@@ -989,7 +964,7 @@ fn draw_status_bar(
         ));
     }
 
-    let hint_text = match mode {
+    let hint = match mode {
         UiMode::Resize => "  h/j/k/l: resize 5% · Shift: 1% · Enter/Esc: exit".to_owned(),
         UiMode::Copy {
             block_id,
@@ -1033,9 +1008,29 @@ fn draw_status_bar(
             }
         }
         UiMode::ContextMenu { .. } => "  j/k: select · Enter: run · Esc: close".to_owned(),
-        _ => format!("  {}: commands", key_hint(Command::PaletteCommands)),
+        _ => String::new(),
     };
-    spans.push(Span::styled(hint_text, Style::default().fg(Color::Gray)));
+    if spans.is_empty() && !hint.is_empty() {
+        spans.push(Span::styled(hint, Style::default().fg(Color::Gray)));
+    }
+
+    // Only show location when the session list isn't visible. Cap it when feedback needs room.
+    if layout.sidebar_rect.is_none()
+        && let Some(session) = snap.active_session_label.as_deref()
+    {
+        let remote = snap.host_id != "local" || !snap.endpoint.starts_with("unix://");
+        let host = sanitize_label(&snap.host_label, 14);
+        let location = if remote && !host.is_empty() {
+            format!("{host} / {session}")
+        } else {
+            session.to_owned()
+        };
+        let budget = if spans.is_empty() { area.width } else { area.width / 3 };
+        let location = sanitize_label(&location, usize::from(budget.saturating_sub(2).min(32)));
+        if !location.is_empty() {
+            spans.insert(0, Span::styled(format!(" {location} "), Style::default().fg(Color::Gray)));
+        }
+    }
 
     let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Black));
     f.render_widget(bar, area);
@@ -1283,6 +1278,112 @@ mod pointer_tests {
         })
         .unwrap();
         assert_eq!(term.backend().buffer()[(btn.x + 1, btn.y)].bg, Color::Indexed(24));
+    }
+
+    #[test]
+    fn status_bar_omits_breadcrumbs_and_shows_session_only_when_sidebar_hidden() {
+        let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
+        snap.status = ConnectionStatus::Connected;
+        snap.active_session_label = Some("rtui".into());
+        snap.target = Some(crate::rex::state::ActiveTarget {
+            session_id: "s1".into(),
+            session_label: "rtui".into(),
+            window_id: "w1".into(),
+            window_label: "editor".into(),
+            block_id: "b1".into(),
+            block_label: "pane-one".into(),
+            creator_name: String::new(),
+            owner: None,
+            is_terminal: true,
+        });
+        snap.windows.push(crate::rex::state::WindowTab {
+            window_id: "w1".into(),
+            label: "editor".into(),
+            named: true,
+            active: true,
+            zoomed: false,
+            pane_count: 1,
+            state: crate::rex::activity::ProgramState::Idle,
+            blocked_kind: None,
+            progress: None,
+            unseen_bell: false,
+            anchor_block_id: Some("b1".into()),
+        });
+        snap.panes.insert(
+            "b1".into(),
+            PaneInfo {
+                block_id: "b1".into(),
+                label: "pane-one".into(),
+                creator_name: String::new(),
+                flavor: String::new(),
+                owner: None,
+                owned_by_self: true,
+                is_terminal: true,
+                description: None,
+                stream_error: None,
+                state: crate::rex::activity::ProgramState::Blocked,
+                blocked_kind: None,
+                app_name: None,
+                status_msg: Some("waiting for permission".into()),
+                process_name: None,
+                title: None,
+                cwd: None,
+                progress: None,
+                unseen_bell: false,
+                shell_idle: false,
+                exited: false,
+                floating_layer_id: None,
+            },
+        );
+        let cfg = |sidebar_visible, pointer| UiRenderConfig {
+            chrome: ChromeLayoutConfig {
+                sidebar_visible,
+                sidebar_width: 20,
+                sidebar_auto_collapse_cols: 0,
+                pane_headers: PaneHeaderMode::Always,
+                pane_scrollbars: false,
+            },
+            tab_numbers: true,
+            truecolor: true,
+            icons: IconSet::Unicode,
+            pointer,
+        };
+        let render_bar = |snap: &HostSnapshot, sidebar_visible, pointer| -> String {
+            let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
+            term.draw(|f| {
+                draw_workspace(f, snap, &UiMode::Terminal, &cfg(sidebar_visible, pointer));
+            })
+            .unwrap();
+            (0..100).map(|x| term.backend().buffer()[(x, 9)].symbol().to_owned()).collect()
+        };
+
+        // Sidebar visible: no breadcrumbs, shows focused agent message.
+        let bar = render_bar(&snap, true, PointerUi::default());
+        assert!(bar.contains("waiting for permission"), "{bar}");
+        assert!(!bar.contains("rtui"), "{bar}");
+        assert!(!bar.contains("editor"), "{bar}");
+        assert!(!bar.contains("pane-one"), "{bar}");
+
+        // Notice outranks focused agent message.
+        snap.notice = Some("Copied 3 lines".into());
+        let bar = render_bar(&snap, true, PointerUi::default());
+        assert!(bar.contains("Copied 3 lines"), "{bar}");
+        assert!(!bar.contains("waiting for permission"), "{bar}");
+
+        // Sidebar hidden (local): shows session name only, no host/tab/pane.
+        snap.notice = None;
+        snap.panes.get_mut("b1").unwrap().status_msg = None;
+        let bar = render_bar(&snap, false, PointerUi::default());
+        assert!(bar.contains(" rtui "), "{bar}");
+        assert!(!bar.contains("local /"), "{bar}");
+        assert!(!bar.contains("editor"), "{bar}");
+
+        // Sidebar hidden (remote): shows host / session.
+        snap.host_id = "devbox".into();
+        snap.host_label = "devbox".into();
+        snap.endpoint = "tcp://devbox:7000".into();
+        let bar = render_bar(&snap, false, PointerUi::default());
+        assert!(bar.contains(" devbox / rtui "), "{bar}");
     }
 
     /// Peeking draws the other tab's layout (and its hit-test slots); previews and hover never
