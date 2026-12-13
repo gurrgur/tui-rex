@@ -7,12 +7,12 @@ use crate::rex::{
 };
 use anyhow::Context;
 use rexrs::api::{
-    BlockMethod,
+    BlockMethod, Layout,
     client::Reply,
     data::Connect as DataConnect,
     session::{
-        Attach, Bootstrap, BootstrapDataTicket, Create, FocusBlock, List as SessionList,
-        OwnBlock, View as SessionView,
+        Attach, Bootstrap, BootstrapDataTicket, Create, CreateInitialWindow, FocusBlock,
+        List as SessionList, OwnBlock, View as SessionView,
     },
     terminal::{Resize as TerminalResize, Size as TerminalSize},
 };
@@ -200,6 +200,13 @@ struct ActiveStreamTask {
     ticket_tx: mpsc::UnboundedSender<String>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ViewportSize {
+    cols: u16,
+    rows: u16,
+    cell_px: Option<(u16, u16)>,
+}
+
 async fn run_host_loop(
     config: HostConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<HostCommand>,
@@ -207,7 +214,7 @@ async fn run_host_loop(
 ) {
     let mut backoff = Duration::from_millis(250);
     let mut reconnect_token: Option<String> = None;
-    let mut viewport_size: Option<(u16, u16, Option<(u16, u16)>)> = None;
+    let mut viewport_size: Option<ViewportSize> = None;
     let mut frame_seq: u64 = 0;
 
     loop {
@@ -234,7 +241,11 @@ async fn run_host_loop(
                         rows,
                         cell_px,
                     }) => {
-                        viewport_size = Some((cols, rows, cell_px));
+                        viewport_size = Some(ViewportSize {
+                            cols,
+                            rows,
+                            cell_px,
+                        });
                     }
                     Some(HostCommand::Shutdown) | None => return,
                     Some(_) => {}
@@ -290,7 +301,11 @@ async fn run_host_loop(
                     Some(HostCommand::Shutdown) | None => return,
                     Some(HostCommand::Retry) => break,
                     Some(HostCommand::ViewportResized { cols, rows, cell_px }) => {
-                        viewport_size = Some((cols, rows, cell_px));
+                        viewport_size = Some(ViewportSize {
+                            cols,
+                            rows,
+                            cell_px,
+                        });
                     }
                     Some(_) => {}
                 }
@@ -321,7 +336,7 @@ async fn run_connected_session(
     mut client: ControlClient,
     cmd_rx: &mut mpsc::UnboundedReceiver<HostCommand>,
     snapshot_tx: &watch::Sender<HostSnapshot>,
-    viewport_size: &mut Option<(u16, u16, Option<(u16, u16)>)>,
+    viewport_size: &mut Option<ViewportSize>,
     frame_seq: &mut u64,
 ) -> bool {
     let mut state = HostState::default();
@@ -385,11 +400,11 @@ async fn run_connected_session(
         })
     {
         let sid = matched.session_id.clone();
-        if !state.attached_sessions.contains(&sid) {
-            if let Ok(reply) = client.call_with_seq(Attach::new(&sid)).await {
-                state.attached_sessions.insert(sid.clone());
-                state.apply_view(&sid, reply.value.view, reply.seq);
-            }
+        if !state.attached_sessions.contains(&sid)
+            && let Ok(reply) = client.call_with_seq(Attach::new(&sid)).await
+        {
+            state.attached_sessions.insert(sid.clone());
+            state.apply_view(&sid, reply.value.view, reply.seq);
         }
         state.active_session_id = Some(sid);
         state.active_window_id = None;
@@ -397,9 +412,11 @@ async fn run_connected_session(
         state.reconcile_selection();
     }
 
-    // If the server has no sessions yet, create one automatically (Herdr ergonomics).
+    // If the server has no sessions yet, create one with an initial shell window (Herdr ergonomics).
     if state.sessions.is_empty() {
-        if let Ok(created) = client.call(Create::new()).await {
+        let mut create = Create::new();
+        create.initial_windows = vec![CreateInitialWindow::new().layout(Layout::shell())];
+        if let Ok(created) = client.call(create).await {
             let sid = created.session_id;
             if let Ok(reply) = client.call_with_seq(Attach::new(&sid)).await {
                 state.attached_sessions.insert(sid.clone());
@@ -564,7 +581,11 @@ async fn run_connected_session(
                         }
                     }
                     Some(HostCommand::ViewportResized { cols, rows, cell_px }) => {
-                        *viewport_size = Some((cols, rows, cell_px));
+                        *viewport_size = Some(ViewportSize {
+                            cols,
+                            rows,
+                            cell_px,
+                        });
                         pending_resize_at = Some(Instant::now() + RESIZE_DEBOUNCE);
                     }
                     Some(HostCommand::Retry) => {
@@ -622,7 +643,14 @@ async fn run_connected_session(
 
             _ = resize_sleep => {
                 pending_resize_at = None;
-                if let (Some((cols, rows, cell_px)), Some(target)) = (*viewport_size, state.active_target())
+                if let (
+                    Some(ViewportSize {
+                        cols,
+                        rows,
+                        cell_px,
+                    }),
+                    Some(target),
+                ) = (*viewport_size, state.active_target())
                     && target.is_terminal
                     && target.owner.as_deref() == Some(state.client_id.as_str())
                     && cols > 0
