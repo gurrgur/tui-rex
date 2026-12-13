@@ -16,28 +16,9 @@ use ratatui::{
     style::{Color, Modifier, Style},
 };
 
-/// Draw the 1-row top tab strip (windows in server order with per-tab rolled-up activity glyph +
-/// OSC 9;4 progress, `[+]` button, and right-aligned mode/zoom/health chips).
-pub fn draw_tab_bar(
-    f: &mut RatatuiFrame<'_>,
-    snap: &HostSnapshot,
-    layout: &mut ComputedLayout,
-    mode: &UiMode,
-    tab_numbers: bool,
-) {
-    let area = layout.tab_bar_rect;
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let buf = f.buffer_mut();
-    let bar_bg = Style::default().fg(Color::Gray).bg(Color::Black);
-    for x in area.x..area.x + area.width {
-        if let Some(cell) = buf.cell_mut((x, area.y)) {
-            cell.reset();
-            cell.set_symbol(" ").set_style(bar_bg);
-        }
-    }
-
+/// Status indicators shown at the right of the status bar (mode, prompt, zoom, input stall,
+/// connection health), left to right.
+pub fn status_chips(snap: &HostSnapshot, mode: &UiMode) -> Vec<(String, Style)> {
     let mut chips: Vec<(String, Style)> = Vec::new();
     if let Some(chip) = mode.chip_label() {
         chips.push((
@@ -102,16 +83,31 @@ pub fn draw_tab_bar(
         ConnectionStatus::Connected => {}
     }
 
-    let mut right_edge = area.x + area.width;
-    for (text, style) in chips.into_iter().rev() {
-        let w = display_width(&text) as u16;
-        if right_edge.saturating_sub(area.x) < w + 1 {
-            break;
-        }
-        right_edge -= w;
-        buf.set_string(right_edge, area.y, &text, style);
-        right_edge = right_edge.saturating_sub(1);
+    chips
+}
+
+/// Draw the 1-row top tab strip (windows in server order with per-tab rolled-up activity glyph +
+/// OSC 9;4 progress, `[+]` button, and right-aligned minimized-layer chips).
+pub fn draw_tab_bar(
+    f: &mut RatatuiFrame<'_>,
+    snap: &HostSnapshot,
+    layout: &mut ComputedLayout,
+    tab_numbers: bool,
+) {
+    let area = layout.tab_bar_rect;
+    if area.width == 0 || area.height == 0 {
+        return;
     }
+    let buf = f.buffer_mut();
+    let bar_bg = Style::default().fg(Color::Gray).bg(Color::Black);
+    for x in area.x..area.x + area.width {
+        if let Some(cell) = buf.cell_mut((x, area.y)) {
+            cell.reset();
+            cell.set_symbol(" ").set_style(bar_bg);
+        }
+    }
+
+    let mut right_edge = area.x + area.width;
 
     // Clickable chips for minimized floating layers (restore + focus on click).
     for layer in snap.floating_layers.iter().filter(|l| l.minimized).rev() {
@@ -279,7 +275,7 @@ mod tests {
                 tab_bar_rect: Rect::new(0, 0, 60, 1),
                 ..Default::default()
             };
-            draw_tab_bar(f, &snap, &mut layout, &UiMode::Terminal, false);
+            draw_tab_bar(f, &snap, &mut layout, false);
         })
         .unwrap();
         let dots: Vec<Color> = term

@@ -144,7 +144,7 @@ Rex Server (1+ hosts)
    - Active session's Rex windows in server order (`1..9` index prefix, configurable).
    - Each tab pill shows its sanitized label (or derived foreground process / directory title), highest-priority status cue, and compact OSC 9;4 progress glyph when active.
    - Trailing `+` creates a window (`session.new_window`).
-   - Right-aligned chips in fixed order: active mode (`RESIZE`, `COPY`, `PALETTE`, …), server-backed zoom chip (`ZOOM`, derived solely from `window.tiled_zoomed_block_id`), waiting `rex.ui` prompt chip, input-stall notice, and connection health (`STALE` / `RECONNECTING` / `OFFLINE`).
+   - (Moved to the status bar, right-aligned before `⌘ Commands`.) Chips in fixed order: active mode (`RESIZE`, `COPY`, `PALETTE`, …), server-backed zoom chip (`ZOOM`, derived solely from `window.tiled_zoomed_block_id`), waiting `rex.ui` prompt chip, input-stall notice, and connection health (`STALE` / `RECONNECTING` / `OFFLINE`).
 
 3. **Pane Viewport**:
    - Renders Rex's split tree with thin single-cell dividers (`│`, `─`, `┼`)—no double borders around panes.

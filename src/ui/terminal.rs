@@ -164,7 +164,7 @@ pub fn draw_workspace(
     }
 
     draw_sidebar(f, snap, &mut layout);
-    draw_tab_bar(f, snap, &mut layout, mode, cfg.tab_numbers);
+    draw_tab_bar(f, snap, &mut layout, cfg.tab_numbers);
 
     let focused_block_id = snap.target.as_ref().map(|t| t.block_id.as_str());
 
@@ -296,7 +296,7 @@ pub fn draw_workspace(
     if layout.status_bar_rect.height > 0 {
         draw_status_bar(f, &mut layout, snap, mode, cfg);
     }
-    draw_pointer(f, &cfg.pointer, cfg.truecolor);
+    draw_pointer(f, &cfg.pointer, cfg.truecolor, &layout.palette_btns);
 
     // Overlays draw last and own the outer cursor (e.g., Prompt input bar).
     let overlay_cursor = draw_overlay(f, total, mode, snap, &mut layout);
@@ -490,15 +490,17 @@ fn draw_scrollbar(f: &mut RatatuiFrame<'_>, pane: &PaneSlot, frame: Option<&Fram
 }
 
 /// Hover highlight and drag preview, drawn over the workspace (below overlays).
-fn draw_pointer(f: &mut RatatuiFrame<'_>, pointer: &PointerUi, truecolor: bool) {
+fn draw_pointer(f: &mut RatatuiFrame<'_>, pointer: &PointerUi, truecolor: bool, palette_btns: &[Rect]) {
     let buf = f.buffer_mut();
     let area = *buf.area();
     let clip = |r: Rect| r.intersection(area);
     if let Some((r, _)) = &pointer.hover {
+        // The Commands button lights up in the active blue; other buttons invert.
+        let blue = palette_btns.contains(r);
         for p in clip(*r).positions() {
             if let Some(cell) = buf.cell_mut(p) {
                 let st = cell.style();
-                cell.set_style(st.add_modifier(Modifier::REVERSED));
+                cell.set_style(if blue { ACTIVE_STYLE } else { st.add_modifier(Modifier::REVERSED) });
             }
         }
     }
@@ -840,6 +842,18 @@ fn draw_status_bar(
     } else {
         full
     };
+    // Status indicators (mode, prompt, zoom, stall, connection) right-aligned before it.
+    let mut right = area.x + area.width;
+    for (text, style) in crate::ui::tabs::status_chips(snap, mode).into_iter().rev() {
+        let w = sanitize_label(&text, 64).chars().count() as u16;
+        if right.saturating_sub(area.x) < w + 24 {
+            break;
+        }
+        right -= w;
+        f.buffer_mut().set_string(right, area.y, &text, style);
+        right -= 1;
+    }
+    let area = Rect::new(area.x, area.y, right - area.x, 1);
     let mut spans = Vec::new();
     let title = match snap.target.as_ref() {
         Some(t) => format!(
@@ -1111,6 +1125,46 @@ mod pointer_tests {
             block_id: Some(b.into()),
             ..Default::default()
         }))
+    }
+
+    /// Status chips live in the bottom status bar; hovering Commands paints it the active blue.
+    #[test]
+    fn status_chips_render_in_status_bar_and_commands_hover_is_blue() {
+        let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
+        snap.status = ConnectionStatus::Stale;
+        let cfg = |pointer| UiRenderConfig {
+            chrome: ChromeLayoutConfig {
+                sidebar_visible: false,
+                sidebar_width: 20,
+                sidebar_auto_collapse_cols: 0,
+                pane_headers: PaneHeaderMode::Always,
+                pane_scrollbars: true,
+            },
+            tab_numbers: true,
+            truecolor: true,
+            icons: IconSet::Unicode,
+            pointer,
+        };
+        let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
+        let mut lay = ComputedLayout::default();
+        term.draw(|f| lay = draw_workspace(f, &snap, &UiMode::Terminal, &cfg(PointerUi::default())).0)
+            .unwrap();
+        let row = |term: &Terminal<TestBackend>, y: u16| -> String {
+            (0..100).map(|x| term.backend().buffer()[(x, y)].symbol().to_owned()).collect()
+        };
+        assert!(row(&term, 9).contains("STALE"), "{}", row(&term, 9));
+        assert!(!row(&term, 0).contains("STALE"));
+
+        let btn = lay.palette_btns[0];
+        let hover = PointerUi {
+            hover: Some((btn, "Show All Commands".into())),
+            ..Default::default()
+        };
+        term.draw(|f| {
+            draw_workspace(f, &snap, &UiMode::Terminal, &cfg(hover.clone()));
+        })
+        .unwrap();
+        assert_eq!(term.backend().buffer()[(btn.x + 1, btn.y)].bg, Color::Indexed(24));
     }
 
     /// Peeking draws the other tab's layout (and its hit-test slots); previews and hover never
