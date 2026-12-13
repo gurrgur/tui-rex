@@ -120,38 +120,10 @@ pub fn draw_sidebar(
             if group.collapsed {
                 continue;
             }
-            for s in &group.sessions {
-                if row_y >= area.y + area.height {
-                    break;
-                }
-                draw_session_row(
-                    buf,
-                    area,
-                    row_y,
-                    &group.host_id,
-                    s,
-                    layout,
-                    true,
-                );
-                row_y += 1;
-            }
+            row_y = draw_session_rows(buf, area, row_y, &group.host_id, &group.sessions, layout, true);
         }
     } else {
-        for s in &snap.sessions {
-            if row_y >= area.y + area.height {
-                break;
-            }
-            draw_session_row(
-                buf,
-                area,
-                row_y,
-                &snap.host_id,
-                s,
-                layout,
-                false,
-            );
-            row_y += 1;
-        }
+        draw_session_rows(buf, area, row_y, &snap.host_id, &snap.sessions, layout, false);
     }
 
     if let Some(border_x) = layout.sidebar_border_x {
@@ -163,6 +135,42 @@ pub fn draw_sidebar(
             }
         }
     }
+}
+
+fn draw_session_rows(
+    buf: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    mut row_y: u16,
+    host_id: &str,
+    sessions: &[SessionItem],
+    layout: &mut ComputedLayout,
+    indented: bool,
+) -> u16 {
+    // Leave room for both halves when possible; keep the list usable on tiny terminals.
+    let padded = area.bottom().saturating_sub(row_y) >= 3;
+    if padded && !sessions.is_empty() {
+        row_y += 1;
+    }
+    for s in sessions {
+        if row_y >= area.bottom() {
+            break;
+        }
+        draw_session_row(buf, area, row_y, host_id, s, layout, indented);
+        if padded && s.active {
+            let style = Style::default().fg(crate::ui::terminal::ACTIVE_STYLE.bg.unwrap_or(Color::Blue));
+            for (y, glyph) in [(row_y - 1, "▄"), (row_y + 1, "▀")] {
+                if y < area.bottom() {
+                    for x in area.x..area.right() {
+                        if let Some(cell) = buf.cell_mut((x, y)) {
+                            cell.set_symbol(glyph).set_style(style);
+                        }
+                    }
+                }
+            }
+        }
+        row_y = row_y.saturating_add(if padded { 2 } else { 1 });
+    }
+    row_y
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -251,6 +259,34 @@ fn draw_session_row(
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn active_session_extends_into_non_clickable_spacers() {
+        let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
+        snap.sessions = ["first", "active", "last"].into_iter().map(|label| SessionItem {
+            session_id: label.into(),
+            label: label.into(),
+            active: label == "active",
+            state: ProgramState::Idle,
+            attention_state: None,
+            blocked_kind: None,
+            progress: None,
+            unseen_bell: false,
+            attention_count: 0,
+        }).collect();
+        let mut term = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        let mut layout = ComputedLayout {
+            sidebar_rect: Some(Rect::new(0, 0, 30, 8)),
+            ..Default::default()
+        };
+        term.draw(|f| draw_sidebar(f, &snap, &mut layout)).unwrap();
+        let rows: Vec<_> = layout.sidebar_rows.iter().map(|r| (r.rect.y, r.rect.height)).collect();
+        assert_eq!(rows, [(2, 1), (4, 1), (6, 1)]);
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(0, 3)].symbol(), "▄");
+        assert_eq!(buf[(0, 5)].symbol(), "▀");
+        assert_eq!(buf[(0, 7)].symbol(), " ");
+    }
 
     #[test]
     fn working_sessions_show_only_the_dot() {
