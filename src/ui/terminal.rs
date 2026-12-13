@@ -265,7 +265,7 @@ pub fn draw_workspace(
                     cfg.truecolor,
                     copy_cursor,
                 );
-                draw_scrollbar(f, pane, frame, is_focused);
+                draw_scrollbar(f, pane, frame, is_focused, cfg.pointer.hovered_scrollbar);
                 if copy_cursor.is_some() || is_focused {
                     pane_cursor = c;
                 }
@@ -380,7 +380,7 @@ fn draw_floating_layer(
             cfg.truecolor,
             copy_cursor,
         );
-        draw_scrollbar(f, pane, frame, is_focused);
+        draw_scrollbar(f, pane, frame, is_focused, cfg.pointer.hovered_scrollbar);
         if copy_cursor.is_some() || is_focused {
             out_cursor = c;
         }
@@ -459,10 +459,17 @@ fn pane_label(snap: &HostSnapshot, block_id: &str) -> String {
 
 /// Herdr-style scrollbar in the pane's reserved lane: a thin `▕` track with a thumb sized to the
 /// visible share of history, only while there is scrollback. Brighter for the focused pane.
-fn draw_scrollbar(f: &mut RatatuiFrame<'_>, pane: &PaneSlot, frame: Option<&Frame>, focused: bool) {
+fn draw_scrollbar(
+    f: &mut RatatuiFrame<'_>,
+    pane: &PaneSlot,
+    frame: Option<&Frame>,
+    focused: bool,
+    hovered_scrollbar: Option<Rect>,
+) {
     let Some(track) = pane.scrollbar_rect else {
         return;
     };
+    let expanded = hovered_scrollbar == Some(track);
     let buf = f.buffer_mut();
     let track = track.intersection(*buf.area());
     let thumb = frame.and_then(|fr| scrollbar_thumb(fr.scrollback_total, fr.scrollback_offset, fr.rows, track));
@@ -478,7 +485,10 @@ fn draw_scrollbar(f: &mut RatatuiFrame<'_>, pane: &PaneSlot, frame: Option<&Fram
         cell.reset();
         match thumb {
             Some((top, len)) if (top..top + len).contains(&y) => {
-                cell.set_symbol(thumb_glyph).set_fg(thumb_color);
+                cell.set_symbol(if expanded { "█" } else { thumb_glyph }).set_fg(thumb_color);
+            }
+            Some(_) if expanded => {
+                cell.set_bg(track_color);
             }
             Some(_) => {
                 cell.set_symbol("▕").set_fg(track_color);
@@ -1237,6 +1247,7 @@ mod pointer_tests {
                 label: "insert right of b2".into(),
             }),
             peek_window: Some("w2".into()),
+            hovered_scrollbar: None,
         };
         for (w, h) in [(100, 30), (40, 10), (12, 4), (1, 1)] {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();

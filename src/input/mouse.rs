@@ -159,6 +159,13 @@ impl MouseController {
         }
     }
 
+    fn set_scrollbar_hover(&mut self, track: Option<Rect>) {
+        if self.pointer.hovered_scrollbar != track {
+            self.pointer.hovered_scrollbar = track;
+            self.pointer_dirty = true;
+        }
+    }
+
     /// A press on a draggable item released without dragging: the item's click action.
     fn click(&mut self, source: DragSource) -> Vec<InputAction> {
         match source {
@@ -206,6 +213,7 @@ impl MouseController {
         if self.last_view.as_ref() != Some(&view) {
             self.last_view = Some(view);
             self.set_hover(None);
+            self.set_scrollbar_hover(None);
         }
         let stale = match &self.drag {
             Some(ActiveDrag::Pending { source, .. } | ActiveDrag::Dragging { source, .. }) => {
@@ -234,8 +242,14 @@ impl MouseController {
         }
         if router.mode().is_overlay() {
             self.set_hover(None);
-        } else if matches!(event.kind, MouseEventKind::Moved) {
-            self.set_hover(hover_target(layout, snap, col, row));
+            self.set_scrollbar_hover(None);
+        } else if matches!(event.kind, MouseEventKind::Moved | MouseEventKind::Down(_) | MouseEventKind::Up(_)) {
+            if matches!(event.kind, MouseEventKind::Moved) {
+                self.set_hover(hover_target(layout, snap, col, row));
+            }
+            let track = layout.pane_at(col, row).and_then(|pane| pane.scrollbar_rect)
+                .filter(|r| rect_contains(*r, col, row));
+            self.set_scrollbar_hover(track);
         }
 
         // Modal overlay capture: emit a synthetic release if a PaneMouse drag was active so the
@@ -802,6 +816,7 @@ impl MouseController {
             }
             let pointer = PointerUi {
                 hover: None,
+                hovered_scrollbar: None,
                 drop: target.map(|t| t.preview),
                 peek_window: peek.clone(),
             };
@@ -1658,6 +1673,11 @@ mod tests {
             },
             other => panic!("{other:?}"),
         };
+        mouse.handle_mouse(left(MouseEventKind::Moved, track.x, track.y), &layout, &snap, &mut router);
+        assert_eq!(mouse.take_pointer().unwrap().hovered_scrollbar, Some(track));
+        mouse.handle_mouse(left(MouseEventKind::Moved, track.x - 1, track.y), &layout, &snap, &mut router);
+        assert_eq!(mouse.take_pointer().unwrap().hovered_scrollbar, None);
+
         // Click at the top of the track: jump to the oldest history.
         let down = left(MouseEventKind::Down(MouseButton::Left), track.x, track.y);
         assert_eq!(delta(mouse.handle_mouse(down, &layout, &snap, &mut router)), -80);

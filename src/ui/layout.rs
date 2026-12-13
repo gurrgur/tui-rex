@@ -87,6 +87,8 @@ impl PaneSlot {
 pub struct PointerUi {
     /// Hovered button and its status-bar hint (`Split Pane Right · ctrl+shift+d`).
     pub hover: Option<(Rect, String)>,
+    /// Scrollbar lane under the pointer.
+    pub hovered_scrollbar: Option<Rect>,
     pub drop: Option<DropPreview>,
     /// Window drawn instead of the active one while a pane drag dwells on its tab (client-local).
     pub peek_window: Option<String>,
