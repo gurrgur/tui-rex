@@ -327,6 +327,7 @@ impl RenderThread {
                 let mut last_cursor_style: Option<(CursorShape, bool)> = None;
                 let mut last_pane_rects: HashMap<String, (u16, u16)> = HashMap::new();
                 let mut last_notified_seq: u64 = 0;
+                let mut last_clipboard_seq: u64 = 0;
                 let (lock, cv) = &*worker_box.inner;
 
                 loop {
@@ -415,6 +416,25 @@ impl RenderThread {
                                     } else {
                                         let _ = write!(terminal.backend_mut(), "\x1b]9;{safe}\x07");
                                     }
+                                }
+                            }
+                            if !snap.recent_clipboard.is_empty() {
+                                let in_tmux = std::env::var_os("TMUX")
+                                    .is_some_and(|v| !v.is_empty());
+                                let now = std::time::Instant::now();
+                                for (seq, text, created_at) in &snap.recent_clipboard {
+                                    if *seq <= last_clipboard_seq {
+                                        continue;
+                                    }
+                                    last_clipboard_seq = *seq;
+                                    if now.saturating_duration_since(*created_at)
+                                        > std::time::Duration::from_secs(10)
+                                    {
+                                        continue;
+                                    }
+                                    let seq_str =
+                                        crate::clipboard::format_osc52_sequence(text, in_tmux);
+                                    let _ = terminal.backend_mut().write_all(seq_str.as_bytes());
                                 }
                             }
                             let _ = terminal.backend_mut().flush();

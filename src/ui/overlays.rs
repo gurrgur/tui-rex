@@ -25,6 +25,7 @@ const HELP_ENTRIES: &[(&str, &str)] = &[
     ("o", "Jump back in server focus history"),
     ("w", "Navigate sidebar (j/k, Enter, N/R/D)"),
     ("r", "Resize mode (h/j/k/l 5%, Shift 1%)"),
+    ("[", "Copy / Yank mode (scrollback, search, prompt jumps)"),
     ("c", "New tab (window)"),
     ("v / -", "Split pane right / below"),
     ("h / j / k / l", "Focus pane left / down / up / right"),
@@ -118,7 +119,11 @@ pub fn draw_overlay(
             draw_confirm_overlay(f, total, message);
             None
         }
-        UiMode::Terminal | UiMode::Prefix | UiMode::Navigate { .. } | UiMode::Resize => None,
+        UiMode::Terminal
+        | UiMode::Prefix
+        | UiMode::Navigate { .. }
+        | UiMode::Resize
+        | UiMode::Copy { .. } => None,
     }
 }
 

@@ -1,15 +1,18 @@
-use crate::rex::{
-    activity::{
-        BlockEvent, GotoEntry, StatusRecord, parse_block_event, parse_process_body,
+use crate::{
+    clipboard,
+    rex::{
+        activity::{
+            BlockEvent, GotoEntry, StatusRecord, parse_block_event, parse_process_body,
+        },
+        input_queue::InputQueue,
+        state::{
+            ActiveTarget, DropRecovery, HostState, PaneInfo, SessionItem, TERMINAL_CREATOR,
+            WindowTab, classify_event_dropped,
+        },
+        terminal::{Frame, FrameExtractor, TerminalStream, install_thread_local_kitty_decoder},
+        transport::{self, ControlClient},
+        wire::{self, DataClosed, HandshakeRejected, TERMINAL_DATA_PROTOCOL, Welcome},
     },
-    input_queue::InputQueue,
-    state::{
-        ActiveTarget, DropRecovery, HostState, PaneInfo, SessionItem, TERMINAL_CREATOR, WindowTab,
-        classify_event_dropped,
-    },
-    terminal::{Frame, FrameExtractor, TerminalStream, install_thread_local_kitty_decoder},
-    transport::{self, ControlClient},
-    wire::{self, DataClosed, HandshakeRejected, TERMINAL_DATA_PROTOCOL, Welcome},
 };
 use anyhow::Context;
 use futures_util::SinkExt;
@@ -26,6 +29,7 @@ use rexrs::api::{
         View as SessionView, ViewLayoutNode, ZoomBlock,
     },
     terminal::{
+        Area as TerminalArea, BlobRead as TerminalBlobRead, Format as TerminalFormat,
         Process as TerminalProcess, ProgramStatus as TerminalProgramStatus, Pwd as TerminalPwd,
         Resize as TerminalResize, Size as TerminalSize, Title as TerminalTitle,
     },
@@ -55,6 +59,24 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const UNDO_HOLD_SECS: i64 = 600;
 const NOTICE_TTL: Duration = Duration::from_secs(4);
 const MAX_RECENT_NOTIFICATIONS: usize = 16;
+const MAX_RECENT_CLIPBOARD: usize = 8;
+const MAX_BLOB_READ_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollAction {
+    Delta(isize),
+    Top,
+    Bottom,
+    Prompt(isize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YankScope {
+    Selection,
+    Line(u16),
+    Screen,
+    Scrollback,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectionStatus {
@@ -90,6 +112,9 @@ pub struct HostSnapshot {
     /// Bounded queue of recent desktop notifications `(seq, raw_message, received_at)` so bursts
     /// between render ticks are never dropped and stale entries after SIGCONT can be skipped.
     pub recent_notifications: VecDeque<(u64, String, Instant)>,
+    /// Bounded queue of `(seq, text, created_at)` OSC 52 clipboard writes to emit from the Render
+    /// thread so concurrent yanks are never lost and stale entries after SIGCONT are skipped.
+    pub recent_clipboard: VecDeque<(u64, String, Instant)>,
     pub notice: Option<String>,
     pub view_revision: u64,
     pub frame_seq: u64,
@@ -117,6 +142,7 @@ impl HostSnapshot {
             shadowed_bindings: Vec::new(),
             goto_entries: Vec::new(),
             recent_notifications: VecDeque::new(),
+            recent_clipboard: VecDeque::new(),
             notice: None,
             view_revision: 0,
             frame_seq: 0,
@@ -142,10 +168,38 @@ pub enum HostCommand {
         payload: Value,
         claim_focus: bool,
     },
-    /// Scroll a block's local `ghostty_vt` viewport (`delta_lines < 0` scrolls up).
+    /// Scroll a block's local `ghostty_vt` viewport (`Delta`, `Top`, `Bottom`, or OSC 133 `Prompt`).
     ScrollBlock {
         block_id: String,
-        delta_lines: isize,
+        action: ScrollAction,
+    },
+    /// Update local `ghostty_vt` selection in viewport coordinates (Copy mode / Shift+drag).
+    SetSelection {
+        block_id: String,
+        start: (u16, u16),
+        end: (u16, u16),
+        rectangular: bool,
+    },
+    /// Clear any active local selection on a block.
+    ClearSelection {
+        block_id: String,
+    },
+    /// Start or clear local `ghostty_vt::search::Search` on a block.
+    SearchSet {
+        block_id: String,
+        needle: Option<String>,
+        backward: bool,
+    },
+    /// Step local search to the next (`older = true`) or previous match.
+    SearchStep {
+        block_id: String,
+        older: bool,
+    },
+    /// Yank selection, line, visible screen, or full scrollback via `terminal.format` + `blob_read`
+    /// (with local `ghostty_vt` fallback) and dispatch to OSC 52 / native clipboard.
+    Yank {
+        block_id: String,
+        scope: YankScope,
     },
     /// Legacy single-pane viewport resize (also used by single-pane tests).
     ViewportResized {
@@ -248,6 +302,8 @@ pub struct HostConfig {
     pub preferred_window: Option<String>,
     pub prefix_spec: String,
     pub done_badge_ttl_secs: u64,
+    pub osc52_clipboard: bool,
+    pub osc52_max_bytes: usize,
     pub client_label: String,
 }
 
@@ -422,8 +478,9 @@ async fn run_host_loop(
     let mut reconnect_token: Option<String> = None;
     let mut desired_viewports = DesiredViewports::default();
     let mut frame_seq: u64 = 0;
-    // Monotonic across reconnects so the Render thread never drops post-reconnect notifications.
+    // Monotonic across reconnects so the Render thread never drops post-reconnect notifications/yanks.
     let mut notification_seq: u64 = 0;
+    let mut clipboard_seq: u64 = 0;
 
     loop {
         publish_status(
@@ -484,6 +541,7 @@ async fn run_host_loop(
                     &mut desired_viewports,
                     &mut frame_seq,
                     &mut notification_seq,
+                    &mut clipboard_seq,
                 )
                 .await;
                 if should_exit {
@@ -558,6 +616,13 @@ async fn call_with_seq_timed<M: rexrs::api::Method>(
         .map_err(Into::into)
 }
 
+#[derive(Default)]
+struct SideChannels {
+    notifications: VecDeque<(u64, String, Instant)>,
+    clipboard: VecDeque<(u64, String, Instant)>,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_connected_session(
     config: &HostConfig,
     mut client: ControlClient,
@@ -566,6 +631,7 @@ async fn run_connected_session(
     desired_viewports: &mut DesiredViewports,
     frame_seq: &mut u64,
     notification_seq: &mut u64,
+    clipboard_seq: &mut u64,
 ) -> bool {
     let api_revision = client.welcome().api_revision;
     let mut state = HostState::new(config.done_badge_ttl_secs);
@@ -580,7 +646,7 @@ async fn run_connected_session(
     let mut is_stale = false;
     let mut shadowed_bindings: Vec<String> = Vec::new();
     let mut notice: Option<(String, Instant)> = None;
-    let mut recent_notifications: VecDeque<(u64, String, Instant)> = VecDeque::new();
+    let mut channels = SideChannels::default();
     let mut pending_border_resizes: HashMap<BorderKey, PendingBorderResize> = HashMap::new();
     let mut border_resize_at: Option<Instant> = None;
     let mut pending_mouse_motion: HashMap<String, Value> = HashMap::new();
@@ -699,7 +765,7 @@ async fn run_connected_session(
         &stream_errors,
         input_queue.is_stalled(),
         &shadowed_bindings,
-        &recent_notifications,
+        &channels,
         current_notice(&mut notice, Instant::now()),
         frame_seq,
     );
@@ -781,7 +847,7 @@ async fn run_connected_session(
                             &config.prefix_spec,
                             &mut shadowed_bindings,
                             notification_seq,
-                            &mut recent_notifications,
+                            &mut channels.notifications,
                             &mut bg_view_queue,
                             ev,
                         ).await;
@@ -842,7 +908,7 @@ async fn run_connected_session(
                             &stream_errors,
                             input_queue.is_stalled(),
                             &shadowed_bindings,
-                            &recent_notifications,
+                            &channels,
                             current_notice(&mut notice, Instant::now()),
                             frame_seq,
                         );
@@ -1032,18 +1098,111 @@ async fn run_connected_session(
                             }
                         }
                     }
-                    HostCommand::ScrollBlock {
+                    HostCommand::ScrollBlock { block_id, action } => {
+                        if let Some(task) = active_streams.get(&block_id) {
+                            let mut shared = task.shared.borrow_mut();
+                            if let Some(stream) = shared.stream.as_mut() {
+                                let moved = match action {
+                                    ScrollAction::Delta(d) => stream.scroll_viewport(d),
+                                    ScrollAction::Top => stream.scroll_top(),
+                                    ScrollAction::Bottom => stream.scroll_bottom(),
+                                    ScrollAction::Prompt(d) => stream.scroll_prompt(d),
+                                };
+                                if moved {
+                                    shared.dirty = true;
+                                    next_frame_at.get_or_insert_with(Instant::now);
+                                }
+                            }
+                        }
+                    }
+                    HostCommand::SetSelection {
                         block_id,
-                        delta_lines,
+                        start,
+                        end,
+                        rectangular,
                     } => {
                         if let Some(task) = active_streams.get(&block_id) {
                             let mut shared = task.shared.borrow_mut();
                             if let Some(stream) = shared.stream.as_mut()
-                                && stream.scroll_viewport(delta_lines)
+                                && stream.set_viewport_selection(start, end, rectangular)
                             {
                                 shared.dirty = true;
                                 next_frame_at.get_or_insert_with(Instant::now);
                             }
+                        }
+                    }
+                    HostCommand::ClearSelection { block_id } => {
+                        if let Some(task) = active_streams.get(&block_id) {
+                            let mut shared = task.shared.borrow_mut();
+                            if let Some(stream) = shared.stream.as_mut()
+                                && stream.clear_selection()
+                            {
+                                shared.dirty = true;
+                                next_frame_at.get_or_insert_with(Instant::now);
+                            }
+                        }
+                    }
+                    HostCommand::SearchSet {
+                        block_id,
+                        needle,
+                        backward,
+                    } => {
+                        if let Some(task) = active_streams.get(&block_id) {
+                            let mut shared = task.shared.borrow_mut();
+                            if let Some(stream) = shared.stream.as_mut() {
+                                let (total, _) = stream.search_set(needle.as_deref(), backward);
+                                if needle.as_deref().is_some_and(|s| !s.is_empty()) && total == 0 {
+                                    set_notice(&mut notice, "Pattern not found");
+                                }
+                                shared.dirty = true;
+                                next_frame_at.get_or_insert_with(Instant::now);
+                            }
+                        }
+                    }
+                    HostCommand::SearchStep { block_id, older } => {
+                        if let Some(task) = active_streams.get(&block_id) {
+                            let mut shared = task.shared.borrow_mut();
+                            if let Some(stream) = shared.stream.as_mut() {
+                                let (total, _) = stream.search_step(older);
+                                if total == 0 {
+                                    set_notice(&mut notice, "No search matches");
+                                }
+                                shared.dirty = true;
+                                next_frame_at.get_or_insert_with(Instant::now);
+                            }
+                        }
+                    }
+                    HostCommand::Yank { block_id, scope } => {
+                        let text = yank_block_text(
+                            &mut client,
+                            api_revision,
+                            &state,
+                            &active_streams,
+                            &block_id,
+                            scope,
+                        )
+                        .await;
+                        match text {
+                            Ok(content) => {
+                                let outcome = clipboard::dispatch_clipboard(
+                                    content,
+                                    config.osc52_clipboard,
+                                    config.osc52_max_bytes,
+                                );
+                                if let Some(osc52) = outcome.osc52_text {
+                                    *clipboard_seq = clipboard_seq.saturating_add(1);
+                                    if channels.clipboard.len() >= MAX_RECENT_CLIPBOARD {
+                                        channels.clipboard.pop_front();
+                                    }
+                                    channels.clipboard.push_back((
+                                        *clipboard_seq,
+                                        osc52,
+                                        Instant::now(),
+                                    ));
+                                }
+                                set_notice(&mut notice, outcome.notice);
+                            }
+                            Err(msg) => set_notice(&mut notice, msg),
                         }
                     }
                     HostCommand::ViewportResized {
@@ -1800,7 +1959,7 @@ async fn run_connected_session(
                     &stream_errors,
                     input_queue.is_stalled(),
                     &shadowed_bindings,
-                    &recent_notifications,
+                    &channels,
                     current_notice(&mut notice, Instant::now()),
                     frame_seq,
                 );
@@ -1827,7 +1986,7 @@ async fn run_connected_session(
                                     &stream_errors,
                                     input_queue.is_stalled(),
                                     &shadowed_bindings,
-                                    &recent_notifications,
+                                    &channels,
                                     current_notice(&mut notice, Instant::now()),
                                     frame_seq,
                                 );
@@ -1856,7 +2015,7 @@ async fn run_connected_session(
                                             &stream_errors,
                                             input_queue.is_stalled(),
                                             &shadowed_bindings,
-                                            &recent_notifications,
+                                            &channels,
                                             current_notice(&mut notice, Instant::now()),
                                             frame_seq,
                                         );
@@ -1917,7 +2076,7 @@ async fn run_connected_session(
                             &stream_errors,
                             input_queue.is_stalled(),
                             &shadowed_bindings,
-                            &recent_notifications,
+                            &channels,
                             current_notice(&mut notice, Instant::now()),
                             frame_seq,
                         );
@@ -1977,7 +2136,7 @@ async fn run_connected_session(
                         &stream_errors,
                         input_queue.is_stalled(),
                         &shadowed_bindings,
-                        &recent_notifications,
+                        &channels,
                         current_notice(&mut notice, Instant::now()),
                         frame_seq,
                     );
@@ -1995,7 +2154,7 @@ async fn run_connected_session(
                     &stream_errors,
                     input_queue.is_stalled(),
                     &shadowed_bindings,
-                    &recent_notifications,
+                    &channels,
                     None,
                     frame_seq,
                 );
@@ -2053,7 +2212,7 @@ async fn run_connected_session(
                         &stream_errors,
                         input_queue.is_stalled(),
                         &shadowed_bindings,
-                        &recent_notifications,
+                        &channels,
                         current_notice(&mut notice, Instant::now()),
                         frame_seq,
                     );
@@ -2108,7 +2267,7 @@ async fn run_connected_session(
                         &stream_errors,
                         input_queue.is_stalled(),
                         &shadowed_bindings,
-                        &recent_notifications,
+                        &channels,
                         current_notice(&mut notice, now),
                         frame_seq,
                     );
@@ -3002,7 +3161,7 @@ fn publish_snapshot(
     stream_errors: &HashMap<String, String>,
     input_stalled: bool,
     shadowed_bindings: &[String],
-    recent_notifications: &VecDeque<(u64, String, Instant)>,
+    channels: &SideChannels,
     notice: Option<String>,
     frame_seq: &mut u64,
 ) {
@@ -3045,11 +3204,103 @@ fn publish_snapshot(
         input_stalled,
         shadowed_bindings: shadowed_bindings.to_vec(),
         goto_entries: state.goto_entries(now),
-        recent_notifications: recent_notifications.clone(),
+        recent_notifications: channels.notifications.clone(),
+        recent_clipboard: channels.clipboard.clone(),
         notice,
         view_revision: state.active_view_revision(),
         frame_seq: *frame_seq,
     });
+}
+
+/// Extract text for a yank operation, using Rex `com.superlogical.terminal.format` (`area` on
+/// API 37+) plus `blob_read` pagination when pulling screen/scrollback, and local `ghostty_vt`
+/// for selections/lines or older servers.
+async fn yank_block_text(
+    client: &mut ControlClient,
+    api_revision: u32,
+    state: &HostState,
+    active_streams: &HashMap<String, ActiveStreamTask>,
+    block_id: &str,
+    scope: YankScope,
+) -> Result<String, String> {
+    match scope {
+        YankScope::Selection => active_streams
+            .get(block_id)
+            .and_then(|t| t.shared.borrow().stream.as_ref()?.format_selection())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "No active selection".to_owned()),
+        YankScope::Line(row) => active_streams
+            .get(block_id)
+            .and_then(|t| t.shared.borrow().stream.as_ref()?.format_viewport_line(row))
+            .ok_or_else(|| "Pane not ready".to_owned()),
+        YankScope::Screen => {
+            if api_revision >= 37
+                && let Some(sid) = state.active_session_id.as_deref()
+            {
+                let mut req = TerminalFormat::new();
+                req.format = Some("text".to_owned());
+                req.trim = Some(true);
+                req.unwrap = Some(true);
+                req.area = Some(
+                    TerminalArea::new().from(json!({ "tag": "active", "x": 0, "y": 0 })),
+                );
+                if let Ok(text) = fetch_formatted_blob(client, sid, block_id, req).await {
+                    return Ok(text);
+                }
+            }
+            active_streams
+                .get(block_id)
+                .and_then(|t| t.shared.borrow().stream.as_ref()?.format_viewport_screen())
+                .ok_or_else(|| "Pane not ready".to_owned())
+        }
+        YankScope::Scrollback => {
+            if let Some(sid) = state.active_session_id.as_deref() {
+                let mut req = TerminalFormat::new();
+                req.format = Some("text".to_owned());
+                req.trim = Some(true);
+                req.unwrap = Some(true);
+                if let Ok(text) = fetch_formatted_blob(client, sid, block_id, req).await {
+                    return Ok(text);
+                }
+            }
+            active_streams
+                .get(block_id)
+                .and_then(|t| t.shared.borrow().stream.as_ref()?.format_all_local())
+                .ok_or_else(|| "Pane not ready".to_owned())
+        }
+    }
+}
+
+async fn fetch_formatted_blob(
+    client: &mut ControlClient,
+    session_id: &str,
+    block_id: &str,
+    req: TerminalFormat,
+) -> anyhow::Result<String> {
+    let first = call_timed(client, req.on(session_id, block_id)).await?;
+    let mut out = first.content;
+    let Some(blob_id) = first.id else {
+        return Ok(out);
+    };
+    let mut offset = out.len() as i64;
+    while out.len() < MAX_BLOB_READ_BYTES {
+        let read_req = TerminalBlobRead::new().id(blob_id).offset(offset);
+        let chunk = call_timed(client, read_req.on(session_id, block_id)).await?;
+        if chunk.data.is_empty() {
+            break;
+        }
+        let remaining = MAX_BLOB_READ_BYTES.saturating_sub(out.len());
+        if chunk.data.len() > remaining {
+            out.push_str(clipboard::truncate_utf8_bytes(&chunk.data, remaining));
+            break;
+        }
+        offset += chunk.data.len() as i64;
+        out.push_str(&chunk.data);
+        if chunk.eof {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 async fn refresh_shadowed_bindings(

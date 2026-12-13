@@ -194,6 +194,15 @@ pub fn draw_workspace(
                 if let Some(hdr) = pane.header_rect {
                     draw_pane_header(f, hdr, pane, info, frame, is_focused, snap.zoomed_block_id.is_some());
                 }
+                let copy_cursor = match mode {
+                    UiMode::Copy {
+                        block_id,
+                        cursor_x,
+                        cursor_y,
+                        ..
+                    } if block_id == &pane.block_id => Some((*cursor_x, *cursor_y)),
+                    _ => None,
+                };
                 let c = draw_pane_content(
                     f,
                     pane.content_rect,
@@ -201,8 +210,9 @@ pub fn draw_workspace(
                     frame,
                     &cfg.prefix_label,
                     cfg.truecolor,
+                    copy_cursor,
                 );
-                if is_focused {
+                if copy_cursor.is_some() || is_focused {
                     pane_cursor = c;
                 }
             }
@@ -328,6 +338,11 @@ fn draw_pane_header(
     if zoomed && focused {
         title.push_str(" [Zoomed]");
     }
+    if let Some(fr) = frame
+        && fr.scrollback_offset > 0
+    {
+        title.push_str(&format!(" [-{}]", fr.scrollback_offset));
+    }
     if let Some(i) = info
         && !i.owned_by_self
         && let Some(fr) = frame
@@ -366,6 +381,7 @@ fn draw_pane_content(
     frame: Option<&Frame>,
     prefix_label: &str,
     truecolor: bool,
+    copy_cursor: Option<(u16, u16)>,
 ) -> Option<OuterCursor> {
     if let Some(i) = info {
         if let Some(err) = i.stream_error.as_deref() {
@@ -402,7 +418,7 @@ fn draw_pane_content(
     }
 
     if let Some(fr) = frame {
-        draw_terminal_frame(f, area, fr, truecolor)
+        draw_terminal_frame(f, area, fr, truecolor, copy_cursor)
     } else {
         draw_notice(f, area, "Restoring", "Restoring terminal snapshot...");
         None
@@ -424,6 +440,7 @@ fn draw_terminal_frame(
     area: Rect,
     frame: &Frame,
     truecolor: bool,
+    copy_cursor: Option<(u16, u16)>,
 ) -> Option<OuterCursor> {
     let buf = f.buffer_mut();
     let vis_rows = usize::from(area.height);
@@ -455,6 +472,11 @@ fn draw_terminal_frame(
         let Some(row) = frame.cells.get(src_y) else {
             break;
         };
+        let sel_range = frame
+            .selection_rows
+            .get(src_y)
+            .copied()
+            .flatten();
         for rel_x in 0..vis_cols {
             let out_x = area.x + rel_x as u16;
             let Some(cell) = row.get(rel_x) else {
@@ -472,12 +494,18 @@ fn draw_terminal_frame(
                 CellWidthKind::Narrow | CellWidthKind::Wide => {}
             }
 
-            let fg_color = if !cell.explicit_fg && !frame.bg_from_program && !frame.reverse_colors {
+            let is_selected = sel_range
+                .is_some_and(|(sx, ex)| (rel_x as u16) >= sx && (rel_x as u16) <= ex);
+            let fg_color = if is_selected {
+                Color::Black
+            } else if !cell.explicit_fg && !frame.bg_from_program && !frame.reverse_colors {
                 Color::Reset
             } else {
                 rgb_to_color(cell.fg, truecolor)
             };
-            let bg_color = if cell.explicit_bg || frame.bg_from_program || frame.reverse_colors {
+            let bg_color = if is_selected {
+                Color::LightBlue
+            } else if cell.explicit_bg || frame.bg_from_program || frame.reverse_colors {
                 rgb_to_color(cell.bg, truecolor)
             } else {
                 Color::Reset
@@ -511,6 +539,20 @@ fn draw_terminal_frame(
                 dst.set_symbol(sym).set_style(style);
             }
         }
+    }
+
+    if let Some((cx, cy)) = copy_cursor {
+        let cy_u = usize::from(cy);
+        let cx_u = usize::from(cx);
+        if cy_u >= row_start && cy_u < row_start + vis_rows && cx_u < vis_cols {
+            return Some(OuterCursor {
+                x: area.x + cx,
+                y: area.y + (cy_u - row_start) as u16,
+                blinking: false,
+                shape: CursorShape::Block,
+            });
+        }
+        return None;
     }
 
     gate_cursor(frame.cursor, area, row_start, vis_cols, vis_rows)
@@ -596,6 +638,47 @@ fn draw_status_bar(
             "  j/k: select · Enter: switch · N/R/D: new/rename/destroy · Esc: exit".to_owned()
         }
         UiMode::Resize => "  h/j/k/l: resize 5% · Shift: 1% · Enter/Esc: exit".to_owned(),
+        UiMode::Copy {
+            block_id,
+            searching,
+            search_backward,
+            search_query,
+            visual,
+            ..
+        } => {
+            let fr = snap.frames.get(block_id);
+            let scroll_tag = fr
+                .filter(|f| f.scrollback_offset > 0)
+                .map(|f| format!(" [-{}/{}]", f.scrollback_offset, f.scrollback_total))
+                .unwrap_or_default();
+            if *searching {
+                let sigil = if *search_backward { '?' } else { '/' };
+                format!(
+                    "  Search{scroll_tag}: {sigil}{}_  (Enter: find · Esc: cancel)",
+                    sanitize_label(search_query, 32)
+                )
+            } else {
+                let match_tag = fr
+                    .filter(|f| f.search_total > 0)
+                    .map(|f| {
+                        format!(
+                            " [{}/{}]",
+                            f.search_index.map(|i| i + 1).unwrap_or(0),
+                            f.search_total
+                        )
+                    })
+                    .unwrap_or_default();
+                let vis_tag = match visual {
+                    Some(crate::input::keys::CopyVisual::Char) => " VISUAL",
+                    Some(crate::input::keys::CopyVisual::Line) => " V-LINE",
+                    Some(crate::input::keys::CopyVisual::Block) => " V-BLOCK",
+                    None => "",
+                };
+                format!(
+                    " {vis_tag}{scroll_tag}{match_tag}  hjkl/wbe · v/V/^v · y/Y/A yank · /? n/N · [/] prompt · g/G · Esc"
+                )
+            }
+        }
         UiMode::ContextMenu { .. } => "  j/k: select · Enter: run · Esc: close".to_owned(),
         _ => format!("  {prefix_label} ?: help · {prefix_label} q: detach"),
     };
@@ -697,6 +780,12 @@ mod tests {
             alt_screen: false,
             alternate_scroll: false,
             exit_code: None,
+            scrollback_offset: 0,
+            scrollback_total: 0,
+            screen_epoch: 0,
+            selection_rows: Vec::new(),
+            search_total: 0,
+            search_index: None,
         });
         let mut snap = HostSnapshot::initial("unix:///tmp/rex.sock".into());
         snap.status = ConnectionStatus::Connected;

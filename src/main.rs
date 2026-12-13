@@ -93,6 +93,8 @@ fn main() -> Result<()> {
         preferred_window,
         prefix_spec: cfg.keys.prefix.clone(),
         done_badge_ttl_secs: cfg.ui.done_badge_ttl_secs,
+        osc52_clipboard: cfg.ui.osc52_clipboard,
+        osc52_max_bytes: cfg.ui.osc52_max_bytes,
         client_label,
     });
 
@@ -185,6 +187,12 @@ async fn run_input_loop(
                     break;
                 }
                 let snap = snap_rx.borrow().clone();
+                if let Some(cmds) = router.check_copy_screen_epoch(&snap) {
+                    mailbox.set_mode(router.mode().clone());
+                    for cmd in cmds {
+                        host.send(cmd);
+                    }
+                }
                 mailbox.push_snapshot(snap);
             }
             ev = events.next() => {
@@ -219,6 +227,12 @@ async fn run_input_loop(
                     break;
                 }
                 let snap = snap_rx.borrow().clone();
+                if let Some(cmds) = router.check_copy_screen_epoch(&snap) {
+                    mailbox.set_mode(router.mode().clone());
+                    for cmd in cmds {
+                        host.send(cmd);
+                    }
+                }
                 mailbox.push_snapshot(snap);
             }
             ev = events.next() => {
@@ -310,6 +324,13 @@ fn dispatch_action(
             mailbox.set_chrome(*chrome);
         }
         InputAction::Host(cmd) => host.send(cmd),
+        InputAction::Batch(actions) => {
+            for act in actions {
+                if dispatch_action(act, router, chrome, host, mailbox, snap) {
+                    return true;
+                }
+            }
+        }
         InputAction::FocusDirection(dir) => {
             if let Some(target) = snap.target.as_ref() {
                 let layout = mailbox.last_layout();

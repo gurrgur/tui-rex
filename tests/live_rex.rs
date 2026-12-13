@@ -64,6 +64,8 @@ async fn run_roundtrip(endpoint: &str, session_id: &str) -> Result<(), String> {
         preferred_window: None,
         prefix_spec: "ctrl+b".to_owned(),
         done_badge_ttl_secs: 3600,
+        osc52_clipboard: true,
+        osc52_max_bytes: 65_536,
         client_label: "rtui-m1-test".to_owned(),
     });
 
@@ -198,6 +200,8 @@ async fn run_m2_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         preferred_window: None,
         prefix_spec: "ctrl+b".to_owned(),
         done_badge_ttl_secs: 3600,
+        osc52_clipboard: true,
+        osc52_max_bytes: 65_536,
         client_label: "rtui-m2-test".to_owned(),
     });
 
@@ -385,6 +389,8 @@ async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         preferred_window: None,
         prefix_spec: "ctrl+b".to_owned(),
         done_badge_ttl_secs: 3600,
+        osc52_clipboard: true,
+        osc52_max_bytes: 65_536,
         client_label: "rtui-m3-test".to_owned(),
     });
 

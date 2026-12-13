@@ -2,7 +2,7 @@ use crate::{
     config::PrefixKey,
     rex::{
         activity::{GotoEntry, GotoFilter},
-        host::{HostCommand, HostSnapshot},
+        host::{HostCommand, HostSnapshot, ScrollAction, YankScope},
     },
     ui::{
         layout::{NavDirection, find_resize_border},
@@ -39,11 +39,20 @@ pub enum ConfirmAction {
     DestroySession { session_id: String },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyVisual {
+    Char,
+    Line,
+    Block,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContextMenuAction {
     SplitRight { block_id: String },
     SplitDown { block_id: String },
     ToggleZoom { block_id: String },
+    EnterCopyMode { block_id: String },
+    YankScreen { block_id: String },
     DisownBlock { block_id: String },
     CloseBlock { block_id: String, label: String },
     UndoClose,
@@ -78,6 +87,18 @@ pub enum UiMode {
     },
     /// Keyboard split-border resize mode (`prefix+r`).
     Resize,
+    /// Copy / Yank / Scrollback mode (`prefix+[`).
+    Copy {
+        block_id: String,
+        cursor_x: u16,
+        cursor_y: u16,
+        anchor: Option<(u16, u16)>,
+        visual: Option<CopyVisual>,
+        searching: bool,
+        search_backward: bool,
+        search_query: String,
+        entry_screen_epoch: u64,
+    },
     /// Right-click popup menu anchored at `(x, y)`.
     ContextMenu {
         title: String,
@@ -127,6 +148,7 @@ impl UiMode {
             Self::Prefix => Some("PREFIX"),
             Self::Navigate { .. } => Some("NAVIGATE"),
             Self::Resize => Some("RESIZE"),
+            Self::Copy { .. } => Some("COPY"),
             Self::ContextMenu { .. } => Some("MENU"),
             Self::Help { .. } => Some("HELP"),
             Self::Goto { .. } => Some("GOTO"),
@@ -193,6 +215,8 @@ pub enum InputAction {
     ToggleSidebar,
     /// Execute a host control/layout command.
     Host(HostCommand),
+    /// Execute multiple actions in order (e.g. yank + clear selection + return to live bottom).
+    Batch(Vec<InputAction>),
     /// Move focus to nearest tiled pane in direction (resolved via ComputedLayout).
     FocusDirection(NavDirection),
     /// Swap focused pane with neighbor in direction (resolved via ComputedLayout).
@@ -264,6 +288,62 @@ impl InputRouter {
             return true;
         }
         false
+    }
+
+    pub fn enter_copy_mode(&mut self, block_id: String, snap: &HostSnapshot) {
+        let frame = snap.frames.get(&block_id);
+        let (cx, cy, epoch) = match frame {
+            Some(f) => {
+                let (x, y) = f
+                    .cursor
+                    .map(|c| (c.x, c.y))
+                    .unwrap_or((0, f.rows.saturating_sub(1)));
+                (x, y, f.screen_epoch)
+            }
+            None => (0, 0, 0),
+        };
+        self.mode = UiMode::Copy {
+            block_id,
+            cursor_x: cx,
+            cursor_y: cy,
+            anchor: None,
+            visual: None,
+            searching: false,
+            search_backward: false,
+            search_query: String::new(),
+            entry_screen_epoch: epoch,
+        };
+    }
+
+    /// Auto-exit Copy mode if the pane switched between primary and alternate screens.
+    pub fn check_copy_screen_epoch(&mut self, snap: &HostSnapshot) -> Option<Vec<HostCommand>> {
+        let UiMode::Copy {
+            block_id,
+            entry_screen_epoch,
+            ..
+        } = &self.mode
+        else {
+            return None;
+        };
+        let changed = snap
+            .frames
+            .get(block_id)
+            .is_some_and(|f| f.screen_epoch != *entry_screen_epoch);
+        if changed {
+            let bid = block_id.clone();
+            self.mode = UiMode::Terminal;
+            return Some(vec![
+                HostCommand::ClearSelection {
+                    block_id: bid.clone(),
+                },
+                HostCommand::SearchSet {
+                    block_id: bid,
+                    needle: None,
+                    backward: false,
+                },
+            ]);
+        }
+        None
     }
 
     pub fn close_overlay(&mut self) {
@@ -346,6 +426,14 @@ impl InputRouter {
                     block_id: Some(block_id),
                 })
             }
+            ContextMenuAction::EnterCopyMode { block_id } => {
+                self.enter_copy_mode(block_id, snap);
+                InputAction::ModeChanged
+            }
+            ContextMenuAction::YankScreen { block_id } => InputAction::Host(HostCommand::Yank {
+                block_id,
+                scope: YankScope::Screen,
+            }),
             ContextMenuAction::DisownBlock { block_id } => {
                 InputAction::Host(HostCommand::DisownBlock { block_id })
             }
@@ -492,6 +580,18 @@ impl InputRouter {
                 *selected_block_id = None;
                 InputAction::ModeChanged
             }
+            UiMode::Copy {
+                search_query,
+                searching: true,
+                ..
+            } => {
+                let clean = sanitize_label(text, 64);
+                if clean.is_empty() {
+                    return InputAction::None;
+                }
+                search_query.push_str(&clean);
+                InputAction::ModeChanged
+            }
             _ => InputAction::None,
         }
     }
@@ -559,6 +659,7 @@ impl InputRouter {
             UiMode::Prefix => self.handle_prefix_key(event, norm_code, snap),
             UiMode::Navigate { .. } => self.handle_navigate_key(event, snap),
             UiMode::Resize => self.handle_resize_key(event, snap),
+            UiMode::Copy { .. } => self.handle_copy_key(event, snap),
             UiMode::ContextMenu { .. } => self.handle_context_menu_key(event, snap),
             UiMode::Help { .. } => self.handle_help_key(event, snap),
             UiMode::Goto { .. } => self.handle_goto_key(event, snap),
@@ -784,6 +885,12 @@ impl InputRouter {
                 self.mode = UiMode::Resize;
                 InputAction::ModeChanged
             }
+            KeyCode::Char('[') if no_ctrl_alt => {
+                if let Some(target) = snap.target.as_ref().filter(|t| t.is_terminal) {
+                    self.enter_copy_mode(target.block_id.clone(), snap);
+                }
+                InputAction::ModeChanged
+            }
             KeyCode::Char('o') if no_ctrl_alt => {
                 InputAction::Host(HostCommand::FocusHistoryReverse)
             }
@@ -943,6 +1050,359 @@ impl InputRouter {
                 self.execute_context_menu_index(idx, snap)
             }
             _ => InputAction::None,
+        }
+    }
+
+    fn handle_copy_key(&mut self, event: KeyEvent, snap: &HostSnapshot) -> InputAction {
+        let UiMode::Copy {
+            block_id,
+            cursor_x,
+            cursor_y,
+            anchor,
+            visual,
+            searching,
+            search_backward,
+            search_query,
+            ..
+        } = &mut self.mode
+        else {
+            return InputAction::None;
+        };
+
+        let bid = block_id.clone();
+        let frame = snap.frames.get(&bid);
+        let cols = frame.map(|f| f.cols).unwrap_or(80).max(1);
+        let rows = frame.map(|f| f.rows).unwrap_or(24).max(1);
+        let max_x = cols - 1;
+        let max_y = rows - 1;
+        let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
+
+        if *searching {
+            match event.code {
+                KeyCode::Esc => {
+                    *searching = false;
+                    search_query.clear();
+                    return InputAction::Host(HostCommand::SearchSet {
+                        block_id: bid,
+                        needle: None,
+                        backward: false,
+                    });
+                }
+                KeyCode::Enter => {
+                    *searching = false;
+                    let q = search_query.clone();
+                    let back = *search_backward;
+                    return InputAction::Host(HostCommand::SearchSet {
+                        block_id: bid,
+                        needle: (!q.is_empty()).then_some(q),
+                        backward: back,
+                    });
+                }
+                KeyCode::Backspace => {
+                    search_query.pop();
+                }
+                KeyCode::Char('u') if ctrl => {
+                    search_query.clear();
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    search_query.push(c);
+                }
+                _ => {}
+            }
+            return InputAction::ModeChanged;
+        }
+
+        let mut actions: Vec<InputAction> = Vec::new();
+        let mut exit_copy = false;
+        let mut selection_dirty = false;
+
+        match event.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                if visual.is_some() && event.code == KeyCode::Esc {
+                    *visual = None;
+                    *anchor = None;
+                    actions.push(InputAction::Host(HostCommand::ClearSelection {
+                        block_id: bid.clone(),
+                    }));
+                } else {
+                    exit_copy = true;
+                    actions.push(InputAction::Host(HostCommand::ClearSelection {
+                        block_id: bid.clone(),
+                    }));
+                    actions.push(InputAction::Host(HostCommand::SearchSet {
+                        block_id: bid.clone(),
+                        needle: None,
+                        backward: false,
+                    }));
+                    actions.push(InputAction::Host(HostCommand::ScrollBlock {
+                        block_id: bid.clone(),
+                        action: ScrollAction::Bottom,
+                    }));
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Left if !ctrl => {
+                *cursor_x = cursor_x.saturating_sub(1);
+                selection_dirty = true;
+            }
+            KeyCode::Char('l') | KeyCode::Right if !ctrl => {
+                *cursor_x = (*cursor_x + 1).min(max_x);
+                selection_dirty = true;
+            }
+            KeyCode::Char('k') | KeyCode::Up if !ctrl => {
+                if *cursor_y > 0 {
+                    *cursor_y -= 1;
+                } else {
+                    actions.push(InputAction::Host(HostCommand::ScrollBlock {
+                        block_id: bid.clone(),
+                        action: ScrollAction::Delta(-1),
+                    }));
+                }
+                selection_dirty = true;
+            }
+            KeyCode::Char('j') | KeyCode::Down if !ctrl => {
+                if *cursor_y < max_y {
+                    *cursor_y += 1;
+                } else {
+                    actions.push(InputAction::Host(HostCommand::ScrollBlock {
+                        block_id: bid.clone(),
+                        action: ScrollAction::Delta(1),
+                    }));
+                }
+                selection_dirty = true;
+            }
+            KeyCode::Char('0') if !ctrl => {
+                *cursor_x = 0;
+                selection_dirty = true;
+            }
+            KeyCode::Char('^') if !ctrl => {
+                if let Some(f) = frame {
+                    *cursor_x = first_non_blank_col(f, *cursor_y);
+                } else {
+                    *cursor_x = 0;
+                }
+                selection_dirty = true;
+            }
+            KeyCode::Char('$') if !ctrl => {
+                if let Some(f) = frame {
+                    *cursor_x = last_non_blank_col(f, *cursor_y);
+                } else {
+                    *cursor_x = max_x;
+                }
+                selection_dirty = true;
+            }
+            KeyCode::Char('w') if !ctrl => {
+                if let Some(f) = frame {
+                    *cursor_x = next_word_start(f, *cursor_y, *cursor_x);
+                    selection_dirty = true;
+                }
+            }
+            KeyCode::Char('b') if !ctrl => {
+                if let Some(f) = frame {
+                    *cursor_x = prev_word_start(f, *cursor_y, *cursor_x);
+                    selection_dirty = true;
+                }
+            }
+            KeyCode::Char('e') if !ctrl => {
+                if let Some(f) = frame {
+                    *cursor_x = next_word_end(f, *cursor_y, *cursor_x);
+                    selection_dirty = true;
+                }
+            }
+            KeyCode::PageUp => {
+                actions.push(InputAction::Host(HostCommand::ScrollBlock {
+                    block_id: bid.clone(),
+                    action: ScrollAction::Delta(-(rows as isize)),
+                }));
+                selection_dirty = true;
+            }
+            KeyCode::PageDown => {
+                actions.push(InputAction::Host(HostCommand::ScrollBlock {
+                    block_id: bid.clone(),
+                    action: ScrollAction::Delta(rows as isize),
+                }));
+                selection_dirty = true;
+            }
+            KeyCode::Char('u') if ctrl => {
+                let half = (rows as isize / 2).max(1);
+                actions.push(InputAction::Host(HostCommand::ScrollBlock {
+                    block_id: bid.clone(),
+                    action: ScrollAction::Delta(-half),
+                }));
+                selection_dirty = true;
+            }
+            KeyCode::Char('d') if ctrl => {
+                let half = (rows as isize / 2).max(1);
+                actions.push(InputAction::Host(HostCommand::ScrollBlock {
+                    block_id: bid.clone(),
+                    action: ScrollAction::Delta(half),
+                }));
+                selection_dirty = true;
+            }
+            KeyCode::Char('g') if !ctrl => {
+                *cursor_y = 0;
+                *cursor_x = 0;
+                actions.push(InputAction::Host(HostCommand::ScrollBlock {
+                    block_id: bid.clone(),
+                    action: ScrollAction::Top,
+                }));
+                selection_dirty = true;
+            }
+            KeyCode::Char('G') if !ctrl => {
+                *cursor_y = max_y;
+                actions.push(InputAction::Host(HostCommand::ScrollBlock {
+                    block_id: bid.clone(),
+                    action: ScrollAction::Bottom,
+                }));
+                selection_dirty = true;
+            }
+            KeyCode::Char('[') if !ctrl => {
+                actions.push(InputAction::Host(HostCommand::ScrollBlock {
+                    block_id: bid.clone(),
+                    action: ScrollAction::Prompt(-1),
+                }));
+            }
+            KeyCode::Char(']') if !ctrl => {
+                actions.push(InputAction::Host(HostCommand::ScrollBlock {
+                    block_id: bid.clone(),
+                    action: ScrollAction::Prompt(1),
+                }));
+            }
+            KeyCode::Char('v') if ctrl => {
+                if *visual == Some(CopyVisual::Block) {
+                    *visual = None;
+                    *anchor = None;
+                    actions.push(InputAction::Host(HostCommand::ClearSelection {
+                        block_id: bid.clone(),
+                    }));
+                } else {
+                    *visual = Some(CopyVisual::Block);
+                    anchor.get_or_insert((*cursor_x, *cursor_y));
+                    selection_dirty = true;
+                }
+            }
+            KeyCode::Char('v') if !ctrl => {
+                if *visual == Some(CopyVisual::Char) {
+                    *visual = None;
+                    *anchor = None;
+                    actions.push(InputAction::Host(HostCommand::ClearSelection {
+                        block_id: bid.clone(),
+                    }));
+                } else {
+                    *visual = Some(CopyVisual::Char);
+                    anchor.get_or_insert((*cursor_x, *cursor_y));
+                    selection_dirty = true;
+                }
+            }
+            KeyCode::Char('V') if !ctrl => {
+                if *visual == Some(CopyVisual::Line) {
+                    *visual = None;
+                    *anchor = None;
+                    actions.push(InputAction::Host(HostCommand::ClearSelection {
+                        block_id: bid.clone(),
+                    }));
+                } else {
+                    *visual = Some(CopyVisual::Line);
+                    anchor.get_or_insert((*cursor_x, *cursor_y));
+                    selection_dirty = true;
+                }
+            }
+            KeyCode::Char('/') if !ctrl => {
+                *searching = true;
+                *search_backward = false;
+                search_query.clear();
+            }
+            KeyCode::Char('?') if !ctrl => {
+                *searching = true;
+                *search_backward = true;
+                search_query.clear();
+            }
+            KeyCode::Char('n') if !ctrl => {
+                actions.push(InputAction::Host(HostCommand::SearchStep {
+                    block_id: bid.clone(),
+                    older: *search_backward,
+                }));
+            }
+            KeyCode::Char('N') if !ctrl => {
+                actions.push(InputAction::Host(HostCommand::SearchStep {
+                    block_id: bid.clone(),
+                    older: !*search_backward,
+                }));
+            }
+            KeyCode::Char('y') | KeyCode::Enter if !ctrl => {
+                let scope = if visual.is_some() {
+                    YankScope::Selection
+                } else {
+                    YankScope::Line(*cursor_y)
+                };
+                actions.push(InputAction::Host(HostCommand::Yank {
+                    block_id: bid.clone(),
+                    scope,
+                }));
+                actions.push(InputAction::Host(HostCommand::ClearSelection {
+                    block_id: bid.clone(),
+                }));
+                actions.push(InputAction::Host(HostCommand::SearchSet {
+                    block_id: bid.clone(),
+                    needle: None,
+                    backward: false,
+                }));
+                actions.push(InputAction::Host(HostCommand::ScrollBlock {
+                    block_id: bid.clone(),
+                    action: ScrollAction::Bottom,
+                }));
+                exit_copy = true;
+            }
+            KeyCode::Char('Y') if !ctrl => {
+                actions.push(InputAction::Host(HostCommand::Yank {
+                    block_id: bid.clone(),
+                    scope: YankScope::Screen,
+                }));
+                actions.push(InputAction::Host(HostCommand::ClearSelection {
+                    block_id: bid.clone(),
+                }));
+                exit_copy = true;
+            }
+            KeyCode::Char('A') if !ctrl => {
+                actions.push(InputAction::Host(HostCommand::Yank {
+                    block_id: bid.clone(),
+                    scope: YankScope::Scrollback,
+                }));
+                actions.push(InputAction::Host(HostCommand::ClearSelection {
+                    block_id: bid.clone(),
+                }));
+                exit_copy = true;
+            }
+            _ => return InputAction::None,
+        }
+
+        if selection_dirty
+            && !exit_copy
+            && let (Some(vis), Some((ax, ay))) = (*visual, *anchor)
+        {
+            let (start, end, rect) = match vis {
+                CopyVisual::Char => ((ax, ay), (*cursor_x, *cursor_y), false),
+                CopyVisual::Block => ((ax, ay), (*cursor_x, *cursor_y), true),
+                CopyVisual::Line => {
+                    let top = ay.min(*cursor_y);
+                    let bot = ay.max(*cursor_y);
+                    ((0, top), (max_x, bot), false)
+                }
+            };
+            actions.push(InputAction::Host(HostCommand::SetSelection {
+                block_id: bid,
+                start,
+                end,
+                rectangular: rect,
+            }));
+        }
+
+        if exit_copy {
+            self.mode = UiMode::Terminal;
+        }
+        match actions.len() {
+            0 => InputAction::ModeChanged,
+            1 => actions.pop().unwrap(),
+            _ => InputAction::Batch(actions),
         }
     }
 
@@ -1560,6 +2020,95 @@ fn char_to_w3c_code(c: char) -> (&'static str, char, bool) {
         '?' => ("slash", '/', true),
         other => ("unidentified", other, false),
     }
+}
+
+fn cell_is_blank(cell: &crate::rex::terminal::Cell) -> bool {
+    cell.text.trim().is_empty()
+}
+
+fn cell_is_word(cell: &crate::rex::terminal::Cell) -> bool {
+    cell.text
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+}
+
+fn first_non_blank_col(frame: &crate::rex::terminal::Frame, y: u16) -> u16 {
+    let Some(row) = frame.cells.get(usize::from(y)) else {
+        return 0;
+    };
+    row.iter()
+        .position(|c| !cell_is_blank(c))
+        .unwrap_or(0) as u16
+}
+
+fn last_non_blank_col(frame: &crate::rex::terminal::Frame, y: u16) -> u16 {
+    let Some(row) = frame.cells.get(usize::from(y)) else {
+        return 0;
+    };
+    row.iter()
+        .rposition(|c| !cell_is_blank(c))
+        .unwrap_or(0) as u16
+}
+
+fn next_word_start(frame: &crate::rex::terminal::Frame, y: u16, x: u16) -> u16 {
+    let Some(row) = frame.cells.get(usize::from(y)) else {
+        return x;
+    };
+    if row.is_empty() {
+        return 0;
+    }
+    let mut i = usize::from(x).min(row.len() - 1);
+    let start_word = cell_is_word(&row[i]);
+    let start_blank = cell_is_blank(&row[i]);
+    if !start_blank {
+        while i + 1 < row.len()
+            && !cell_is_blank(&row[i])
+            && cell_is_word(&row[i]) == start_word
+        {
+            i += 1;
+        }
+    }
+    while i + 1 < row.len() && cell_is_blank(&row[i]) {
+        i += 1;
+    }
+    i as u16
+}
+
+fn prev_word_start(frame: &crate::rex::terminal::Frame, y: u16, x: u16) -> u16 {
+    let Some(row) = frame.cells.get(usize::from(y)) else {
+        return x;
+    };
+    if row.is_empty() || x == 0 {
+        return 0;
+    }
+    let mut i = usize::from(x).min(row.len() - 1).saturating_sub(1);
+    while i > 0 && cell_is_blank(&row[i]) {
+        i -= 1;
+    }
+    let kind = cell_is_word(&row[i]);
+    while i > 0 && !cell_is_blank(&row[i - 1]) && cell_is_word(&row[i - 1]) == kind {
+        i -= 1;
+    }
+    i as u16
+}
+
+fn next_word_end(frame: &crate::rex::terminal::Frame, y: u16, x: u16) -> u16 {
+    let Some(row) = frame.cells.get(usize::from(y)) else {
+        return x;
+    };
+    if row.is_empty() {
+        return 0;
+    }
+    let mut i = (usize::from(x) + 1).min(row.len() - 1);
+    while i + 1 < row.len() && cell_is_blank(&row[i]) {
+        i += 1;
+    }
+    let kind = cell_is_word(&row[i]);
+    while i + 1 < row.len() && !cell_is_blank(&row[i + 1]) && cell_is_word(&row[i + 1]) == kind {
+        i += 1;
+    }
+    i as u16
 }
 
 #[cfg(test)]

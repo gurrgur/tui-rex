@@ -3,7 +3,7 @@ use crate::{
         ContextMenuAction, ContextMenuItem, InputAction, InputRouter, UiMode,
         key_event_to_rex_payload,
     },
-    rex::host::{HostCommand, HostSnapshot},
+    rex::host::{HostCommand, HostSnapshot, ScrollAction, YankScope},
     ui::layout::{
         ComputedLayout, DividerSlot, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, pane_cell_at,
         ratio_from_drag, rect_contains,
@@ -24,6 +24,12 @@ enum ActiveDrag {
         block_id: String,
         button: &'static str,
         last_cell: (u16, u16),
+    },
+    PaneSelect {
+        block_id: String,
+        start_cell: (u16, u16),
+        last_cell: (u16, u16),
+        moved: bool,
     },
 }
 
@@ -409,6 +415,18 @@ impl MouseController {
                     },
                 },
                 ContextMenuItem {
+                    label: "Copy / Yank mode".into(),
+                    action: ContextMenuAction::EnterCopyMode {
+                        block_id: pane.block_id.clone(),
+                    },
+                },
+                ContextMenuItem {
+                    label: "Yank visible screen".into(),
+                    action: ContextMenuAction::YankScreen {
+                        block_id: pane.block_id.clone(),
+                    },
+                },
+                ContextMenuItem {
                     label: "Disown pane".into(),
                     action: ContextMenuAction::DisownBlock {
                         block_id: pane.block_id.clone(),
@@ -437,10 +455,26 @@ impl MouseController {
         }
 
         if button == MouseButton::Left {
-            return MouseOutcome::Actions(vec![InputAction::Host(HostCommand::FocusBlock {
-                block_id: pane.block_id.clone(),
-                take_ownership: true,
-            })]);
+            if rect_contains(pane.content_rect, col, row)
+                && let Some(frame) = snap.frames.get(&pane.block_id)
+                && let Some((x, y)) = pane_cell_at(pane.content_rect, frame, col, row, false)
+            {
+                self.drag = Some(ActiveDrag::PaneSelect {
+                    block_id: pane.block_id.clone(),
+                    start_cell: (x, y),
+                    last_cell: (x, y),
+                    moved: false,
+                });
+            }
+            return MouseOutcome::Actions(vec![
+                InputAction::Host(HostCommand::ClearSelection {
+                    block_id: pane.block_id.clone(),
+                }),
+                InputAction::Host(HostCommand::FocusBlock {
+                    block_id: pane.block_id.clone(),
+                    take_ownership: true,
+                }),
+            ]);
         }
 
         MouseOutcome::None
@@ -511,6 +545,34 @@ impl MouseController {
                     claim_focus: false,
                 })])
             }
+            Some(ActiveDrag::PaneSelect {
+                block_id,
+                start_cell,
+                last_cell,
+                moved,
+            }) => {
+                let (Some(pane), Some(frame)) = (
+                    layout.pane_for_block(block_id),
+                    snap.frames.get(block_id.as_str()),
+                ) else {
+                    return MouseOutcome::None;
+                };
+                // Active selection drags clamp to pane edges for smooth edge-of-pane selection.
+                let Some((x, y)) = pane_cell_at(pane.content_rect, frame, col, row, true) else {
+                    return MouseOutcome::None;
+                };
+                if *last_cell == (x, y) && *moved {
+                    return MouseOutcome::None;
+                }
+                *last_cell = (x, y);
+                *moved = true;
+                MouseOutcome::Actions(vec![InputAction::Host(HostCommand::SetSelection {
+                    block_id: block_id.clone(),
+                    start: *start_cell,
+                    end: (x, y),
+                    rectangular: mods.contains(KeyModifiers::ALT),
+                })])
+            }
             None => MouseOutcome::None,
         }
     }
@@ -555,6 +617,20 @@ impl MouseController {
                     payload: mouse_wire_payload("release", Some(btn), x, y, mods),
                     claim_focus: false,
                 })])
+            }
+            Some(ActiveDrag::PaneSelect {
+                block_id, moved, ..
+            }) => {
+                if !moved {
+                    return MouseOutcome::None;
+                }
+                MouseOutcome::Actions(vec![
+                    InputAction::Host(HostCommand::Yank {
+                        block_id: block_id.clone(),
+                        scope: YankScope::Selection,
+                    }),
+                    InputAction::Host(HostCommand::ClearSelection { block_id }),
+                ])
             }
             None => MouseOutcome::None,
         }
@@ -679,7 +755,7 @@ impl MouseController {
         };
         MouseOutcome::Actions(vec![InputAction::Host(HostCommand::ScrollBlock {
             block_id: pane.block_id.clone(),
-            delta_lines: delta,
+            action: ScrollAction::Delta(delta),
         })])
     }
 }
@@ -773,6 +849,12 @@ mod tests {
             alt_screen,
             alternate_scroll,
             exit_code: None,
+            scrollback_offset: 0,
+            scrollback_total: 0,
+            screen_epoch: 0,
+            selection_rows: Vec::new(),
+            search_total: 0,
+            search_index: None,
         })
     }
 
@@ -870,7 +952,7 @@ mod tests {
                 assert!(matches!(
                     &acts[0],
                     InputAction::Host(HostCommand::ScrollBlock {
-                        delta_lines: -3,
+                        action: ScrollAction::Delta(-3),
                         ..
                     })
                 ));

@@ -774,6 +774,12 @@ mod tests {
             alt_screen: false,
             alternate_scroll: false,
             exit_code: None,
+            scrollback_offset: 0,
+            scrollback_total: 0,
+            screen_epoch: 0,
+            selection_rows: Vec::new(),
+            search_total: 0,
+            search_index: None,
         };
         let rect = Rect::new(10, 5, 8, 4); // Larger than 4x2 server frame.
         // Wide tail at col 12 -> snaps to head x=1.

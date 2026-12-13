@@ -3,11 +3,14 @@ use anyhow::Result;
 use ghostty_vt::{
     RenderState, Terminal,
     alloc::Allocator,
+    fmt::{Format as VtFormat, Formatter, FormatterOptions},
     kitty::graphics::{self, DecodePng, DecodedImage, RustPngDecoder},
     render::{CellIterator, CursorVisualStyle, RowIterator},
     screen::{CellWide, Screen},
+    search::{Scroll as SearchScroll, Search},
+    selection::{FormatOptions as SelectionFormatOptions, Selection},
     style::{RgbColor, Style, StyleColor},
-    terminal::{ClipboardWritePolicy, Mode},
+    terminal::{ClipboardWritePolicy, Mode, Point, PointCoordinate, ScrollViewport},
 };
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -113,6 +116,17 @@ pub struct Frame {
     pub alt_screen: bool,
     pub alternate_scroll: bool,
     pub exit_code: Option<i64>,
+    /// Lines scrolled back above the live bottom (`0` = pinned at live bottom).
+    pub scrollback_offset: u64,
+    /// Total scrollback history lines available above the viewport (`0` on alt screen).
+    pub scrollback_total: u64,
+    /// Monotonic counter incremented whenever `alt_screen` transitions (for Copy mode auto-exit).
+    pub screen_epoch: u64,
+    /// Per-row selected `(start_x, end_x)` inclusive column range in viewport coordinates.
+    pub selection_rows: Vec<Option<(u16, u16)>>,
+    /// Active local `ghostty_vt::search::Search` total matches and current match index.
+    pub search_total: usize,
+    pub search_index: Option<usize>,
 }
 
 /// Per-block `!Send` terminal stream state: snapshot decode, live VT feed, APC handling, and
@@ -121,7 +135,10 @@ pub struct TerminalStream {
     snapshot: SnapshotBuffer,
     parser: ApcParser,
     terminal: Option<Terminal>,
+    search: Option<Search>,
     held_since: Option<Instant>,
+    last_alt_screen: Option<bool>,
+    pub screen_epoch: u64,
     pub received_bytes: u64,
     pub exit_code: Option<i64>,
     pub last_resize_px: Option<(u32, u32)>,
@@ -133,7 +150,10 @@ impl TerminalStream {
             snapshot: SnapshotBuffer::default(),
             parser: ApcParser::new(nonce),
             terminal: None,
+            search: None,
             held_since: None,
+            last_alt_screen: None,
+            screen_epoch: 0,
             received_bytes: 0,
             exit_code: None,
             last_resize_px: None,
@@ -157,8 +177,230 @@ impl TerminalStream {
         let Some(terminal) = self.terminal.as_mut() else {
             return false;
         };
-        terminal.scroll_viewport(ghostty_vt::terminal::ScrollViewport::Delta(delta));
+        terminal.scroll_viewport(ScrollViewport::Delta(delta));
         true
+    }
+
+    pub fn scroll_top(&mut self) -> bool {
+        let Some(terminal) = self.terminal.as_mut() else {
+            return false;
+        };
+        terminal.scroll_viewport(ScrollViewport::Top);
+        true
+    }
+
+    pub fn scroll_bottom(&mut self) -> bool {
+        let Some(terminal) = self.terminal.as_mut() else {
+            return false;
+        };
+        terminal.scroll_viewport(ScrollViewport::Bottom);
+        true
+    }
+
+    /// Jump across OSC 133 semantic prompts (`delta < 0` older, `> 0` newer).
+    pub fn scroll_prompt(&mut self, delta: isize) -> bool {
+        let Some(terminal) = self.terminal.as_mut() else {
+            return false;
+        };
+        terminal.scroll_viewport(ScrollViewport::DeltaPrompt(delta));
+        true
+    }
+
+    /// Set the local terminal selection between two viewport `(x, y)` points.
+    pub fn set_viewport_selection(
+        &mut self,
+        start: (u16, u16),
+        end: (u16, u16),
+        rectangular: bool,
+    ) -> bool {
+        let Some(terminal) = self.terminal.as_ref() else {
+            return false;
+        };
+        let Ok(g1) = terminal.grid_ref(Point::Viewport(PointCoordinate {
+            x: start.0,
+            y: u32::from(start.1),
+        })) else {
+            return false;
+        };
+        let Ok(g2) = terminal.grid_ref(Point::Viewport(PointCoordinate {
+            x: end.0,
+            y: u32::from(end.1),
+        })) else {
+            return false;
+        };
+        let sel = Selection::new(g1, g2, rectangular);
+        terminal.set_selection(Some(&sel)).is_ok()
+    }
+
+    pub fn clear_selection(&mut self) -> bool {
+        let Some(terminal) = self.terminal.as_ref() else {
+            return false;
+        };
+        terminal.set_selection(None).is_ok()
+    }
+
+    /// Extract the currently selected text from the local terminal.
+    pub fn format_selection(&self) -> Option<String> {
+        let terminal = self.terminal.as_ref()?;
+        let bytes = terminal
+            .format_selection_alloc(SelectionFormatOptions::new())
+            .ok()??;
+        Some(String::from_utf8_lossy(bytes.as_ref()).into_owned())
+    }
+
+    /// Extract plain trimmed text for a single viewport row `y`.
+    pub fn format_viewport_line(&self, y: u16) -> Option<String> {
+        let terminal = self.terminal.as_ref()?;
+        let cols = terminal.cols().ok()?.saturating_sub(1);
+        let g1 = terminal
+            .grid_ref(Point::Viewport(PointCoordinate { x: 0, y: u32::from(y) }))
+            .ok()?;
+        let g2 = terminal
+            .grid_ref(Point::Viewport(PointCoordinate {
+                x: cols,
+                y: u32::from(y),
+            }))
+            .ok()?;
+        let sel = Selection::new(g1, g2, false);
+        let mut fmt = Formatter::new(
+            terminal,
+            FormatterOptions::new()
+                .with_format(VtFormat::Plain)
+                .with_trim(true)
+                .with_unwrap(false)
+                .with_selection(&sel),
+        )
+        .ok()?;
+        let bytes = fmt.format_alloc().ok()?;
+        Some(String::from_utf8_lossy(bytes.as_ref()).into_owned())
+    }
+
+    /// Extract plain trimmed text of the visible viewport (fallback when server lacks `area` API 37).
+    pub fn format_viewport_screen(&self) -> Option<String> {
+        let terminal = self.terminal.as_ref()?;
+        let cols = terminal.cols().ok()?.saturating_sub(1);
+        let rows = terminal.rows().ok()?.saturating_sub(1);
+        let g1 = terminal
+            .grid_ref(Point::Viewport(PointCoordinate { x: 0, y: 0 }))
+            .ok()?;
+        let g2 = terminal
+            .grid_ref(Point::Viewport(PointCoordinate {
+                x: cols,
+                y: u32::from(rows),
+            }))
+            .ok()?;
+        let sel = Selection::new(g1, g2, false);
+        let mut fmt = Formatter::new(
+            terminal,
+            FormatterOptions::new()
+                .with_format(VtFormat::Plain)
+                .with_trim(true)
+                .with_unwrap(true)
+                .with_selection(&sel),
+        )
+        .ok()?;
+        let bytes = fmt.format_alloc().ok()?;
+        Some(String::from_utf8_lossy(bytes.as_ref()).into_owned())
+    }
+
+    /// Extract plain trimmed text of the full screen + scrollback from the local VT buffer.
+    pub fn format_all_local(&self) -> Option<String> {
+        let terminal = self.terminal.as_ref()?;
+        let mut fmt = Formatter::new(
+            terminal,
+            FormatterOptions::new()
+                .with_format(VtFormat::Plain)
+                .with_trim(true)
+                .with_unwrap(true),
+        )
+        .ok()?;
+        let bytes = fmt.format_alloc().ok()?;
+        Some(String::from_utf8_lossy(bytes.as_ref()).into_owned())
+    }
+
+    /// Set or clear a local `ghostty_vt::search::Search` needle and jump to the first match.
+    pub fn search_set(&mut self, needle: Option<&str>, backward: bool) -> (usize, Option<usize>) {
+        let Some(terminal) = self.terminal.as_ref() else {
+            self.search = None;
+            return (0, None);
+        };
+        let cleaned = needle.filter(|s| !s.is_empty());
+        if cleaned.is_none() {
+            self.search = None;
+            let _ = terminal.set_selection(None);
+            return (0, None);
+        }
+        if self.search.is_none() {
+            match Search::new(terminal) {
+                Ok(mut s) => {
+                    let _ = s.set_select_scroll(Some(SearchScroll::IfNeeded));
+                    self.search = Some(s);
+                }
+                Err(_) => return (0, None),
+            }
+        }
+        let Some(search) = self.search.as_mut() else {
+            return (0, None);
+        };
+        if search.set_needle(terminal, cleaned).is_err() || search.run(terminal).is_err() {
+            return (0, None);
+        }
+        // In ghostty-vt, `select_next` moves toward older matches (upward) and `select_prev`
+        // moves toward newer matches (downward).
+        let _ = if backward {
+            search.select_next(terminal)
+        } else {
+            search.select_prev(terminal)
+        };
+        if let Ok(Some(sel)) = search.selected_match(terminal) {
+            let _ = terminal.set_selection(Some(&sel));
+        } else {
+            let _ = terminal.set_selection(None);
+        }
+        self.search_stats()
+    }
+
+    /// Step the active `ghostty_vt::search::Search` to the next (`older = true`) or previous match.
+    pub fn search_step(&mut self, older: bool) -> (usize, Option<usize>) {
+        let (Some(terminal), Some(search)) = (self.terminal.as_ref(), self.search.as_mut()) else {
+            return (0, None);
+        };
+        let _ = search.run(terminal);
+        let _ = if older {
+            search.select_next(terminal)
+        } else {
+            search.select_prev(terminal)
+        };
+        if let Ok(Some(sel)) = search.selected_match(terminal) {
+            let _ = terminal.set_selection(Some(&sel));
+        }
+        self.search_stats()
+    }
+
+    pub fn search_stats(&self) -> (usize, Option<usize>) {
+        let Some(search) = self.search.as_ref() else {
+            return (0, None);
+        };
+        let total = search.total_matches().unwrap_or(0);
+        let idx = search.selected_index().ok().flatten();
+        (total, idx)
+    }
+
+    /// Update `screen_epoch` whenever the terminal transitions between primary and alternate screens.
+    pub fn sync_screen_epoch(&mut self) {
+        let Some(terminal) = self.terminal.as_ref() else {
+            return;
+        };
+        if let Ok(screen) = terminal.active_screen() {
+            let is_alt = screen == Screen::Alternate;
+            if let Some(prev) = self.last_alt_screen
+                && prev != is_alt
+            {
+                self.screen_epoch = self.screen_epoch.saturating_add(1);
+                self.search = None;
+            }
+            self.last_alt_screen = Some(is_alt);
+        }
     }
 
     /// Returns `true` if the pane is currently holding output inside DEC mode 2026 (`SYNC_OUTPUT`)
@@ -192,6 +434,11 @@ impl TerminalStream {
             terminal.set_size_reports(false);
             configure_kitty_limits(&mut terminal)?;
             drop(terminal.events());
+            self.search = None;
+            self.last_alt_screen = terminal
+                .active_screen()
+                .ok()
+                .map(|s| s == Screen::Alternate);
             self.terminal = Some(terminal);
             tail = rest;
             &tail[..]
@@ -204,7 +451,7 @@ impl TerminalStream {
         let exit_code = &mut self.exit_code;
         let last_resize_px = &mut self.last_resize_px;
 
-        parser.feed_with(live_bytes, |chunk| {
+        let res = parser.feed_with(live_bytes, |chunk| {
             let value = match chunk {
                 Chunk::Output(output) => {
                     for part in output.chunks(4096) {
@@ -216,7 +463,9 @@ impl TerminalStream {
                 Chunk::Metadata(v) => v,
             };
             apply_apc_metadata(terminal, &value, exit_code, last_resize_px)
-        })
+        });
+        self.sync_screen_epoch();
+        res
     }
 }
 
@@ -347,8 +596,10 @@ impl FrameExtractor {
         });
 
         let mut out_rows = Vec::with_capacity(usize::from(row_count));
+        let mut selection_rows = Vec::with_capacity(usize::from(row_count));
         let mut rows = self.rows.update(&snapshot)?;
         while let Some(row) = rows.next() {
+            selection_rows.push(row.selection()?.map(|s| (s.start_x, s.end_x)));
             let mut cells = self.cells.update(row)?;
             let mut line = Vec::with_capacity(usize::from(cols));
             while let Some(cell) = cells.next() {
@@ -401,6 +652,18 @@ impl FrameExtractor {
         let mouse_tracking = terminal.is_mouse_tracking()?;
         let alt_screen = terminal.active_screen()? == Screen::Alternate;
         let alternate_scroll = terminal.mode(Mode::ALT_SCROLL)?;
+        let (scrollback_offset, scrollback_total) = if alt_screen {
+            (0, 0)
+        } else {
+            match terminal.scrollbar() {
+                Ok(bar) if bar.total > bar.len => (
+                    bar.total.saturating_sub(bar.offset.saturating_add(bar.len)),
+                    bar.total.saturating_sub(bar.len),
+                ),
+                _ => (0, 0),
+            }
+        };
+        let (search_total, search_index) = stream.search_stats();
         snapshot.clean()?;
 
         Ok(Some(Frame {
@@ -418,6 +681,12 @@ impl FrameExtractor {
             alt_screen,
             alternate_scroll,
             exit_code: stream.exit_code,
+            scrollback_offset,
+            scrollback_total,
+            screen_epoch: stream.screen_epoch,
+            selection_rows,
+            search_total,
+            search_index,
         }))
     }
 }
@@ -482,5 +751,41 @@ mod tests {
         assert_eq!(frame.cols, 40);
         assert_eq!(frame.rows, 12);
         assert_eq!(stream.last_resize_px, Some((9, 18)));
+    }
+
+    #[test]
+    fn selection_search_scrollback_and_alt_screen_epoch() {
+        let mut out = Vec::new();
+        for i in 0..10 {
+            out.extend_from_slice(format!("line {i} needle\r\n").as_bytes());
+        }
+        let mut stream = make_stream_with_output(20, 4, &out);
+        let mut extractor = FrameExtractor::new().unwrap();
+
+        // Scroll up and confirm scrollback_offset > 0.
+        assert!(stream.scroll_viewport(-3));
+        let f = extractor.extract(&stream).unwrap().unwrap();
+        assert!(f.scrollback_offset > 0);
+        assert!(f.scrollback_total > 0);
+
+        // Selection formatting & row highlight.
+        assert!(stream.set_viewport_selection((0, 0), (5, 0), false));
+        let sel_text = stream.format_selection().unwrap();
+        assert!(sel_text.starts_with("line "));
+        let f_sel = extractor.extract(&stream).unwrap().unwrap();
+        assert!(f_sel.selection_rows[0].is_some());
+
+        // Search finds matches across scrollback.
+        let (total, idx) = stream.search_set(Some("needle"), true);
+        assert!(total >= 10);
+        assert!(idx.is_some());
+        let (total2, idx2) = stream.search_step(true);
+        assert_eq!(total2, total);
+        assert_ne!(idx2, idx);
+
+        // Switching to alt screen increments screen_epoch.
+        let epoch0 = stream.screen_epoch;
+        stream.feed(b"\x1b[?1049h").unwrap();
+        assert_eq!(stream.screen_epoch, epoch0 + 1);
     }
 }
