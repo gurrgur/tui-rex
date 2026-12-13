@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rexrs::api::{
     Direction as SplitDirection, Layout, Side,
-    session::{Create, CreateInitialWindow, Destroy},
+    session::{Attach, Create, CreateInitialWindow, Destroy},
 };
 use rtui::{
     input::keys::key_event_to_rex_payload,
@@ -38,10 +38,17 @@ async fn live_rex_vertical_slice_roundtrip() {
     create.initial_windows = vec![CreateInitialWindow::new().layout(Layout::shell())];
     let created = admin.call(create).await.expect("create temp rex session");
     let session_id = created.session_id;
+    admin
+        .call(Attach::new(&session_id))
+        .await
+        .expect("attach admin for cleanup");
 
     let result = run_roundtrip(&endpoint, &session_id).await;
 
-    let _ = admin.call(Destroy::new(&session_id)).await;
+    admin
+        .call(Destroy::new(&session_id))
+        .await
+        .expect("destroy temp rex session");
     let _ = admin.close().await;
 
     result.unwrap();
@@ -174,10 +181,17 @@ async fn live_rex_multipane_split_zoom_and_tabs() {
     create.initial_windows = vec![CreateInitialWindow::new().layout(Layout::shell())];
     let created = admin.call(create).await.expect("create m2 test session");
     let session_id = created.session_id;
+    admin
+        .call(Attach::new(&session_id))
+        .await
+        .expect("attach admin for cleanup");
 
     let res = run_m2_flow(&endpoint, &session_id).await;
 
-    let _ = admin.call(Destroy::new(&session_id)).await;
+    admin
+        .call(Destroy::new(&session_id))
+        .await
+        .expect("destroy m2 test session");
     let _ = admin.close().await;
     res.unwrap();
 }
@@ -363,10 +377,17 @@ async fn live_rex_osc7501_activity_rollup_and_attention_jump() {
     ];
     let created = admin.call(create).await.expect("create m3 test session");
     let session_id = created.session_id;
+    admin
+        .call(Attach::new(&session_id))
+        .await
+        .expect("attach admin for cleanup");
 
     let res = run_m3_flow(&endpoint, &session_id).await;
 
-    let _ = admin.call(Destroy::new(&session_id)).await;
+    admin
+        .call(Destroy::new(&session_id))
+        .await
+        .expect("destroy m3 test session");
     let _ = admin.close().await;
     res.unwrap();
 }
@@ -409,17 +430,14 @@ async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
     // Emit OSC 7501 blocked(permission) + OSC 9;4 progress=70 in the current tab, then switch to
     // the OTHER tab so this tab sits in the background!
     // Keep the command running with `sleep 5` so fish's next OSC 133 prompt doesn't immediately
-    // auto-clear the OSC 7501 report (`reason: "prompt"`).
-    let cmd = "printf '\\033]7501;state=blocked:kind=permission:app=claude\\007\\033]9;4;1;70\\007'; sleep 5\n";
-    for ch in cmd.chars() {
-        let ev = if ch == '\n' {
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
-        } else {
-            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)
-        };
-        let payload = key_event_to_rex_payload(&ev, false).unwrap();
-        host.send(HostCommand::Key(payload));
-    }
+    // auto-clear the OSC 7501 report (`reason: "prompt"`). Use Paste + Enter (80+ chars would
+    // exceed single-burst MAX_IN_FLIGHT=64 keystrokes).
+    let cmd = "printf '\\033]7501;state=blocked:kind=permission:app=claude\\007\\033]9;4;1;70\\007'; sleep 5";
+    host.send(HostCommand::Paste(cmd.to_owned()));
+    let enter =
+        key_event_to_rex_payload(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false)
+            .unwrap();
+    host.send(HostCommand::Key(enter));
 
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut saw_blocked = false;
