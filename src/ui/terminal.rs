@@ -37,10 +37,11 @@ pub struct OuterCursor {
 }
 
 /// The one "active" look shared by the active session row, active tab and focused pane header:
-/// the terminal theme's blue with bold white text.
+/// bold white on a deep steel blue. xterm-256 colour 24 (#005f87) is fixed across themes (unlike
+/// the theme's `Blue`, which is often bright) and keeps white text at ~6.9:1 contrast.
 pub const ACTIVE_STYLE: Style = Style::new()
-    .fg(Color::White)
-    .bg(Color::Blue)
+    .fg(Color::Indexed(231))
+    .bg(Color::Indexed(24))
     .add_modifier(Modifier::BOLD);
 
 #[derive(Clone, Debug)]

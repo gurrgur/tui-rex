@@ -310,7 +310,7 @@ If any of these calls is rejected (conflict or not found), the result is a notic
   - `+` → new tab.
   - The `PREFIX` and `NAV` chips are removed. `RESIZE`, `COPY`, `ZOOM` and the health chips stay.
 - **Status bar:** location on the left, hover hint or notice in the middle, clickable `⌘ Commands` on the right (the only palette button).
-- **Active look:** the active session row, active tab and focused pane header share one style (`ACTIVE_STYLE`: bold white on the theme's blue).
+- **Active look:** the active session row, active tab and focused pane header share one style (`ACTIVE_STYLE`: bold white on xterm-256 colour 24, #005f87).
 - **Implementation:** `PaneSlot.zoom_btn`/`close_btn` become `buttons: Vec<(Rect, HeaderButton)>` plus `title: Rect`. The sidebar and tab-bar buttons follow the `new_tab_btn` pattern, and a `hover` field drives highlights and hints.
 
 ## 7. Implementation Plan
