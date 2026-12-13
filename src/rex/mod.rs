@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod host;
 pub mod input_queue;
 pub mod state;
