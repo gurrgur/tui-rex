@@ -1,6 +1,7 @@
 use crate::config::PrefixKey;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputMode {
@@ -25,6 +26,9 @@ pub struct InputRouter {
     prefix: PrefixKey,
     mode: InputMode,
     kitty_enhanced: bool,
+    /// Keys whose press was forwarded to the pane; prevents leaking Release events for keys
+    /// consumed by Prefix mode or `NoServer` overlays.
+    forwarded_presses: HashSet<KeyCode>,
 }
 
 impl InputRouter {
@@ -33,6 +37,7 @@ impl InputRouter {
             prefix,
             mode: InputMode::Terminal,
             kitty_enhanced,
+            forwarded_presses: HashSet::new(),
         }
     }
 
@@ -41,12 +46,19 @@ impl InputRouter {
     }
 
     pub fn handle_key(&mut self, event: KeyEvent, in_no_server: bool) -> InputAction {
-        // Only forward Release events when the outer terminal actually negotiated Kitty protocol.
-        if event.kind == KeyEventKind::Release && !self.kitty_enhanced {
-            return InputAction::None;
+        // Only forward Release events when outer Kitty enhancement is active AND the matching
+        // press was actually forwarded to the pane.
+        if event.kind == KeyEventKind::Release {
+            if !self.kitty_enhanced || !self.forwarded_presses.remove(&event.code) {
+                return InputAction::None;
+            }
+            return match key_event_to_rex_payload(&event, self.kitty_enhanced) {
+                Some(payload) => InputAction::SendKey(payload),
+                None => InputAction::None,
+            };
         }
 
-        if in_no_server && event.kind != KeyEventKind::Release {
+        if in_no_server {
             match event.code {
                 KeyCode::Char('r') | KeyCode::Char('R') => return InputAction::Retry,
                 KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
@@ -58,24 +70,31 @@ impl InputRouter {
 
         match self.mode {
             InputMode::Terminal => {
-                if event.kind != KeyEventKind::Release && self.is_prefix(&event) {
+                if self.is_prefix(&event) {
                     self.mode = InputMode::Prefix;
                     return InputAction::ModeChanged(self.mode);
                 }
                 match key_event_to_rex_payload(&event, self.kitty_enhanced) {
-                    Some(payload) => InputAction::SendKey(payload),
+                    Some(payload) => {
+                        if self.kitty_enhanced && event.kind == KeyEventKind::Press {
+                            self.forwarded_presses.insert(event.code);
+                        }
+                        InputAction::SendKey(payload)
+                    }
                     None => InputAction::None,
                 }
             }
             InputMode::Prefix => {
-                if event.kind == KeyEventKind::Release {
-                    return InputAction::None;
-                }
                 self.mode = InputMode::Terminal;
                 if self.is_prefix(&event) {
                     // Double-prefix forwards literal prefix chord to the pane.
                     return match key_event_to_rex_payload(&event, self.kitty_enhanced) {
-                        Some(payload) => InputAction::SendKey(payload),
+                        Some(payload) => {
+                            if self.kitty_enhanced && event.kind == KeyEventKind::Press {
+                                self.forwarded_presses.insert(event.code);
+                            }
+                            InputAction::SendKey(payload)
+                        }
                         None => InputAction::ModeChanged(self.mode),
                     };
                 }
@@ -330,6 +349,31 @@ mod tests {
         assert!(key_event_to_rex_payload(&ev, false).is_none());
         let p = key_event_to_rex_payload(&ev, true).unwrap();
         assert_eq!(p["action"], "release");
+    }
+
+    #[test]
+    fn prefix_consumed_key_release_does_not_leak() {
+        let mut router = InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), true);
+        assert_eq!(
+            router.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), false),
+            InputAction::ModeChanged(InputMode::Prefix)
+        );
+        // Unbound key `k` consumed in Prefix mode, then its Release arrives in Terminal mode.
+        assert_eq!(
+            router.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), false),
+            InputAction::ModeChanged(InputMode::Terminal)
+        );
+        assert_eq!(
+            router.handle_key(
+                KeyEvent::new_with_kind(
+                    KeyCode::Char('k'),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Release,
+                ),
+                false
+            ),
+            InputAction::None
+        );
     }
 
     #[test]

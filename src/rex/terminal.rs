@@ -82,6 +82,7 @@ pub enum CellWidthKind {
 pub struct Cell {
     pub text: String,
     pub wide: CellWidthKind,
+    pub explicit_fg: bool,
     pub explicit_bg: bool,
     pub fg: u32,
     pub bg: u32,
@@ -106,6 +107,7 @@ pub struct Frame {
     pub fg: u32,
     pub bg: u32,
     pub bg_from_program: bool,
+    pub reverse_colors: bool,
     pub cursor: Option<CursorInfo>,
     pub mouse_tracking: bool,
     pub alt_screen: bool,
@@ -136,11 +138,6 @@ impl TerminalStream {
             exit_code: None,
             last_resize_px: None,
         }
-    }
-
-    /// Re-arm the parser for a resumed connection on the same terminal with a new nonce.
-    pub fn reset_for_resume(&mut self, nonce: u64) {
-        self.parser = ApcParser::new(nonce);
     }
 
     pub fn terminal(&self) -> Option<&Terminal> {
@@ -222,16 +219,21 @@ fn apply_apc_metadata(
 ) -> Result<()> {
     match value["type"].as_str() {
         Some("resize") => {
-            let cols = value["cols"]
+            // Skip malformed resize metadata instead of killing the terminal stream.
+            let Some(cols) = value["cols"]
                 .as_u64()
                 .filter(|v| (1..=65535).contains(v))
-                .ok_or_else(|| anyhow::anyhow!("invalid resize cols in APC"))?
-                as u16;
-            let rows = value["rows"]
+                .map(|v| v as u16)
+            else {
+                return Ok(());
+            };
+            let Some(rows) = value["rows"]
                 .as_u64()
                 .filter(|v| (1..=65535).contains(v))
-                .ok_or_else(|| anyhow::anyhow!("invalid resize rows in APC"))?
-                as u16;
+                .map(|v| v as u16)
+            else {
+                return Ok(());
+            };
             let cw = value["cell_width_px"].as_u64().unwrap_or(0) as u32;
             let ch = value["cell_height_px"].as_u64().unwrap_or(0) as u32;
             if cw > 0 && ch > 0 {
@@ -344,7 +346,8 @@ impl FrameExtractor {
                 let mut text = String::new();
                 cell.graphemes_utf8(&mut text)?;
                 let style: Style = cell.style()?;
-                let mut fg = cell.fg_color()?.map(rgb_u32).unwrap_or(base_fg);
+                let explicit_fg = cell.fg_color()?;
+                let mut fg = explicit_fg.map(rgb_u32).unwrap_or(base_fg);
                 let explicit_bg = cell.bg_color()?;
                 let mut bg = explicit_bg.map(rgb_u32).unwrap_or(base_bg);
                 if style.inverse {
@@ -368,6 +371,7 @@ impl FrameExtractor {
                 line.push(Cell {
                     text,
                     wide,
+                    explicit_fg: explicit_fg.is_some() || style.inverse,
                     explicit_bg: explicit_bg.is_some() || style.inverse,
                     fg,
                     bg,
@@ -399,6 +403,7 @@ impl FrameExtractor {
             fg: base_fg,
             bg: base_bg,
             bg_from_program,
+            reverse_colors,
             cursor: cursor_info,
             mouse_tracking,
             alt_screen,

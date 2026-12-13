@@ -18,10 +18,12 @@ const SNAPSHOT_TAG_FINISH: u16 = 6;
 pub struct HandshakeRejected(pub u8);
 
 impl HandshakeRejected {
-    /// Whether retrying with a fresh `data.connect` ticket can recover (e.g., expired resume token
-    /// or expired ticket) versus a fatal mismatch (wrong user `0x01`, wrong subprotocol `0x07`).
+    /// Whether retrying once with a fresh `data.connect` ticket can recover.
+    ///
+    /// On Rex servers, `0x01` means unknown/used/expired/revoked ticket (retryable with a fresh
+    /// ticket), whereas `0x07` is a subprotocol mismatch (fatal).
     pub fn can_retry_with_fresh_ticket(self) -> bool {
-        !matches!(self.0, 0x01 | 0x07)
+        self.0 != 0x07
     }
 }
 
@@ -342,11 +344,11 @@ mod tests {
 
         let err = parse_welcome(&[0x82, 0x01]).unwrap_err();
         let rej = err.downcast_ref::<HandshakeRejected>().unwrap();
-        assert!(!rej.can_retry_with_fresh_ticket());
+        assert!(rej.can_retry_with_fresh_ticket());
 
-        let err2 = parse_welcome(&[0x82, 0x04]).unwrap_err();
+        let err2 = parse_welcome(&[0x82, 0x07]).unwrap_err();
         let rej2 = err2.downcast_ref::<HandshakeRejected>().unwrap();
-        assert!(rej2.can_retry_with_fresh_ticket());
+        assert!(!rej2.can_retry_with_fresh_ticket());
     }
 
     #[test]

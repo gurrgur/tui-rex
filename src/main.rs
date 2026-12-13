@@ -11,7 +11,7 @@ use rtui::{
     },
     ui::thread::{RenderThread, TerminalGuard, query_cell_px, restore_outer_terminal},
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 #[derive(Debug, Parser)]
 #[command(name = "rtui", version, about = "Herdr-like TUI client for Rex")]
@@ -74,9 +74,11 @@ fn main() -> Result<()> {
         prefix,
     ));
 
+    // Stop rendering and restore the outer terminal BEFORE joining the host thread so a slow or
+    // hung Rex server can never leave the user's shell stuck in raw mode / alt screen.
     render.shutdown();
-    host.shutdown();
     drop(guard);
+    host.shutdown_with_timeout(Duration::from_secs(1));
     res
 }
 
@@ -86,7 +88,6 @@ async fn run_input_loop(
     mailbox: rtui::ui::thread::RenderMailbox,
     prefix: rtui::config::PrefixKey,
 ) -> Result<()> {
-    // Send initial terminal viewport size (minus 1 status row).
     if let Ok((cols, rows)) = crossterm::terminal::size() {
         host.send(HostCommand::ViewportResized {
             cols,
@@ -103,6 +104,8 @@ async fn run_input_loop(
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     #[cfg(unix)]
     let mut sigtstp = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(
         libc::SIGTSTP,
@@ -132,20 +135,20 @@ async fn run_input_loop(
             }
             _ = sigint.recv() => break,
             _ = sigterm.recv() => break,
+            _ = sighup.recv() => break,
             _ = sigtstp.recv() => {
-                mailbox.set_paused(true);
+                // Wait until any in-flight BSU..ESU frame completes before restoring stdout.
+                mailbox.pause_and_wait();
                 restore_outer_terminal();
+                // Raise uncatchable SIGSTOP instead of stomping tokio's SIGTSTP handler with
+                // SIG_DFL so subsequent ^Z / SIGTSTP cycles keep working cleanly.
                 unsafe {
-                    libc::signal(libc::SIGTSTP, libc::SIG_DFL);
-                    libc::raise(libc::SIGTSTP);
+                    libc::raise(libc::SIGSTOP);
                 }
             }
             _ = sigcont.recv() => {
                 let _ = guard.resume_after_sigcont();
-                sigtstp = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(
-                    libc::SIGTSTP,
-                ))?;
-                mailbox.set_paused(false);
+                mailbox.resume();
                 if let Ok((cols, rows)) = crossterm::terminal::size() {
                     host.send(HostCommand::ViewportResized {
                         cols,
@@ -223,6 +226,18 @@ fn handle_crossterm_event(
 }
 
 fn hostname_label() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if let Ok(s) = std::str::from_utf8(&buf[..len])
+                && !s.trim().is_empty()
+            {
+                return s.trim().to_owned();
+            }
+        }
+    }
     std::env::var("HOSTNAME")
         .ok()
         .filter(|s| !s.trim().is_empty())

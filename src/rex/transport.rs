@@ -16,7 +16,7 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
-pub const MIN_API_REVISION: u32 = 0;
+pub const MIN_API_REVISION: u32 = 8;
 pub const MAX_API_REVISION: u32 = 37;
 pub const CONTROL_PROTOCOL: &str = "rex.control.v1";
 
@@ -94,19 +94,21 @@ pub async fn ensure_local_server(endpoint: &str, autostart: bool) -> Result<()> 
             path.display()
         );
     }
-    let output = tokio::time::timeout(
+    let status = tokio::time::timeout(
         Duration::from_secs(10),
         tokio::process::Command::new("rex")
             .args(["server", "start"])
-            .output(),
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status(),
     )
     .await
     .context("timed out running `rex server start`")?
     .context("failed to spawn `rex server start` (is `rex` on PATH?)")?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("`rex server start` failed: {}", stderr.trim());
+    if !status.success() {
+        bail!("`rex server start` exited with status {status}");
     }
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);

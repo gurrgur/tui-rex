@@ -109,6 +109,11 @@ impl PrefixKey {
         if !ctrl && !alt {
             bail!("prefix key `{spec}` must include ctrl or alt");
         }
+        if ctrl && !alt && matches!(ch, 'i' | 'm' | '[') {
+            bail!(
+                "prefix key `{spec}` cannot be distinguished from Tab/Enter/Esc on legacy terminals"
+            );
+        }
         Ok(Self { ctrl, alt, ch })
     }
 }
@@ -217,5 +222,8 @@ mod tests {
         );
         assert!(PrefixKey::parse("b").is_err());
         assert!(PrefixKey::parse("ctrl+enter").is_err());
+        assert!(PrefixKey::parse("ctrl+i").is_err());
+        assert!(PrefixKey::parse("ctrl+m").is_err());
+        assert!(PrefixKey::parse("ctrl+[").is_err());
     }
 }

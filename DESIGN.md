@@ -56,7 +56,7 @@ Rex Server (1+ hosts)
       │                        subprotocol="rex.data.terminal.v1")
       ├── Handshake (8 s timeout):
       │    HELLO  0x01 || 16B ticket  (or RESUME 0x02 || 16B token || u64 LE offset)
-      │    → WELCOME 0x81 || 16B token || u32 LE retention_ms || u64 LE nonce
+      │    → WELCOME 0x81 || 16B token || 3B pad || u32 LE retention_ms || u64 LE nonce (32 B)
       │    → REJECT  0x82 || u8 reason
       ├── Initial state: thread-local Kitty decoder installed BEFORE first decode;
       │                  multi-frame GHOSTSNP\x01\x00 scanned to FINISH (tag 6, ≤256 MiB)
@@ -87,8 +87,8 @@ Rex Server (1+ hosts)
      - Control reconnect → mark host `STALE`, re-bootstrap, re-hydrate attached sessions, clear `STALE`.
 
 3. **Data handshake, `REJECT` handling, and active-window streaming (no LRU in v1):**
-   - Tickets are base64url-encoded 16-byte single-use tokens bounded by `expires_in_ms` (~60 s), user identity, and subprotocol. Handshakes enforce an 8 s timeout.
-   - `RESUME` is attempted only within `WELCOME.retention_ms` after a transport drop; an expired window or token-expired `REJECT` falls back once to a fresh `data.connect` ticket + snapshot rather than looping `RESUME`. Terminal/permission rejections (`0x01` user mismatch, `0x07` subprotocol mismatch, or post-handshake WebSocket close `1008` when a block lacks the `terminal` data ref) surface an inline pane error with manual Retry.
+   - Tickets are base64url-encoded 16-byte single-use tokens bounded by `expires_in_ms` (~60 s), user identity, and subprotocol. Handshakes enforce an 8 s timeout, and consumed tickets are never re-sent.
+   - `RESUME` is attempted only within `WELCOME.retention_ms` after a transport drop and verifies `resumed.nonce == previous.nonce` while preserving `ApcParser` state across the boundary. Any expired window, nonce mismatch, or retryable `REJECT` (including `0x01` unknown/used/expired/revoked ticket) falls back **once** to a fresh `data.connect` ticket + snapshot rather than looping. Subprotocol mismatch (`0x07`), post-handshake WebSocket close `1008` (block lacks `terminal` ref), or a failed retry surfaces an inline pane error with manual Retry.
    - `ApcParser` matches the per-channel `\x1b_rex1;<nonce>;` prefix (a framing discriminator against inner PTY output, not cryptographic authentication).
    - **Active-window streams only (v1):** Rex already retains terminal state on the server, and snapshots can be up to 256 MiB. To keep memory bounded and avoid background decode jank, `rtui` opens `rex.data.terminal.v1` streams only for visible terminal blocks in the active window. Switching tabs closes prior window streams and shows a lightweight `"Restoring..."` placeholder while the new window's snapshots decode off the render thread.
 
@@ -115,7 +115,7 @@ Rex Server (1+ hosts)
    - **Grapheme & wide-cell fidelity:** map `ghostty_vt` cells using `graphemes_utf8()`, `CellWide::{Narrow, Wide, SpacerTail, SpacerHead}`, and `ghostty_vt::unicode::grapheme_width` (mode 2027 aware, never `unicode-width`). Write each wide symbol once at its head cell, leave `SpacerTail`/`SpacerHead` blank, and never push pane output through `ratatui`'s `set_stringn`.
    - **Sanitization (security boundary):** before emitting outer OSC 9/777 notifications or drawing server-supplied labels/titles/paths in chrome, strip all C0/C1 control bytes (`\x07`, `\x1b`, `\x9c`), remove bidi override codepoints, cap length, and truncate with `grapheme_width`.
    - **Theming & color degradation:** `rtui` themes its own chrome locally, maps default terminal background to `Color::Reset` (or configured card fill), and respects each block's `theme` APC. `com.superlogical.terminal.set_theme` (which replaces a block's default colors once owned) stays off by default for consistent local theming (`[ui] push_theme_to_server = false`). Detect truecolor (`COLORTERM=truecolor|24bit` / terminfo `Tc`) and quantize RGB to the 256-color cube otherwise.
-   - **Mandatory `rex.ui` prompt handling (API ≥ 17):** handle `client_prompt_requested` (`call_id`, `kind: input|pick`, `timeout_ms`) and `client_prompt_ended` from Phase 1. Until interactive prompt dialogs land, immediately reply via `client.reply` with `{ "cancelled": true }`; once interactive dialogs land, show the `Prompt` chip, support re-offers with rejection messages, and clear the chip on `client_prompt_ended`.
+   - **Mandatory `rex.ui` prompt handling (API ≥ 17):** handle `client_prompt_requested` (`call_id`, `kind: input|pick`, `timeout_ms`) and `client_prompt_ended` from Phase 1. Until interactive prompt dialogs land, immediately reply via `client.reply` with `error: { code: "not_supported", message: "..." }` (never `{ "cancelled": true }`, which would cancel the prompt on the user's other Rex devices); once interactive dialogs land, show the `Prompt` chip, support re-offers with rejection messages, and clear the chip on `client_prompt_ended`.
 
 ---
 

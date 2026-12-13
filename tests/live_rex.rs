@@ -87,8 +87,9 @@ async fn run_roundtrip(endpoint: &str, session_id: &str) -> Result<(), String> {
         cell_px: None,
     });
 
-    // Type a unique marker command via logical `client.key`.
-    for ch in "echo RTUI_M1_PASS".chars() {
+    // Type a shell-agnostic printf so `RTUI_42` only appears after Enter executes it
+    // (works in sh/bash/zsh/fish; echoed input alone never contains `RTUI_42`).
+    for ch in "printf '%s_%s\\n' RTUI 42".chars() {
         let ev = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
         let payload = key_event_to_rex_payload(&ev, false).unwrap();
         host.send(HostCommand::Key(payload));
@@ -102,7 +103,7 @@ async fn run_roundtrip(endpoint: &str, session_id: &str) -> Result<(), String> {
     let out_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < out_deadline {
         let snap = host.latest();
-        if let Some(frame) = snap.frame.as_ref() {
+        if let Some(frame) = snap.frame.as_deref() {
             if frame.cols == 66 && frame.rows == 18 {
                 saw_resize = true;
             }
@@ -112,7 +113,7 @@ async fn run_roundtrip(endpoint: &str, session_id: &str) -> Result<(), String> {
                 .map(|row| row.iter().map(|c| c.text.as_str()).collect::<String>())
                 .collect::<Vec<_>>()
                 .join("\n");
-            if text.contains("RTUI_M1_PASS") {
+            if text.contains("RTUI_42") {
                 saw_output = true;
             }
             if saw_output && saw_resize {
@@ -126,8 +127,19 @@ async fn run_roundtrip(endpoint: &str, session_id: &str) -> Result<(), String> {
     host.shutdown();
 
     if !saw_output {
+        let screen = final_snap
+            .frame
+            .as_deref()
+            .map(|f| {
+                f.cells
+                    .iter()
+                    .map(|r| r.iter().map(|c| c.text.as_str()).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .unwrap_or_default();
         return Err(format!(
-            "expected RTUI_M1_PASS in rendered Frame (status={:?}, stream_error={:?})",
+            "expected RTUI_42 (evaluated shell output) in rendered Frame (status={:?}, stream_error={:?})\nscreen:\n{screen}",
             final_snap.status, final_snap.stream_error
         ));
     }

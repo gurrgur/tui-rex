@@ -167,6 +167,43 @@ impl HostState {
         }
     }
 
+    pub fn remove_session(&mut self, session_id: &str) {
+        self.sessions.retain(|s| s.session_id != session_id);
+        self.views.remove(session_id);
+        self.attached_sessions.remove(session_id);
+        if self.active_session_id.as_deref() == Some(session_id) {
+            self.active_session_id = None;
+            self.active_window_id = None;
+            self.active_block_id = None;
+        }
+        self.reconcile_selection();
+    }
+
+    pub fn active_session_is_empty(&self) -> bool {
+        let Some(sid) = self.active_session_id.as_deref() else {
+            return false;
+        };
+        self.views
+            .get(sid)
+            .is_some_and(|view| view.windows.is_empty())
+    }
+
+    pub fn active_session_label(&self) -> Option<String> {
+        let sid = self.active_session_id.as_deref()?;
+        self.views
+            .get(sid)
+            .and_then(|v| v.label.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .find(|s| s.session_id == sid)
+                    .map(|s| s.label.clone())
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| Some(short_id(sid)))
+    }
+
     /// Ensure local active session/window/block points to an existing entity if possible.
     pub fn reconcile_selection(&mut self) {
         let session_valid = self
@@ -179,7 +216,11 @@ impl HostState {
                 .iter()
                 .find(|s| self.views.contains_key(&s.session_id))
                 .map(|s| s.session_id.clone())
-                .or_else(|| self.views.keys().next().cloned());
+                .or_else(|| {
+                    let mut ids: Vec<&String> = self.views.keys().collect();
+                    ids.sort();
+                    ids.first().copied().cloned()
+                });
             self.active_window_id = None;
             self.active_block_id = None;
         }

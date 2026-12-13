@@ -5,12 +5,13 @@ use crate::{
 };
 use anyhow::Result;
 use crossterm::{
-    cursor::SetCursorStyle,
+    cursor::{SetCursorStyle, Show},
     event::{
         DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
         PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
+    style::{Attribute, SetAttribute},
     terminal::{
         EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
         supports_keyboard_enhancement,
@@ -20,7 +21,7 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 use std::{
     io::{self, Write},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -31,6 +32,11 @@ const ESU: &[u8] = b"\x1b[?2026l";
 
 static KITTY_PUSHED: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static STDOUT_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn stdout_lock() -> &'static Mutex<()> {
+    STDOUT_GUARD.get_or_init(|| Mutex::new(()))
+}
 
 /// Query outer terminal cell pixel size via `TIOCGWINSZ`, returning `None` if pixel dimensions
 /// are unavailable or zero (common under SSH/tmux/screen).
@@ -55,7 +61,9 @@ pub fn query_cell_px() -> Option<(u16, u16)> {
 }
 
 /// Global idempotent restore usable from the panic hook, `SIGTSTP`, and normal teardown.
+/// Acquires the shared stdout lock so it never interleaves with an in-flight BSU..ESU frame.
 pub fn restore_outer_terminal() {
+    let _io_guard = stdout_lock().lock().unwrap_or_else(|e| e.into_inner());
     if !TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
         return;
     }
@@ -66,7 +74,9 @@ pub fn restore_outer_terminal() {
     }
     let _ = execute!(
         out,
+        SetAttribute(Attribute::Reset),
         SetCursorStyle::DefaultUserShape,
+        Show,
         DisableBracketedPaste,
         LeaveAlternateScreen
     );
@@ -74,9 +84,10 @@ pub fn restore_outer_terminal() {
     let _ = out.flush();
 }
 
-/// RAII guard for outer terminal modes. Installs a panic hook that restores the terminal *before*
-/// printing the panic payload so backtraces never vanish inside the alternate screen.
+/// RAII guard for outer terminal modes. Probes Kitty enhancement support ONCE at startup and
+/// caches it so `SIGCONT` never races `EventStream` for crossterm's stdin reader lock.
 pub struct TerminalGuard {
+    kitty_supported: bool,
     kitty_enhanced: bool,
 }
 
@@ -89,17 +100,32 @@ impl TerminalGuard {
             prev(info);
         }));
 
-        let kitty_enhanced = enter_outer_modes()?;
-        Ok(Self { kitty_enhanced })
+        // Probe once before EventStream starts reading stdin.
+        let kitty_supported = {
+            enable_raw_mode()?;
+            let supported = supports_keyboard_enhancement().unwrap_or(false);
+            let _ = disable_raw_mode();
+            supported
+        };
+
+        let kitty_enhanced = enter_outer_modes(kitty_supported)?;
+        Ok(Self {
+            kitty_supported,
+            kitty_enhanced,
+        })
     }
 
     pub fn kitty_enhanced(&self) -> bool {
         self.kitty_enhanced
     }
 
-    /// Re-enter outer terminal modes after `SIGCONT`.
+    /// Re-enter outer terminal modes after `SIGCONT`. No-op if `TERMINAL_ACTIVE` is already true
+    /// (prevents stacking Kitty enhancement flags on an external `SIGSTOP` → `SIGCONT`).
     pub fn resume_after_sigcont(&mut self) -> Result<()> {
-        self.kitty_enhanced = enter_outer_modes()?;
+        if TERMINAL_ACTIVE.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.kitty_enhanced = enter_outer_modes(self.kitty_supported)?;
         Ok(())
     }
 }
@@ -110,17 +136,19 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn enter_outer_modes() -> Result<bool> {
+fn enter_outer_modes(kitty_supported: bool) -> Result<bool> {
+    let _io_guard = stdout_lock().lock().unwrap_or_else(|e| e.into_inner());
     enable_raw_mode()?;
     let mut out = io::stdout();
     execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
     TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
 
-    let enhanced = supports_keyboard_enhancement().unwrap_or(false);
-    if enhanced {
+    if kitty_supported {
+        // Use DISAMBIGUATE | REPORT_EVENT_TYPES | REPORT_ALTERNATE_KEYS (never REPORT_ALL without
+        // alternate keys, which breaks Shift+letter / Shift+symbol text reporting on Kitty/Ghostty).
         let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
             | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-            | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
+            | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS;
         if execute!(out, PushKeyboardEnhancementFlags(flags)).is_ok() {
             KITTY_PUSHED.store(true, Ordering::SeqCst);
             return Ok(true);
@@ -130,13 +158,13 @@ fn enter_outer_modes() -> Result<bool> {
 }
 
 /// Latest-wins mailbox connecting the host/input threads to the dedicated Render OS thread.
-/// If stdout blocks (e.g., over slow SSH), intermediate updates overwrite in O(1) so WebSocket
-/// ingestion is never backpressured.
+/// Supports a synchronous pause handshake so `SIGTSTP` never races an in-flight BSU..ESU flush.
 struct MailboxInner {
     snapshot: HostSnapshot,
     mode: InputMode,
     force_clear: bool,
     paused: bool,
+    rendering: bool,
     dirty: bool,
     shutdown: bool,
 }
@@ -155,6 +183,7 @@ impl RenderMailbox {
                     mode: InputMode::Terminal,
                     force_clear: false,
                     paused: false,
+                    rendering: false,
                     dirty: true,
                     shutdown: false,
                 }),
@@ -165,46 +194,56 @@ impl RenderMailbox {
 
     pub fn push_snapshot(&self, snapshot: HostSnapshot) {
         let (lock, cv) = &*self.inner;
-        let mut guard = lock.lock().expect("render mailbox poisoned");
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.snapshot = snapshot;
         guard.dirty = true;
-        cv.notify_one();
+        cv.notify_all();
     }
 
     pub fn set_mode(&self, mode: InputMode) {
         let (lock, cv) = &*self.inner;
-        let mut guard = lock.lock().expect("render mailbox poisoned");
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if guard.mode != mode {
             guard.mode = mode;
             guard.dirty = true;
-            cv.notify_one();
+            cv.notify_all();
         }
     }
 
     pub fn request_full_repaint(&self) {
         let (lock, cv) = &*self.inner;
-        let mut guard = lock.lock().expect("render mailbox poisoned");
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.force_clear = true;
         guard.dirty = true;
-        cv.notify_one();
+        cv.notify_all();
     }
 
-    pub fn set_paused(&self, paused: bool) {
+    /// Pause the render thread and block until any in-flight stdout flush finishes.
+    pub fn pause_and_wait(&self) {
         let (lock, cv) = &*self.inner;
-        let mut guard = lock.lock().expect("render mailbox poisoned");
-        guard.paused = paused;
-        if !paused {
-            guard.force_clear = true;
-            guard.dirty = true;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.paused = true;
+        cv.notify_all();
+        while guard.rendering && !guard.shutdown {
+            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
-        cv.notify_one();
+    }
+
+    /// Resume the render thread after `SIGCONT` with a full clear + cursor style reset.
+    pub fn resume(&self) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.paused = false;
+        guard.force_clear = true;
+        guard.dirty = true;
+        cv.notify_all();
     }
 
     pub fn shutdown(&self) {
         let (lock, cv) = &*self.inner;
-        let mut guard = lock.lock().expect("render mailbox poisoned");
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.shutdown = true;
-        cv.notify_one();
+        cv.notify_all();
     }
 }
 
@@ -235,9 +274,9 @@ impl RenderThread {
 
                 loop {
                     let (snap, mode, force_clear) = {
-                        let mut guard = lock.lock().expect("render mailbox poisoned");
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while (!guard.dirty || guard.paused) && !guard.shutdown {
-                            guard = cv.wait(guard).expect("render condvar poisoned");
+                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
                         if guard.shutdown {
                             break;
@@ -246,32 +285,44 @@ impl RenderThread {
                         let m = guard.mode;
                         let fc = std::mem::take(&mut guard.force_clear);
                         guard.dirty = false;
+                        guard.rendering = true;
                         (s, m, fc)
                     };
 
-                    if force_clear {
-                        let _ = terminal.clear();
-                    }
+                    {
+                        let _io_guard = stdout_lock().lock().unwrap_or_else(|e| e.into_inner());
+                        if TERMINAL_ACTIVE.load(Ordering::SeqCst) {
+                            if force_clear {
+                                last_cursor_style = None;
+                                let _ = terminal.clear();
+                            }
 
-                    let _ = terminal.backend_mut().write_all(BSU);
-                    let mut cursor_out: Option<OuterCursor> = None;
-                    let _ = terminal.draw(|f| {
-                        cursor_out = draw_snapshot(f, &snap, mode, &prefix_label, truecolor);
-                    });
+                            let _ = terminal.backend_mut().write_all(BSU);
+                            let mut cursor_out: Option<OuterCursor> = None;
+                            let _ = terminal.draw(|f| {
+                                cursor_out =
+                                    draw_snapshot(f, &snap, mode, &prefix_label, truecolor);
+                            });
 
-                    if let Some(c) = cursor_out {
-                        let key = (c.shape, c.blinking);
-                        if last_cursor_style != Some(key) {
-                            let style = map_cursor_style(c.shape, c.blinking);
-                            let _ = execute!(terminal.backend_mut(), style);
-                            last_cursor_style = Some(key);
+                            if let Some(c) = cursor_out {
+                                let key = (c.shape, c.blinking);
+                                if last_cursor_style != Some(key) {
+                                    let style = map_cursor_style(c.shape, c.blinking);
+                                    let _ = execute!(terminal.backend_mut(), style);
+                                    last_cursor_style = Some(key);
+                                }
+                                let _ = terminal.show_cursor();
+                            } else {
+                                let _ = terminal.hide_cursor();
+                            }
+                            let _ = terminal.backend_mut().write_all(ESU);
+                            let _ = terminal.backend_mut().flush();
                         }
-                        let _ = terminal.show_cursor();
-                    } else {
-                        let _ = terminal.hide_cursor();
                     }
-                    let _ = terminal.backend_mut().write_all(ESU);
-                    let _ = terminal.backend_mut().flush();
+
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.rendering = false;
+                    cv.notify_all();
                 }
             })?;
 
