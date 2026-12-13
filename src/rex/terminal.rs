@@ -1,0 +1,472 @@
+use crate::rex::wire::{ApcParser, Chunk, SnapshotBuffer};
+use anyhow::Result;
+use ghostty_vt::{
+    RenderState, Terminal,
+    alloc::Allocator,
+    kitty::graphics::{self, DecodePng, DecodedImage, RustPngDecoder},
+    render::{CellIterator, CursorVisualStyle, RowIterator},
+    screen::{CellWide, Screen},
+    style::{RgbColor, Style, StyleColor},
+    terminal::{ClipboardWritePolicy, Mode},
+};
+use serde_json::Value;
+use std::time::{Duration, Instant};
+
+pub const KITTY_IMAGE_LIMIT: u64 = 64 * 1024 * 1024;
+pub const SYNC_OUTPUT_HOLD_LIMIT: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct BoundedPng(RustPngDecoder);
+
+impl DecodePng for BoundedPng {
+    fn decode_png(&mut self, alloc: &Allocator, data: &[u8]) -> Option<DecodedImage> {
+        png_allocation_size(data)?;
+        self.0.decode_png(alloc, data)
+    }
+}
+
+fn png_allocation_size(data: &[u8]) -> Option<usize> {
+    if data.len() < 24 || &data[..8] != b"\x89PNG\r\n\x1a\n" || &data[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(data[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(data[20..24].try_into().ok()?);
+    let bytes = u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(4)?;
+    (width > 0 && height > 0 && bytes <= KITTY_IMAGE_LIMIT).then_some(bytes as usize)
+}
+
+/// Must be called once on every VT thread *before* decoding the first `GHOSTSNP` snapshot.
+pub fn install_thread_local_kitty_decoder() -> Result<()> {
+    graphics::set_png_decoder(Some(Box::<BoundedPng>::default()))?;
+    Ok(())
+}
+
+fn configure_kitty_limits(terminal: &mut Terminal) -> Result<()> {
+    terminal.set_kitty_image_storage_limit(KITTY_IMAGE_LIMIT)?;
+    terminal.set_kitty_image_from_file_allowed(false)?;
+    terminal.set_kitty_image_temp_directory(None)?;
+    terminal.set_kitty_image_from_shared_mem_allowed(false)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorShape {
+    Block,
+    Bar,
+    Underline,
+    Hollow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorInfo {
+    pub x: u16,
+    pub y: u16,
+    pub at_wide_tail: bool,
+    pub visible: bool,
+    pub blinking: bool,
+    pub password_input: bool,
+    pub shape: CursorShape,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellWidthKind {
+    Narrow,
+    Wide,
+    SpacerTail,
+    SpacerHead,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cell {
+    pub text: String,
+    pub wide: CellWidthKind,
+    pub explicit_bg: bool,
+    pub fg: u32,
+    pub bg: u32,
+    pub underline_color: Option<u32>,
+    pub bold: bool,
+    pub italic: bool,
+    pub faint: bool,
+    pub strikethrough: bool,
+    pub underline: bool,
+    pub overline: bool,
+}
+
+/// Fully owned, `Send` terminal frame handed from the per-host `LocalSet` VT thread to the
+/// dedicated Render OS thread.
+#[derive(Clone, Debug)]
+pub struct Frame {
+    pub cols: u16,
+    pub rows: u16,
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
+    pub cells: Vec<Vec<Cell>>,
+    pub fg: u32,
+    pub bg: u32,
+    pub bg_from_program: bool,
+    pub cursor: Option<CursorInfo>,
+    pub mouse_tracking: bool,
+    pub alt_screen: bool,
+    pub alternate_scroll: bool,
+    pub exit_code: Option<i64>,
+}
+
+/// Per-block `!Send` terminal stream state: snapshot decode, live VT feed, APC handling, and
+/// mode 2026 (`SYNC_OUTPUT`) hold tracking.
+pub struct TerminalStream {
+    snapshot: SnapshotBuffer,
+    parser: ApcParser,
+    terminal: Option<Terminal>,
+    held_since: Option<Instant>,
+    pub received_bytes: u64,
+    pub exit_code: Option<i64>,
+    pub last_resize_px: Option<(u32, u32)>,
+}
+
+impl TerminalStream {
+    pub fn new(nonce: u64) -> Self {
+        Self {
+            snapshot: SnapshotBuffer::default(),
+            parser: ApcParser::new(nonce),
+            terminal: None,
+            held_since: None,
+            received_bytes: 0,
+            exit_code: None,
+            last_resize_px: None,
+        }
+    }
+
+    /// Re-arm the parser for a resumed connection on the same terminal with a new nonce.
+    pub fn reset_for_resume(&mut self, nonce: u64) {
+        self.parser = ApcParser::new(nonce);
+    }
+
+    pub fn terminal(&self) -> Option<&Terminal> {
+        self.terminal.as_ref()
+    }
+
+    pub fn terminal_mut(&mut self) -> Option<&mut Terminal> {
+        self.terminal.as_mut()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.terminal.is_some()
+    }
+
+    /// Returns `true` if the pane is currently holding output inside DEC mode 2026 (`SYNC_OUTPUT`)
+    /// within the 1-second safety cap. Once the cap expires, clears the mode so the frame draws.
+    pub fn render_held(&mut self, now: Instant) -> Result<bool> {
+        let Some(terminal) = self.terminal.as_mut() else {
+            return Ok(false);
+        };
+        if !terminal.mode(Mode::SYNC_OUTPUT)? {
+            self.held_since = None;
+            return Ok(false);
+        }
+        let since = *self.held_since.get_or_insert(now);
+        if now.duration_since(since) < SYNC_OUTPUT_HOLD_LIMIT {
+            return Ok(true);
+        }
+        terminal.set_mode(Mode::SYNC_OUTPUT, false)?;
+        self.held_since = None;
+        Ok(false)
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<()> {
+        self.received_bytes = self.received_bytes.saturating_add(bytes.len() as u64);
+        let tail;
+        let live_bytes = if self.terminal.is_none() {
+            let Some((mut terminal, rest)) = self.snapshot.push(bytes)? else {
+                return Ok(());
+            };
+            // Post-decode preconditions (must run before feeding any live bytes).
+            terminal.set_clipboard_write_policy(ClipboardWritePolicy::Deny);
+            terminal.set_size_reports(false);
+            configure_kitty_limits(&mut terminal)?;
+            drop(terminal.events());
+            self.terminal = Some(terminal);
+            tail = rest;
+            &tail[..]
+        } else {
+            bytes
+        };
+
+        let terminal = self.terminal.as_mut().expect("terminal installed");
+        let parser = &mut self.parser;
+        let exit_code = &mut self.exit_code;
+        let last_resize_px = &mut self.last_resize_px;
+
+        parser.feed_with(live_bytes, |chunk| {
+            let value = match chunk {
+                Chunk::Output(output) => {
+                    for part in output.chunks(4096) {
+                        terminal.vt_write(part);
+                        drop(terminal.events());
+                    }
+                    return Ok(());
+                }
+                Chunk::Metadata(v) => v,
+            };
+            apply_apc_metadata(terminal, &value, exit_code, last_resize_px)
+        })
+    }
+}
+
+fn apply_apc_metadata(
+    terminal: &mut Terminal,
+    value: &Value,
+    exit_code: &mut Option<i64>,
+    last_resize_px: &mut Option<(u32, u32)>,
+) -> Result<()> {
+    match value["type"].as_str() {
+        Some("resize") => {
+            let cols = value["cols"]
+                .as_u64()
+                .filter(|v| (1..=65535).contains(v))
+                .ok_or_else(|| anyhow::anyhow!("invalid resize cols in APC"))?
+                as u16;
+            let rows = value["rows"]
+                .as_u64()
+                .filter(|v| (1..=65535).contains(v))
+                .ok_or_else(|| anyhow::anyhow!("invalid resize rows in APC"))?
+                as u16;
+            let cw = value["cell_width_px"].as_u64().unwrap_or(0) as u32;
+            let ch = value["cell_height_px"].as_u64().unwrap_or(0) as u32;
+            if cw > 0 && ch > 0 {
+                *last_resize_px = Some((cw, ch));
+            }
+            let res = terminal.resize(cols, rows, cw, ch);
+            drop(terminal.events());
+            res?;
+        }
+        Some("theme") => {
+            terminal.set_default_fg_color(parse_hex_color(value["foreground"].as_str()))?;
+            terminal.set_default_bg_color(parse_hex_color(value["background"].as_str()))?;
+            terminal.set_default_cursor_color(parse_hex_color(value["cursor"].as_str()))?;
+            terminal.set_default_color_palette(None)?;
+            if let Some(entries) = value["palette"].as_array() {
+                let mut palette = terminal.color_palette()?;
+                for entry in entries.iter().filter_map(Value::as_str) {
+                    if let Some((idx, color)) = entry.split_once('=')
+                        && let (Ok(idx), Some(color)) = (idx.parse::<u8>(), parse_hex_color(Some(color)))
+                    {
+                        palette.0[idx as usize] = color;
+                    }
+                }
+                terminal.set_default_color_palette(Some(palette))?;
+            }
+        }
+        Some("child_exited") => {
+            *exit_code = value["exit_code"].as_i64();
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_hex_color(value: Option<&str>) -> Option<RgbColor> {
+    let hex = value?.trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let n = u32::from_str_radix(hex, 16).ok()?;
+    Some(RgbColor {
+        r: ((n >> 16) & 0xff) as u8,
+        g: ((n >> 8) & 0xff) as u8,
+        b: (n & 0xff) as u8,
+    })
+}
+
+fn rgb_u32(c: RgbColor) -> u32 {
+    (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b)
+}
+
+/// `!Send` extractor turning a `ghostty_vt::Terminal` into an owned, `Send` [`Frame`].
+pub struct FrameExtractor {
+    state: RenderState,
+    rows: RowIterator,
+    cells: CellIterator,
+}
+
+impl FrameExtractor {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            state: RenderState::new()?,
+            rows: RowIterator::new()?,
+            cells: CellIterator::new()?,
+        })
+    }
+
+    pub fn extract(&mut self, stream: &TerminalStream) -> Result<Option<Frame>> {
+        let Some(terminal) = stream.terminal() else {
+            return Ok(None);
+        };
+        let snapshot = self.state.update(terminal)?;
+        let colors = snapshot.colors()?;
+        let default_bg = terminal.default_bg_color()?;
+        let term_bg = terminal.bg_color()?;
+        let term_fg = terminal.fg_color()?;
+        let reverse_colors = terminal.mode(Mode::REVERSE_COLORS)?;
+
+        let mut base_fg = term_fg.map(rgb_u32).unwrap_or(0xffffff);
+        let mut base_bg = term_bg.map(rgb_u32).unwrap_or(0x000000);
+        if reverse_colors {
+            std::mem::swap(&mut base_fg, &mut base_bg);
+        }
+        let bg_from_program = !reverse_colors && term_bg.is_some_and(|c| Some(c) != default_bg);
+
+        let cols = snapshot.cols()?;
+        let row_count = snapshot.rows()?;
+        let cursor = snapshot.cursor()?;
+        let cursor_info = cursor.viewport.map(|vp| CursorInfo {
+            x: vp.x,
+            y: vp.y,
+            at_wide_tail: vp.at_wide_tail,
+            visible: cursor.visible,
+            blinking: cursor.blinking,
+            password_input: cursor.password_input,
+            shape: match cursor.visual_style {
+                CursorVisualStyle::Bar => CursorShape::Bar,
+                CursorVisualStyle::Underline => CursorShape::Underline,
+                CursorVisualStyle::BlockHollow => CursorShape::Hollow,
+                _ => CursorShape::Block,
+            },
+        });
+
+        let mut out_rows = Vec::with_capacity(usize::from(row_count));
+        let mut rows = self.rows.update(&snapshot)?;
+        while let Some(row) = rows.next() {
+            let mut cells = self.cells.update(row)?;
+            let mut line = Vec::with_capacity(usize::from(cols));
+            while let Some(cell) = cells.next() {
+                let mut text = String::new();
+                cell.graphemes_utf8(&mut text)?;
+                let style: Style = cell.style()?;
+                let mut fg = cell.fg_color()?.map(rgb_u32).unwrap_or(base_fg);
+                let explicit_bg = cell.bg_color()?;
+                let mut bg = explicit_bg.map(rgb_u32).unwrap_or(base_bg);
+                if style.inverse {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if style.invisible {
+                    text.clear();
+                }
+                let raw = cell.raw_cell()?;
+                let wide = match raw.wide()? {
+                    CellWide::Narrow => CellWidthKind::Narrow,
+                    CellWide::Wide => CellWidthKind::Wide,
+                    CellWide::SpacerTail => CellWidthKind::SpacerTail,
+                    CellWide::SpacerHead => CellWidthKind::SpacerHead,
+                };
+                let underline_color = match style.underline_color {
+                    StyleColor::None => None,
+                    StyleColor::Palette(idx) => Some(rgb_u32(colors.palette[idx.0 as usize])),
+                    StyleColor::Rgb(color) => Some(rgb_u32(color)),
+                };
+                line.push(Cell {
+                    text,
+                    wide,
+                    explicit_bg: explicit_bg.is_some() || style.inverse,
+                    fg,
+                    bg,
+                    underline_color,
+                    bold: style.bold,
+                    italic: style.italic,
+                    faint: style.faint,
+                    strikethrough: style.strikethrough,
+                    underline: style.underline != ghostty_vt::style::Underline::None,
+                    overline: style.overline,
+                });
+            }
+            out_rows.push(line);
+        }
+
+        let cell_width_px = terminal.width_px()? / u32::from(cols).max(1);
+        let cell_height_px = terminal.height_px()? / u32::from(row_count).max(1);
+        let mouse_tracking = terminal.is_mouse_tracking()?;
+        let alt_screen = terminal.active_screen()? == Screen::Alternate;
+        let alternate_scroll = terminal.mode(Mode::ALT_SCROLL)?;
+        snapshot.clean()?;
+
+        Ok(Some(Frame {
+            cols,
+            rows: row_count,
+            cell_width_px,
+            cell_height_px,
+            cells: out_rows,
+            fg: base_fg,
+            bg: base_bg,
+            bg_from_program,
+            cursor: cursor_info,
+            mouse_tracking,
+            alt_screen,
+            alternate_scroll,
+            exit_code: stream.exit_code,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ghostty_vt::snapshot;
+
+    fn make_stream_with_output(cols: u16, rows: u16, output: &[u8]) -> TerminalStream {
+        install_thread_local_kitty_decoder().unwrap();
+        let term = Terminal::new(ghostty_vt::terminal::Options {
+            cols,
+            rows,
+            max_scrollback: 100,
+        })
+        .unwrap();
+        let snap = snapshot::encode(&term).unwrap();
+        let mut stream = TerminalStream::new(12345);
+        stream.feed(snap.as_ref()).unwrap();
+        stream.feed(output).unwrap();
+        stream
+    }
+
+    #[test]
+    fn extracts_ascii_and_wide_cells_and_cursor() {
+        let stream = make_stream_with_output(12, 3, "A界B".as_bytes());
+        let mut extractor = FrameExtractor::new().unwrap();
+        let frame = extractor.extract(&stream).unwrap().unwrap();
+        assert_eq!(frame.cols, 12);
+        assert_eq!(frame.rows, 3);
+        let row0 = &frame.cells[0];
+        assert_eq!(row0[0].text, "A");
+        assert_eq!(row0[0].wide, CellWidthKind::Narrow);
+        assert_eq!(row0[1].text, "界");
+        assert_eq!(row0[1].wide, CellWidthKind::Wide);
+        assert_eq!(row0[2].wide, CellWidthKind::SpacerTail);
+        assert_eq!(row0[3].text, "B");
+        assert_eq!(frame.cursor.unwrap().x, 4);
+        assert_eq!(frame.cursor.unwrap().y, 0);
+        assert!(frame.cursor.unwrap().visible);
+    }
+
+    #[test]
+    fn sync_output_holds_then_releases_after_cap() {
+        let mut stream = make_stream_with_output(10, 3, b"\x1b[?2026hhello");
+        let t0 = Instant::now();
+        assert!(stream.render_held(t0).unwrap());
+        assert!(stream.render_held(t0 + Duration::from_millis(500)).unwrap());
+        assert!(!stream.render_held(t0 + Duration::from_secs(2)).unwrap());
+        assert!(!stream.render_held(t0 + Duration::from_secs(3)).unwrap());
+    }
+
+    #[test]
+    fn resize_apc_updates_terminal_dimensions_and_px() {
+        let mut stream = make_stream_with_output(10, 3, b"hi");
+        stream
+            .feed(b"\x1b_rex1;12345;{\"type\":\"resize\",\"cols\":40,\"rows\":12,\"cell_width_px\":9,\"cell_height_px\":18}\x1b\\")
+            .unwrap();
+        let mut extractor = FrameExtractor::new().unwrap();
+        let frame = extractor.extract(&stream).unwrap().unwrap();
+        assert_eq!(frame.cols, 40);
+        assert_eq!(frame.rows, 12);
+        assert_eq!(stream.last_resize_px, Some((9, 18)));
+    }
+}

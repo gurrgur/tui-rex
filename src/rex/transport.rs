@@ -1,0 +1,374 @@
+use anyhow::{Context, Result, bail};
+use futures_util::{SinkExt, StreamExt};
+use rexrs::{AsyncRexClient, AsyncTransport, ClientKind, Frame as ControlWsFrame};
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::oneshot,
+};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
+};
+
+pub const MIN_API_REVISION: u32 = 0;
+pub const MAX_API_REVISION: u32 = 37;
+pub const CONTROL_PROTOCOL: &str = "rex.control.v1";
+
+pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
+pub type Socket = WebSocketStream<tokio_tungstenite::MaybeTlsStream<Box<dyn Io>>>;
+pub type ControlClient = AsyncRexClient<DetachedTransport>;
+
+/// Resolve the Rex endpoint from CLI override, config default, `REX_SERVER`, or default local Unix socket.
+pub fn resolve_endpoint(explicit: Option<&str>, config_default: &str) -> String {
+    let raw = explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let trimmed = config_default.trim();
+            (!trimmed.is_empty() && trimmed != "local").then_some(trimmed)
+        });
+    if let Some(ep) = raw {
+        if ep == "local" {
+            return default_local_endpoint();
+        }
+        return ep.to_owned();
+    }
+    default_local_endpoint()
+}
+
+pub fn default_local_endpoint() -> String {
+    if let Ok(env) = std::env::var("REX_SERVER")
+        && !env.trim().is_empty()
+    {
+        return env.trim().to_owned();
+    }
+    format!("unix://{}", default_socket_path().display())
+}
+
+pub fn default_socket_path() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        home.join("Library/Application Support/rex/server.sock")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let uid = unsafe { libc::geteuid() };
+                PathBuf::from(format!("/run/user/{uid}"))
+            });
+        dir.join("rex/server.sock")
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from("/rex/server.sock")
+    }
+}
+
+/// If `endpoint` points to a local Unix socket that does not yet exist and `autostart` is enabled,
+/// invoke `rex server start` and wait briefly for the socket to appear.
+pub async fn ensure_local_server(endpoint: &str, autostart: bool) -> Result<()> {
+    let Some(sock) = endpoint.strip_prefix("unix://") else {
+        return Ok(());
+    };
+    let path = Path::new(sock);
+    if tokio::net::UnixStream::connect(path).await.is_ok() {
+        return Ok(());
+    }
+    if !autostart {
+        bail!(
+            "Rex server is not listening at {} (autostart disabled)",
+            path.display()
+        );
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new("rex")
+            .args(["server", "start"])
+            .output(),
+    )
+    .await
+    .context("timed out running `rex server start`")?
+    .context("failed to spawn `rex server start` (is `rex` on PATH?)")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("`rex server start` failed: {}", stderr.trim());
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if tokio::net::UnixStream::connect(path).await.is_ok() {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "Rex server started but socket {} did not become reachable",
+                path.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn open_io(endpoint: &str, url: &url::Url) -> Result<Box<dyn Io>> {
+    if let Some(path) = endpoint.strip_prefix("unix://") {
+        let stream = tokio::net::UnixStream::connect(Path::new(path))
+            .await
+            .with_context(|| format!("failed to connect to Rex Unix socket {path}"))?;
+        return Ok(Box::new(stream));
+    }
+    let host = url.host_str().context("Rex endpoint needs a host")?;
+    let port = url
+        .port_or_known_default()
+        .context("Rex endpoint needs a port")?;
+    let tcp = tokio::net::TcpStream::connect((host, port))
+        .await
+        .with_context(|| format!("failed to connect to Rex TCP endpoint {host}:{port}"))?;
+    tcp.set_nodelay(true)?;
+    configure_keepalive(&tcp);
+    Ok(Box::new(tcp))
+}
+
+fn configure_keepalive(tcp: &tokio::net::TcpStream) {
+    let sock = socket2::SockRef::from(tcp);
+    let _ = sock.set_tcp_keepalive(
+        &socket2::TcpKeepalive::new()
+            .with_time(Duration::from_secs(15))
+            .with_interval(Duration::from_secs(5))
+            .with_retries(3),
+    );
+    #[cfg(target_os = "linux")]
+    let _ = sock.set_tcp_user_timeout(Some(Duration::from_secs(30)));
+}
+
+pub async fn open_socket(
+    endpoint: &str,
+    path: &str,
+    protocol: &str,
+    config: Option<WebSocketConfig>,
+) -> Result<Socket> {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        open_socket_inner(endpoint, path, protocol, config),
+    )
+    .await
+    .context("Rex WebSocket connection timed out")?
+}
+
+async fn open_socket_inner(
+    endpoint: &str,
+    path: &str,
+    protocol: &str,
+    config: Option<WebSocketConfig>,
+) -> Result<Socket> {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut request_url = if endpoint.starts_with("unix://") {
+        url::Url::parse("ws://localhost")?
+    } else {
+        let mut url = url::Url::parse(endpoint)
+            .with_context(|| format!("invalid Rex endpoint URL `{endpoint}`"))?;
+        let scheme = match url.scheme() {
+            "https" | "wss" => "wss",
+            "http" | "ws" => "ws",
+            other => bail!("unsupported Rex endpoint scheme `{other}`"),
+        };
+        url.set_scheme(scheme)
+            .map_err(|_| anyhow::anyhow!("failed to set WebSocket scheme"))?;
+        url
+    };
+    request_url.set_path(path);
+    request_url.set_query(None);
+
+    let mut request = request_url.as_str().into_client_request()?;
+    request
+        .headers_mut()
+        .insert("Sec-WebSocket-Protocol", protocol.parse()?);
+
+    let io = open_io(endpoint, &request_url).await?;
+    let (socket, response) =
+        tokio_tungstenite::client_async_tls_with_config(request, io, config, None)
+            .await
+            .context("WebSocket handshake with Rex failed")?;
+    let agreed = response
+        .headers()
+        .get("Sec-WebSocket-Protocol")
+        .and_then(|v| v.to_str().ok());
+    if agreed != Some(protocol) {
+        bail!("Rex did not agree to WebSocket subprotocol `{protocol}` (got {agreed:?})");
+    }
+    Ok(socket)
+}
+
+/// Control transport wrapping a Rex WebSocket with support for detached fire-and-forward requests
+/// (used by the pipelined `client.key` queue so slow Lua handlers never stall the control loop).
+pub struct DetachedTransport {
+    socket: Socket,
+    detached: HashMap<String, oneshot::Sender<String>>,
+    next_detached: u64,
+    pub max_message_bytes: usize,
+}
+
+impl DetachedTransport {
+    /// Send a JSON-RPC request without blocking on its response; the response is delivered on the
+    /// returned oneshot whenever any reader polls the transport. Dropping the receiver discards it.
+    pub async fn detach(
+        &mut self,
+        method: &str,
+        payload: impl serde::Serialize,
+    ) -> rexrs::Result<oneshot::Receiver<String>> {
+        self.next_detached += 1;
+        let id = format!("rtui-detached:{}", self.next_detached);
+        let text = serde_json::to_string(&serde_json::json!({
+            "type": "request",
+            "id": id,
+            "method": method,
+            "payload": payload,
+        }))?;
+        if self.max_message_bytes > 0 && text.len() > self.max_message_bytes {
+            return Err(rexrs::Error::RequestTooLarge {
+                size: text.len(),
+                limit: self.max_message_bytes,
+            });
+        }
+        let (tx, rx) = oneshot::channel();
+        self.detached.retain(|_, reply| !reply.is_closed());
+        self.detached.insert(id, tx);
+        <Self as AsyncTransport>::send(self, text).await?;
+        Ok(rx)
+    }
+}
+
+#[derive(Deserialize)]
+struct ControlPeek {
+    #[serde(rename = "type")]
+    kind: String,
+    id: Option<String>,
+}
+
+impl AsyncTransport for DetachedTransport {
+    async fn send(&mut self, text: String) -> rexrs::Result<()> {
+        self.socket
+            .send(Message::Text(text.into()))
+            .await
+            .map_err(rexrs::Error::transport)
+    }
+
+    async fn recv(&mut self) -> rexrs::Result<ControlWsFrame> {
+        loop {
+            match self.socket.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    let s = text.to_string();
+                    if let Ok(peek) = serde_json::from_str::<ControlPeek>(&s)
+                        && peek.kind == "response"
+                        && let Some(id) = peek.id
+                        && let Some(reply) = self.detached.remove(&id)
+                    {
+                        let _ = reply.send(s);
+                        continue;
+                    }
+                    return Ok(ControlWsFrame::Text(s));
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    return Ok(ControlWsFrame::Closed {
+                        code: frame.as_ref().map(|f| f.code.into()),
+                        reason: frame.map(|f| f.reason.to_string()).unwrap_or_default(),
+                    });
+                }
+                Some(Ok(Message::Ping(payload))) => {
+                    let _ = self.socket.send(Message::Pong(payload)).await;
+                }
+                Some(Ok(_)) => {
+                    self.socket.flush().await.map_err(rexrs::Error::transport)?;
+                }
+                Some(Err(err)) => return Err(rexrs::Error::transport(err)),
+                None => {
+                    return Ok(ControlWsFrame::Closed {
+                        code: None,
+                        reason: String::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    async fn close(&mut self) -> rexrs::Result<()> {
+        self.socket
+            .close(None)
+            .await
+            .map_err(rexrs::Error::transport)
+    }
+}
+
+/// Connect to the Rex control endpoint and complete the `HELLO`/`WELCOME` handshake.
+pub async fn connect_control(
+    endpoint: &str,
+    label: &str,
+    reconnect_token: Option<&str>,
+) -> Result<ControlClient> {
+    let socket = open_socket(endpoint, "/api/control", CONTROL_PROTOCOL, None).await?;
+    let mut builder = AsyncRexClient::builder()
+        .label(label)
+        .name("rtui")
+        .version(env!("CARGO_PKG_VERSION"))
+        .api_revisions(MIN_API_REVISION..=MAX_API_REVISION)
+        .kind(ClientKind::App);
+    if let Some(token) = reconnect_token {
+        builder = builder.reconnect_token(token);
+    }
+    let mut client = tokio::time::timeout(
+        Duration::from_secs(8),
+        builder.connect_with(DetachedTransport {
+            socket,
+            detached: HashMap::new(),
+            next_detached: 0,
+            max_message_bytes: 0,
+        }),
+    )
+    .await
+    .context("Rex control WELCOME timed out")??;
+    let rev = client.welcome().api_revision;
+    anyhow::ensure!(
+        (MIN_API_REVISION..=MAX_API_REVISION).contains(&rev),
+        "Rex negotiated unsupported API revision {rev} (expected {MIN_API_REVISION}..={MAX_API_REVISION})"
+    );
+    client.transport().max_message_bytes = client.welcome().limits.max_message_bytes;
+    Ok(client)
+}
+
+/// Parse a detached JSON-RPC response string into a typed reply or error.
+pub fn parse_detached_response<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
+    #[derive(Deserialize)]
+    struct WireError {
+        code: String,
+        status: Option<u16>,
+        message: String,
+    }
+    #[derive(Deserialize)]
+    struct Envelope<P> {
+        payload: Option<P>,
+        error: Option<WireError>,
+    }
+    let env: Envelope<T> = serde_json::from_str(text)?;
+    if let Some(err) = env.error {
+        return Err(
+            rexrs::ApiError::from_wire(&err.code, err.status.unwrap_or(0), err.message).into(),
+        );
+    }
+    env.payload
+        .context("Rex response missing both payload and error")
+}
