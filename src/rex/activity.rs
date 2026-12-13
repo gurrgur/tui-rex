@@ -782,6 +782,18 @@ pub enum GotoFilter {
 }
 
 impl GotoFilter {
+    /// Cycle order for the palette's Tab key.
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Blocked,
+            Self::Blocked => Self::Error,
+            Self::Error => Self::Working,
+            Self::Working => Self::Done,
+            Self::Done => Self::Idle,
+            Self::Idle => Self::All,
+        }
+    }
+
     pub fn matches(self, state: ProgramState) -> bool {
         match self {
             Self::All => true,
@@ -831,32 +843,19 @@ impl GotoEntry {
     /// Score a Goto query against individual fields (never matching across field boundaries),
     /// returning `Some(rank)` where lower rank = better match (0 = substring, 1 = subsequence).
     pub fn match_score(&self, query: &str) -> Option<u8> {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
-            return Some(0);
-        }
-        let fields: [String; 8] = [
-            self.host_label.to_lowercase(),
-            self.session_label.to_lowercase(),
-            self.window_label.to_lowercase(),
-            self.block_label.to_lowercase(),
-            self.app_name.as_deref().unwrap_or("").to_lowercase(),
-            self.process_name.as_deref().unwrap_or("").to_lowercase(),
-            self.title.as_deref().unwrap_or("").to_lowercase(),
-            self.cwd.as_deref().unwrap_or("").to_lowercase(),
-        ];
-        let mut worst_rank = 0u8;
-        for term in q.split_whitespace() {
-            if fields.iter().any(|f| f.contains(term)) {
-                continue;
-            }
-            if fields.iter().any(|f| subsequence_match(f, term)) {
-                worst_rank = worst_rank.max(1);
-                continue;
-            }
-            return None;
-        }
-        Some(worst_rank)
+        fields_match_score(
+            &[
+                &self.host_label,
+                &self.session_label,
+                &self.window_label,
+                &self.block_label,
+                self.app_name.as_deref().unwrap_or(""),
+                self.process_name.as_deref().unwrap_or(""),
+                self.title.as_deref().unwrap_or(""),
+                self.cwd.as_deref().unwrap_or(""),
+            ],
+            query,
+        )
     }
 
     pub fn attention_priority(&self) -> u8 {
@@ -868,6 +867,28 @@ impl GotoEntry {
             _ => 0,
         }
     }
+}
+
+/// Score `query` against `fields` (never matching across field boundaries): every whitespace
+/// term must match some field; `Some(0)` = all substrings, `Some(1)` = some subsequence.
+pub fn fields_match_score(fields: &[&str], query: &str) -> Option<u8> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let fields: Vec<String> = fields.iter().map(|f| f.to_lowercase()).collect();
+    let mut worst_rank = 0u8;
+    for term in q.split_whitespace() {
+        if fields.iter().any(|f| f.contains(term)) {
+            continue;
+        }
+        if fields.iter().any(|f| subsequence_match(f, term)) {
+            worst_rank = worst_rank.max(1);
+            continue;
+        }
+        return None;
+    }
+    Some(worst_rank)
 }
 
 fn subsequence_match(haystack: &str, needle: &str) -> bool {

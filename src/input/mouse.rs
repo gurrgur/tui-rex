@@ -1,12 +1,13 @@
 use crate::{
     commands::{Command, Target},
     input::keys::{
-        ContextMenuItem, MenuAction, InputAction, InputRouter, UiMode,
+        ContextMenuItem, InputAction, InputRouter, UiMode,
         key_event_to_rex_payload,
     },
     rex::host::{HostCommand, HostSnapshot, ScrollAction, YankScope},
     ui::layout::{
-        ComputedLayout, DividerSlot, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, pane_cell_at,
+        ComputedLayout, DividerSlot, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, find_neighbor_block,
+        pane_cell_at,
         ratio_from_drag, rect_contains,
     },
 };
@@ -107,29 +108,33 @@ impl MouseController {
                     }
                     _ => {}
                 }
-            } else if matches!(router.mode(), UiMode::Goto { .. }) {
+            } else if matches!(router.mode(), UiMode::Palette { .. }) {
+                let hit = layout
+                    .palette_rows
+                    .iter()
+                    .find(|r| rect_contains(r.rect, col, row))
+                    .map(|r| r.key.clone());
                 match event.kind {
-                    MouseEventKind::ScrollUp if router.scroll_goto(-1, snap) => {
+                    MouseEventKind::ScrollUp if router.scroll_palette(-1, snap) => {
                         actions.push(InputAction::ModeChanged);
                     }
-                    MouseEventKind::ScrollDown if router.scroll_goto(1, snap) => {
+                    MouseEventKind::ScrollDown if router.scroll_palette(1, snap) => {
                         actions.push(InputAction::ModeChanged);
                     }
-                    MouseEventKind::Down(MouseButton::Left) => {
-                        if let Some(row_hit) = layout
-                            .goto_rows
-                            .iter()
-                            .find(|r| rect_contains(r.rect, col, row))
+                    MouseEventKind::Moved => {
+                        if let Some(key) = hit
+                            && router.hover_palette_key(&key)
                         {
-                            router.close_overlay();
-                            actions.push(InputAction::JumpToHost {
-                                host_id: row_hit.host_id.clone(),
-                                session_id: row_hit.session_id.clone(),
-                                window_id: row_hit.window_id.clone(),
-                                block_id: row_hit.block_id.clone(),
-                            });
+                            actions.push(InputAction::ModeChanged);
                         }
                     }
+                    MouseEventKind::Down(MouseButton::Left) => match hit {
+                        Some(key) => actions.push(router.execute_palette_key(&key, snap)),
+                        None => {
+                            router.close_overlay();
+                            actions.push(InputAction::ModeChanged);
+                        }
+                    },
                     _ => {}
                 }
             } else if matches!(router.mode(), UiMode::ContextMenu { .. }) {
@@ -363,21 +368,17 @@ impl MouseController {
                     window_id: tab_hit.window_id.clone(),
                     label,
                 };
-                let mut items = menu_items(
-                    &[Command::TabRename, Command::TabMoveLeft, Command::TabMoveRight],
+                let items = menu_items(
+                    &[
+                        Command::TabRename,
+                        Command::TabMoveLeft,
+                        Command::TabMoveRight,
+                        Command::TabMoveToSession,
+                        Command::TabClose,
+                    ],
                     &target,
                     snap,
                 );
-                for other in snap.sessions.iter().filter(|s| !s.active).take(4) {
-                    items.push(ContextMenuItem {
-                        label: format!("Transfer -> {}", other.label),
-                        action: MenuAction::TransferWindow {
-                            window_id: tab_hit.window_id.clone(),
-                            to_session_id: other.session_id.clone(),
-                        },
-                    });
-                }
-                items.extend(menu_items(&[Command::TabClose], &target, snap));
                 router.open_context_menu("Tab".into(), col, row, items);
                 copy_cleanup.push(InputAction::ModeChanged);
                 return MouseOutcome::Actions(copy_cleanup);
@@ -459,21 +460,30 @@ impl MouseController {
                 block_id: pane.block_id.clone(),
                 label,
             };
-            let items = menu_items(
-                &[
-                    Command::PaneSplitRight,
-                    Command::PaneSplitDown,
-                    Command::PaneToggleZoom,
-                    Command::PaneFloat,
-                    Command::PaneCopyMode,
-                    Command::PaneYankScreen,
-                    Command::PaneDisown,
-                    Command::PaneClose,
-                    Command::PaneUndoClose,
-                ],
-                &target,
-                snap,
-            );
+            use crate::ui::layout::NavDirection::{Down, Left, Right, Up};
+            let swaps: Vec<Command> = [Left, Right, Up, Down]
+                .into_iter()
+                .filter(|&d| find_neighbor_block(&layout.panes, &pane.block_id, d).is_some())
+                .map(Command::PaneSwap)
+                .collect();
+            let mut cmds = vec![
+                Command::PaneSplitRight,
+                Command::PaneSplitDown,
+                Command::PaneToggleZoom,
+            ];
+            cmds.extend(swaps);
+            cmds.extend([
+                Command::PaneMoveTo,
+                Command::PaneResize,
+                Command::PaneFloat,
+                Command::PaneCopyMode,
+                Command::PaneYankScreen,
+                Command::PaneDisown,
+                Command::PaneUndoClose,
+                Command::PaneClose,
+                Command::PaletteCommands,
+            ]);
+            let items = menu_items(&cmds, &target, snap);
             router.open_context_menu("Pane".into(), col, row, items);
             acts.push(InputAction::Host(HostCommand::FocusBlock {
                 block_id: pane.block_id.clone(),
@@ -911,8 +921,13 @@ fn menu_items(cmds: &[Command], target: &Target, snap: &HostSnapshot) -> Vec<Con
     cmds.iter()
         .filter(|c| c.enabled(target, snap))
         .map(|&c| ContextMenuItem {
-            label: c.menu_title(target, snap),
-            action: MenuAction::Run(c, target.clone()),
+            label: if c == Command::PaletteCommands {
+                "More Commands…".into()
+            } else {
+                c.menu_title(target, snap)
+            },
+            cmd: c,
+            target: target.clone(),
         })
         .collect()
 }

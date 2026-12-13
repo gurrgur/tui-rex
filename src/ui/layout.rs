@@ -77,11 +77,9 @@ pub struct SidebarRowSlot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct GotoRowSlot {
-    pub host_id: String,
-    pub session_id: String,
-    pub window_id: String,
-    pub block_id: String,
+pub struct PaletteRowSlot {
+    /// `PaletteEntry::key` of the row.
+    pub key: String,
     pub rect: Rect,
 }
 
@@ -133,7 +131,7 @@ pub struct ComputedLayout {
     pub tabs: Vec<TabSlot>,
     pub sidebar_hosts: Vec<SidebarHostSlot>,
     pub sidebar_rows: Vec<SidebarRowSlot>,
-    pub goto_rows: Vec<GotoRowSlot>,
+    pub palette_rows: Vec<PaletteRowSlot>,
     pub context_menu_rect: Option<Rect>,
     pub context_menu_rows: Vec<ContextMenuRowSlot>,
 }

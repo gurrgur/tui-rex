@@ -1,8 +1,9 @@
 use crate::{
     commands::{Command, Target, resolve_block, resolve_window},
+    input::palette::{self, Dest, PaletteEntry},
     config::{DirectAction, DirectChord, PrefixKey},
     rex::{
-        activity::{GotoEntry, GotoFilter},
+        activity::GotoFilter,
         host::{HostCommand, HostSnapshot, ScrollAction, YankScope},
         prompt::{RexPromptAnswer, RexPromptItem, RexPromptKind},
     },
@@ -15,7 +16,13 @@ use crate::{
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rexrs::api::{Direction as SplitDirection, Side};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
+
+/// How long a confirmation ignores accept keys after opening (REDESIGN.md §4).
+const CONFIRM_ARM_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptKind {
@@ -60,21 +67,12 @@ pub enum CopyVisual {
     Block,
 }
 
-/// What a context-menu row does: a registry command on a captured target, or a destination
-/// entry that is not a command of its own (REDESIGN.md §2).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MenuAction {
-    Run(Command, Target),
-    TransferWindow {
-        window_id: String,
-        to_session_id: String,
-    },
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextMenuItem {
     pub label: String,
-    pub action: MenuAction,
+    pub cmd: Command,
+    /// Captured when the menu opened, so the row acts on what was clicked.
+    pub target: Target,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,12 +111,13 @@ pub enum UiMode {
         scroll: usize,
         searching: bool,
     },
-    Goto {
+    /// Command palette: `>` commands, goto panes, or a destination picker (REDESIGN.md §4).
+    Palette {
         query: String,
-        searching: bool,
         filter: GotoFilter,
-        session_filter: Option<String>,
-        selected_block_id: Option<String>,
+        /// Stable `PaletteEntry::key` of the highlighted row; `None` = first row.
+        selected: Option<String>,
+        dest: Option<Dest>,
     },
     Prompt {
         kind: PromptKind,
@@ -129,6 +128,8 @@ pub enum UiMode {
     Confirm {
         action: ConfirmAction,
         message: String,
+        /// Accepting needs a fresh key press after this instant (held Enter must not confirm).
+        opened_at: Instant,
     },
     /// Interactive `rex.ui` server prompt dialog (`input` or `pick`, API >= 17).
     RexPrompt {
@@ -150,7 +151,7 @@ impl UiMode {
             self,
             Self::ContextMenu { .. }
                 | Self::Help { .. }
-                | Self::Goto { .. }
+                | Self::Palette { .. }
                 | Self::Prompt { .. }
                 | Self::Confirm { .. }
                 | Self::RexPrompt { .. }
@@ -165,7 +166,7 @@ impl UiMode {
             Self::Copy { .. } => Some("COPY"),
             Self::ContextMenu { .. } => Some("MENU"),
             Self::Help { .. } => Some("HELP"),
-            Self::Goto { .. } => Some("GOTO"),
+            Self::Palette { .. } => Some("PALETTE"),
             Self::Prompt { .. } => Some("PROMPT"),
             Self::Confirm { .. } => Some("CONFIRM"),
             Self::RexPrompt { .. } => Some("REX PROMPT"),
@@ -276,40 +277,6 @@ pub fn resolve_navigate_index(
         .unwrap_or(0)
 }
 
-/// Filter `snap.goto_entries` using the Goto picker's current query, state filter, and optional
-/// session filter (shared between keyboard navigation and overlay rendering). When `query` is
-/// non-empty, substring matches rank ahead of fuzzy subsequence matches within the same priority.
-pub fn filtered_goto_entries<'a>(
-    snap: &'a HostSnapshot,
-    query: &str,
-    filter: GotoFilter,
-    session_filter: Option<&str>,
-) -> Vec<&'a GotoEntry> {
-    let mut scored: Vec<(u8, usize, &'a GotoEntry)> = snap
-        .goto_entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| filter.matches(e.state))
-        .filter(|(_, e)| session_filter.is_none_or(|sid| e.session_id == sid))
-        .filter_map(|(idx, e)| e.match_score(query).map(|score| (score, idx, e)))
-        .collect();
-    if !query.trim().is_empty() {
-        scored.sort_by_key(|(score, idx, _)| (*score, *idx));
-    }
-    scored.into_iter().map(|(_, _, e)| e).collect()
-}
-
-/// Resolve the highlighted index in `entries` from a stable `selected_block_id`, falling back to 0
-/// if the selected block disappeared or no block is selected yet.
-pub fn resolve_goto_selection(entries: &[&GotoEntry], selected_block_id: Option<&str>) -> usize {
-    if entries.is_empty() {
-        return 0;
-    }
-    selected_block_id
-        .and_then(|bid| entries.iter().position(|e| e.block_id == bid))
-        .unwrap_or(0)
-}
-
 #[derive(Clone, Debug)]
 pub enum InputAction {
     None,
@@ -406,29 +373,68 @@ impl InputRouter {
         false
     }
 
-    pub fn scroll_goto(&mut self, delta: isize, snap: &HostSnapshot) -> bool {
-        if let UiMode::Goto {
+    pub fn scroll_palette(&mut self, delta: isize, snap: &HostSnapshot) -> bool {
+        let UiMode::Palette {
             query,
             filter,
-            session_filter,
-            selected_block_id,
-            ..
+            selected,
+            dest,
         } = &mut self.mode
+        else {
+            return false;
+        };
+        let entries = palette::entries(query, *filter, dest.as_ref(), snap);
+        if entries.is_empty() {
+            return false;
+        }
+        let cur = palette::selected_index(&entries, selected.as_deref()) as isize;
+        let next = (cur + delta).clamp(0, entries.len() as isize - 1) as usize;
+        if next as isize == cur {
+            return false;
+        }
+        *selected = Some(entries[next].key());
+        true
+    }
+
+    /// Run the palette row with `key` (mouse click).
+    pub fn execute_palette_key(&mut self, key: &str, snap: &HostSnapshot) -> InputAction {
+        let UiMode::Palette {
+            query, filter, dest, ..
+        } = &self.mode
+        else {
+            return InputAction::None;
+        };
+        let entry = palette::entries(query, *filter, dest.as_ref(), snap)
+            .into_iter()
+            .find(|e| e.key() == key);
+        self.mode = UiMode::Terminal;
+        match entry {
+            Some(e) => self.run_palette_entry(e, snap),
+            None => InputAction::ModeChanged,
+        }
+    }
+
+    pub fn hover_palette_key(&mut self, key: &str) -> bool {
+        if let UiMode::Palette { selected, .. } = &mut self.mode
+            && selected.as_deref() != Some(key)
         {
-            let entries = filtered_goto_entries(snap, query, *filter, session_filter.as_deref());
-            if entries.is_empty() {
-                return false;
-            }
-            let cur = resolve_goto_selection(&entries, selected_block_id.as_deref());
-            let next = if delta < 0 {
-                cur.saturating_sub(delta.unsigned_abs())
-            } else {
-                cur.saturating_add(delta as usize).min(entries.len() - 1)
-            };
-            *selected_block_id = Some(entries[next].block_id.clone());
+            *selected = Some(key.to_owned());
             return true;
         }
         false
+    }
+
+    fn run_palette_entry(&mut self, entry: PaletteEntry, snap: &HostSnapshot) -> InputAction {
+        match entry {
+            PaletteEntry::Command { cmd, .. } => self.run_command(cmd, &Target::Focused, snap),
+            PaletteEntry::Goto(e) => InputAction::JumpToHost {
+                host_id: e.host_id,
+                session_id: e.session_id,
+                window_id: e.window_id,
+                block_id: e.block_id,
+            },
+            PaletteEntry::Destination { action, .. } => InputAction::Host(action),
+        }
     }
 
     pub fn enter_copy_mode(&mut self, block_id: String, snap: &HostSnapshot) {
@@ -633,43 +639,23 @@ impl InputRouter {
         index: usize,
         snap: &HostSnapshot,
     ) -> InputAction {
-        let action = match &self.mode {
-            UiMode::ContextMenu { items, .. } => items.get(index).map(|i| i.action.clone()),
+        let item = match &self.mode {
+            UiMode::ContextMenu { items, .. } => items.get(index).cloned(),
             _ => None,
         };
         self.mode = UiMode::Terminal;
-        let Some(action) = action else {
-            return InputAction::ModeChanged;
-        };
-        self.run_context_menu_action(action, snap)
-    }
-
-    fn run_context_menu_action(&mut self, action: MenuAction, snap: &HostSnapshot) -> InputAction {
-        match action {
-            MenuAction::Run(cmd, target) => self.run_command(cmd, &target, snap),
-            MenuAction::TransferWindow {
-                window_id,
-                to_session_id,
-            } => InputAction::Host(HostCommand::TransferWindow {
-                window_id,
-                to_session_id,
-            }),
+        match item {
+            Some(item) => self.run_command(item.cmd, &item.target, snap),
+            None => InputAction::ModeChanged,
         }
     }
 
-    fn open_goto(&mut self, snap: &HostSnapshot) -> InputAction {
-        let initial_bid = snap
-            .goto_entries
-            .iter()
-            .find(|e| e.is_active)
-            .or_else(|| snap.goto_entries.first())
-            .map(|e| e.block_id.clone());
-        self.mode = UiMode::Goto {
-            query: String::new(),
-            searching: false,
+    fn open_palette(&mut self, query: &str, dest: Option<Dest>) -> InputAction {
+        self.mode = UiMode::Palette {
+            query: query.to_owned(),
             filter: GotoFilter::All,
-            session_filter: None,
-            selected_block_id: initial_bid,
+            selected: None,
+            dest,
         };
         InputAction::HydrateAllForGoto
     }
@@ -709,7 +695,16 @@ impl InputRouter {
             })
         };
         match cmd {
-            Command::PaletteCommands | Command::PaletteGoto => self.open_goto(snap),
+            Command::PaletteCommands => self.open_palette(">", None),
+            Command::PaletteGoto => self.open_palette("", None),
+            Command::PaneMoveTo => match block {
+                Some(block_id) => self.open_palette("", Some(Dest::PaneToTab { block_id })),
+                None => InputAction::ModeChanged,
+            },
+            Command::TabMoveToSession => match window {
+                Some(window_id) => self.open_palette("", Some(Dest::TabToSession { window_id })),
+                None => InputAction::ModeChanged,
+            },
             Command::PaneSplitRight => split(SplitDirection::Horizontal),
             Command::PaneSplitDown => split(SplitDirection::Vertical),
             Command::PaneClose => match block {
@@ -741,10 +736,7 @@ impl InputRouter {
                 self.mode = UiMode::Resize;
                 InputAction::ModeChanged
             }
-            // Destination picker arrives with the palette; until then the menu lists targets.
-            Command::PaneMoveTo | Command::TabMoveToSession | Command::PaneSendNextKey => {
-                InputAction::ModeChanged
-            }
+            Command::PaneSendNextKey => InputAction::ModeChanged,
             Command::PaneCopyMode => {
                 if let Some(b) = block
                     && cmd.enabled(target, snap)
@@ -887,6 +879,7 @@ impl InputRouter {
         let clean = sanitize_label(label, 48);
         self.mode = UiMode::Confirm {
             action: ConfirmAction::CloseWindow { window_id },
+            opened_at: Instant::now(),
             message: format!(
                 "Close tab `{clean}` and all its panes? (y/Enter to confirm, n/Esc to cancel)"
             ),
@@ -912,6 +905,7 @@ impl InputRouter {
                 host_id,
                 session_id,
             },
+            opened_at: Instant::now(),
             message: format!(
                 "Destroy session `{clean}` and all its tabs? (y/Enter to confirm, n/Esc to cancel)"
             ),
@@ -947,18 +941,13 @@ impl InputRouter {
                 *scroll = 0;
                 InputAction::ModeChanged
             }
-            UiMode::Goto {
-                query,
-                selected_block_id,
-                searching: true,
-                ..
-            } => {
+            UiMode::Palette { query, selected, .. } => {
                 let clean = sanitize_label(text, 64);
                 if clean.is_empty() {
                     return InputAction::None;
                 }
                 query.push_str(&clean);
-                *selected_block_id = None;
+                *selected = None;
                 InputAction::ModeChanged
             }
             UiMode::Copy {
@@ -1013,6 +1002,7 @@ impl InputRouter {
         let clean = sanitize_label(label, 48);
         self.mode = UiMode::Confirm {
             action: ConfirmAction::CloseBlock { block_id },
+            opened_at: Instant::now(),
             message: format!("Close pane `{clean}`? (y/Enter to confirm, n/Esc to cancel)"),
         };
         InputAction::ModeChanged
@@ -1056,7 +1046,7 @@ impl InputRouter {
             UiMode::Copy { .. } => self.handle_copy_key(event, snap),
             UiMode::ContextMenu { .. } => self.handle_context_menu_key(event, snap),
             UiMode::Help { .. } => self.handle_help_key(event, snap),
-            UiMode::Goto { .. } => self.handle_goto_key(event, snap),
+            UiMode::Palette { .. } => self.handle_palette_key(event, snap),
             UiMode::Prompt { .. } => self.handle_prompt_key(event),
             UiMode::Confirm { .. } => self.handle_confirm_key(event),
             UiMode::RexPrompt { .. } => self.handle_rex_prompt_key(event, snap),
@@ -1872,193 +1862,63 @@ impl InputRouter {
         InputAction::ModeChanged
     }
 
-    fn handle_goto_key(&mut self, event: KeyEvent, snap: &HostSnapshot) -> InputAction {
-        let UiMode::Goto {
+    fn handle_palette_key(&mut self, event: KeyEvent, snap: &HostSnapshot) -> InputAction {
+        let UiMode::Palette {
             query,
-            searching,
             filter,
-            session_filter,
-            selected_block_id,
+            selected,
+            dest,
         } = &mut self.mode
         else {
             return InputAction::None;
         };
-
         let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
-        let entries = filtered_goto_entries(snap, query, *filter, session_filter.as_deref());
-        let count = entries.len();
-        let cur_idx = resolve_goto_selection(&entries, selected_block_id.as_deref());
-
-        if *searching {
-            match event.code {
-                KeyCode::Esc => {
-                    if !query.is_empty() {
-                        query.clear();
-                        *selected_block_id = None;
-                    } else {
-                        *searching = false;
-                    }
-                }
-                KeyCode::Enter => {
-                    if let Some(chosen) = entries.get(cur_idx) {
-                        let act = InputAction::JumpToHost {
-                            host_id: chosen.host_id.clone(),
-                            session_id: chosen.session_id.clone(),
-                            window_id: chosen.window_id.clone(),
-                            block_id: chosen.block_id.clone(),
-                        };
-                        self.mode = UiMode::Terminal;
-                        return act;
-                    }
-                    *searching = false;
-                }
-                KeyCode::Up => {
-                    if count > 0 {
-                        let next = cur_idx.saturating_sub(1);
-                        *selected_block_id = Some(entries[next].block_id.clone());
-                    }
-                }
-                KeyCode::Down => {
-                    if count > 0 {
-                        let next = (cur_idx + 1).min(count - 1);
-                        *selected_block_id = Some(entries[next].block_id.clone());
-                    }
-                }
-                KeyCode::Backspace => {
-                    query.pop();
-                    *selected_block_id = None;
-                }
-                KeyCode::Char('u') if ctrl => {
-                    query.clear();
-                    *selected_block_id = None;
-                }
-                KeyCode::Char(c) if !ctrl => {
-                    query.push(c);
-                    *selected_block_id = None;
-                }
-                _ => {}
+        let alt = event.modifiers.contains(KeyModifiers::ALT);
+        let entries = palette::entries(query, *filter, dest.as_ref(), snap);
+        let cur = palette::selected_index(&entries, selected.as_deref());
+        let mut select = |idx: usize| {
+            if let Some(e) = entries.get(idx) {
+                *selected = Some(e.key());
             }
-            return InputAction::ModeChanged;
-        }
-
+        };
         match event.code {
-            KeyCode::Esc | KeyCode::Char('q') => {
-                if !query.is_empty() && event.code == KeyCode::Esc {
-                    query.clear();
-                    *selected_block_id = None;
-                } else {
-                    self.mode = UiMode::Terminal;
-                }
-            }
-            KeyCode::Char('/') => {
-                *searching = true;
+            KeyCode::Esc => {
+                self.mode = UiMode::Terminal;
             }
             KeyCode::Enter => {
-                if let Some(chosen) = entries.get(cur_idx) {
-                    let act = InputAction::JumpToHost {
-                        host_id: chosen.host_id.clone(),
-                        session_id: chosen.session_id.clone(),
-                        window_id: chosen.window_id.clone(),
-                        block_id: chosen.block_id.clone(),
-                    };
-                    self.mode = UiMode::Terminal;
-                    return act;
-                }
-            }
-            KeyCode::Char('j') | KeyCode::Down => {
-                if count > 0 {
-                    let next = (cur_idx + 1).min(count - 1);
-                    *selected_block_id = Some(entries[next].block_id.clone());
-                }
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                if count > 0 {
-                    let next = cur_idx.saturating_sub(1);
-                    *selected_block_id = Some(entries[next].block_id.clone());
-                }
-            }
-            KeyCode::PageDown => {
-                if count > 0 {
-                    let next = (cur_idx + 8).min(count - 1);
-                    *selected_block_id = Some(entries[next].block_id.clone());
-                }
-            }
-            KeyCode::PageUp => {
-                if count > 0 {
-                    let next = cur_idx.saturating_sub(8);
-                    *selected_block_id = Some(entries[next].block_id.clone());
-                }
-            }
-            // Left/Right jump to the first row of the previous/next session section without wrapping.
-            KeyCode::Left => {
-                if let Some(cur) = entries.get(cur_idx) {
-                    let cur_sid = &cur.session_id;
-                    if let Some(prev_end) = entries[..cur_idx]
-                        .iter()
-                        .rposition(|e| &e.session_id != cur_sid)
-                    {
-                        let prev_sid = &entries[prev_end].session_id;
-                        let section_start = entries[..=prev_end]
-                            .iter()
-                            .position(|e| &e.session_id == prev_sid)
-                            .unwrap_or(prev_end);
-                        *selected_block_id = Some(entries[section_start].block_id.clone());
-                    }
-                }
-            }
-            KeyCode::Right => {
-                if let Some(cur) = entries.get(cur_idx) {
-                    let cur_sid = &cur.session_id;
-                    if let Some(rel) = entries[cur_idx + 1..]
-                        .iter()
-                        .position(|e| &e.session_id != cur_sid)
-                    {
-                        *selected_block_id = Some(entries[cur_idx + 1 + rel].block_id.clone());
-                    }
-                }
-            }
-            // State quick-filters: b/e/w/d/i/a
-            KeyCode::Char('b') => {
-                *filter = GotoFilter::Blocked;
-                *selected_block_id = None;
-            }
-            KeyCode::Char('e') => {
-                *filter = GotoFilter::Error;
-                *selected_block_id = None;
-            }
-            KeyCode::Char('w') => {
-                *filter = GotoFilter::Working;
-                *selected_block_id = None;
-            }
-            KeyCode::Char('d') => {
-                *filter = GotoFilter::Done;
-                *selected_block_id = None;
-            }
-            KeyCode::Char('i') => {
-                *filter = GotoFilter::Idle;
-                *selected_block_id = None;
-            }
-            KeyCode::Char('a') => {
-                *filter = GotoFilter::All;
-                *selected_block_id = None;
-            }
-            // `s` cycles session filter (None -> s1 -> s2 -> ... -> None) for >10 sessions.
-            KeyCode::Char('s') => {
-                let sids: Vec<String> = snap
-                    .sessions
-                    .iter()
-                    .map(|s| s.session_id.clone())
-                    .collect();
-                *session_filter = match session_filter.as_deref() {
-                    None => sids.first().cloned(),
-                    Some(cur) => sids
-                        .iter()
-                        .position(|s| s == cur)
-                        .and_then(|pos| sids.get(pos + 1).cloned()),
+                let Some(entry) = entries.into_iter().nth(cur) else {
+                    return InputAction::ModeChanged;
                 };
-                *selected_block_id = None;
+                self.mode = UiMode::Terminal;
+                return match self.run_palette_entry(entry, snap) {
+                    InputAction::None => InputAction::ModeChanged,
+                    act => act,
+                };
             }
-            _ => {}
+            KeyCode::Up => select(cur.saturating_sub(1)),
+            KeyCode::Down => select((cur + 1).min(entries.len().saturating_sub(1))),
+            KeyCode::PageUp => select(cur.saturating_sub(8)),
+            KeyCode::PageDown => select((cur + 8).min(entries.len().saturating_sub(1))),
+            KeyCode::Char('p') if ctrl => select(cur.saturating_sub(1)),
+            KeyCode::Char('n') if ctrl => select((cur + 1).min(entries.len().saturating_sub(1))),
+            // Goto view: Tab cycles the agent-state filter.
+            KeyCode::Tab if dest.is_none() && !query.starts_with('>') => {
+                *filter = filter.next();
+                *selected = None;
+            }
+            KeyCode::Backspace => {
+                query.pop();
+                *selected = None;
+            }
+            KeyCode::Char('u') if ctrl => {
+                query.clear();
+                *selected = None;
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                query.push(c);
+                *selected = None;
+            }
+            _ => return InputAction::None,
         }
         InputAction::ModeChanged
     }
@@ -2166,10 +2026,16 @@ impl InputRouter {
     }
 
     fn handle_confirm_key(&mut self, event: KeyEvent) -> InputAction {
-        let UiMode::Confirm { action, .. } = self.mode.clone() else {
+        let UiMode::Confirm {
+            action, opened_at, ..
+        } = self.mode.clone()
+        else {
             return InputAction::None;
         };
+        // A held key (repeat) or a press racing the dialog open must not accept it.
+        let fresh = event.kind == KeyEventKind::Press && opened_at.elapsed() >= CONFIRM_ARM_DELAY;
         match event.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter if !fresh => InputAction::None,
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 self.mode = UiMode::Terminal;
                 match action {
@@ -2868,7 +2734,7 @@ mod tests {
     }
 
     #[test]
-    fn goto_picker_filters_section_jumps_and_emits_jump_to() {
+    fn palette_switches_views_filters_and_runs_entries() {
         let mut snap = empty_snap();
         snap.sessions = vec![
             crate::rex::state::SessionItem {
@@ -2895,7 +2761,7 @@ mod tests {
             },
         ];
         snap.goto_entries = vec![
-            GotoEntry {
+            crate::rex::activity::GotoEntry {
                 host_id: "local".into(),
                 host_label: "local".into(),
                 session_id: "s1".into(),
@@ -2914,7 +2780,7 @@ mod tests {
                 unseen_bell: false,
                 is_active: true,
             },
-            GotoEntry {
+            crate::rex::activity::GotoEntry {
                 host_id: "local".into(),
                 host_label: "local".into(),
                 session_id: "s2".into(),
@@ -2947,13 +2813,12 @@ mod tests {
             false,
             &snap,
         );
-        // Right jumps to next session section (`s2`, `b2`).
-        router.handle_key(
-            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
-            false,
-            &snap,
-        );
-        match router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap) {
+        let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        // Goto view: typing filters panes across sessions; Enter jumps.
+        for c in "tail".chars() {
+            router.handle_key(key(KeyCode::Char(c)), false, &snap);
+        }
+        match router.handle_key(key(KeyCode::Enter), false, &snap) {
             InputAction::JumpToHost {
                 host_id,
                 session_id,
@@ -2967,6 +2832,83 @@ mod tests {
             }
             other => panic!("expected JumpToHost, got {other:?}"),
         }
+
+        // Commands view (`>`): Tab filter does not apply; Enter runs the selected command.
+        router.run_command(Command::PaletteCommands, &Target::Focused, &snap);
+        for c in "new tab".chars() {
+            router.handle_key(key(KeyCode::Char(c)), false, &snap);
+        }
+        assert!(matches!(
+            router.handle_key(key(KeyCode::Enter), false, &snap),
+            InputAction::Host(HostCommand::NewWindow)
+        ));
+        assert_eq!(router.mode(), &UiMode::Terminal);
+
+        // Deleting `>` switches to the goto view; Tab cycles the state filter there.
+        router.run_command(Command::PaletteCommands, &Target::Focused, &snap);
+        router.handle_key(key(KeyCode::Backspace), false, &snap);
+        router.handle_key(key(KeyCode::Tab), false, &snap);
+        let UiMode::Palette { query, filter, .. } = router.mode().clone() else {
+            panic!("palette closed");
+        };
+        assert_eq!((query.as_str(), filter), ("", GotoFilter::Blocked));
+        match router.handle_key(key(KeyCode::Enter), false, &snap) {
+            InputAction::JumpToHost { block_id, .. } => assert_eq!(block_id, "b1"),
+            other => panic!("expected blocked pane, got {other:?}"),
+        }
+    }
+
+    /// Destination picker for "Move Tab to Session…" lists other sessions.
+    #[test]
+    fn move_tab_to_session_picker_transfers() {
+        let mut snap = empty_snap();
+        for (sid, active) in [("s1", true), ("s2", false)] {
+            snap.sessions.push(crate::rex::state::SessionItem {
+                session_id: sid.into(),
+                label: sid.into(),
+                active,
+                state: crate::rex::activity::ProgramState::Idle,
+                attention_state: None,
+                blocked_kind: None,
+                progress: None,
+                unseen_bell: false,
+                attention_count: 0,
+            });
+        }
+        let mut router =
+            InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), false);
+        let target = Target::Window {
+            window_id: "w1".into(),
+            label: "agents".into(),
+        };
+        router.run_command(Command::TabMoveToSession, &target, &snap);
+        match router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap) {
+            InputAction::Host(HostCommand::TransferWindow {
+                window_id,
+                to_session_id,
+            }) => assert_eq!((window_id.as_str(), to_session_id.as_str()), ("w1", "s2")),
+            other => panic!("expected TransferWindow, got {other:?}"),
+        }
+    }
+
+    /// A held Enter (repeat) or a press within the arm delay must not accept a confirmation.
+    #[test]
+    fn confirm_needs_fresh_press() {
+        let snap = empty_snap();
+        let mut router =
+            InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "always".into(), true);
+        router.request_close_block("b1".into(), "pane", &snap);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(router.handle_key(enter, false, &snap), InputAction::None));
+        if let UiMode::Confirm { opened_at, .. } = &mut router.mode {
+            *opened_at -= CONFIRM_ARM_DELAY;
+        }
+        let repeat = KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert!(matches!(router.handle_key(repeat, false, &snap), InputAction::None));
+        assert!(matches!(
+            router.handle_key(enter, false, &snap),
+            InputAction::Host(HostCommand::CloseBlock { .. })
+        ));
     }
 
     #[test]
@@ -3266,14 +3208,12 @@ mod tests {
             0,
             vec![ContextMenuItem {
                 label: "Destroy".into(),
-                action: MenuAction::Run(
-                    Command::SessionDestroy,
-                    Target::Session {
-                        host_id: "studio".into(),
-                        session_id: "s9".into(),
-                        label: "remote".into(),
-                    },
-                ),
+                cmd: Command::SessionDestroy,
+                target: Target::Session {
+                    host_id: "studio".into(),
+                    session_id: "s9".into(),
+                    label: "remote".into(),
+                },
             }],
         );
         match router.execute_context_menu_index(0, &snap) {

@@ -2,6 +2,19 @@
 //! the command palette and context menus. Execution lives in `InputRouter::run_command`.
 
 use crate::{rex::host::HostSnapshot, ui::layout::NavDirection};
+use std::{collections::HashMap, sync::OnceLock};
+
+static CHORD_LABELS: OnceLock<HashMap<Command, String>> = OnceLock::new();
+
+/// Record the effective keymap's display labels once at startup (palette and hints read them).
+pub fn set_chord_labels(labels: HashMap<Command, String>) {
+    let _ = CHORD_LABELS.set(labels);
+}
+
+/// The chord bound to `cmd`, for display (`ctrl+shift+t`).
+pub fn chord_label(cmd: Command) -> Option<String> {
+    CHORD_LABELS.get()?.get(&cmd).cloned()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Category {

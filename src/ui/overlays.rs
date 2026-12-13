@@ -1,7 +1,7 @@
 use crate::{
-    input::keys::{
-        ContextMenuItem, UiMode, filtered_goto_entries, filtered_rex_prompt_items,
-        resolve_goto_selection,
+    input::{
+        keys::{ContextMenuItem, UiMode, filtered_rex_prompt_items},
+        palette::{self, Dest, PaletteEntry},
     },
     rex::{
         activity::{GotoFilter, ProgramState},
@@ -10,7 +10,7 @@ use crate::{
         terminal::CursorShape,
     },
     ui::{
-        layout::{ComputedLayout, ContextMenuRowSlot, GotoRowSlot},
+        layout::{ComputedLayout, ContextMenuRowSlot, PaletteRowSlot},
         sidebar::state_badge,
         terminal::{OuterCursor, sanitize_label},
     },
@@ -67,7 +67,7 @@ pub fn help_line_count(filter: &str, snap: &HostSnapshot) -> usize {
 }
 
 /// Draw any active modal overlay (`Help`, `Goto`, `Prompt`, `Confirm`) centered over `total`.
-/// Populates `layout.goto_rows` when Goto is active and returns an `OuterCursor` for text prompts.
+/// Populates `layout.palette_rows` when the palette is active and returns an `OuterCursor` for text prompts.
 pub fn draw_overlay(
     f: &mut RatatuiFrame<'_>,
     total: Rect,
@@ -85,26 +85,21 @@ pub fn draw_overlay(
             draw_help_overlay(f, total, filter, *scroll, *searching, snap, prefix_label);
             None
         }
-        UiMode::Goto {
+        UiMode::Palette {
             query,
-            searching,
             filter,
-            session_filter,
-            selected_block_id,
-        } => {
-            draw_goto_overlay(
-                f,
-                total,
-                query,
-                *searching,
-                *filter,
-                session_filter.as_deref(),
-                selected_block_id.as_deref(),
-                snap,
-                layout,
-            );
-            None
-        }
+            selected,
+            dest,
+        } => draw_palette_overlay(
+            f,
+            total,
+            query,
+            *filter,
+            selected.as_deref(),
+            dest.as_ref(),
+            snap,
+            layout,
+        ),
         UiMode::ContextMenu {
             title,
             x,
@@ -170,17 +165,16 @@ fn centered_rect(total: Rect, width: u16, height: u16) -> Rect {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_goto_overlay(
+fn draw_palette_overlay(
     f: &mut RatatuiFrame<'_>,
     total: Rect,
     query: &str,
-    searching: bool,
     filter: GotoFilter,
-    session_filter: Option<&str>,
-    selected_block_id: Option<&str>,
+    selected: Option<&str>,
+    dest: Option<&Dest>,
     snap: &HostSnapshot,
     layout: &mut ComputedLayout,
-) {
+) -> Option<OuterCursor> {
     let w = (total.width * 4 / 5).clamp(52, 92);
     let h = (total.height * 4 / 5).clamp(12, 28);
     let area = centered_rect(total, w, h);
@@ -188,141 +182,129 @@ fn draw_goto_overlay(
 
     let block = Block::default()
         .borders(Borders::ALL)
-        .title(" Go To Pane / Agent ")
+        .title(palette::title(query, dest))
         .border_style(Style::default().fg(Color::Cyan));
     let inner = block.inner(area);
     f.render_widget(block, area);
-
     if inner.width < 10 || inner.height < 5 {
-        return;
+        return None;
     }
 
-    let entries = filtered_goto_entries(snap, query, filter, session_filter);
-    let clamped_sel = resolve_goto_selection(&entries, selected_block_id);
-
+    let goto_view = dest.is_none() && !query.starts_with('>');
+    let entries = palette::entries(query, filter, dest, snap);
+    let sel = palette::selected_index(&entries, selected);
     let buf = f.buffer_mut();
     let iw = usize::from(inner.width);
 
-    // Row 0: Search & state filter bar.
-    let sess_tag = session_filter
-        .and_then(|sid| snap.sessions.iter().find(|s| s.session_id == sid))
-        .map(|s| format!(" · session:{}", sanitize_label(&s.label, 14)))
-        .unwrap_or_default();
-    let bar_text = if searching {
-        format!(
-            "Search: /{}_  [filter: {}]{sess_tag}",
-            sanitize_label(query, 28),
-            filter.label()
-        )
-    } else if !query.is_empty() {
-        format!(
-            "Query: `{}`  [filter: {}]{sess_tag}  (/ edit, b/e/w/d/i/a, s)",
-            sanitize_label(query, 20),
-            filter.label()
-        )
+    // Row 0: query input (cursor at end) + view hint on the right.
+    let shown_query = sanitize_label(query, iw.saturating_sub(24));
+    buf.set_string(inner.x, inner.y, &shown_query, Style::default().fg(Color::White));
+    let hint = if goto_view {
+        format!("[{}] Tab filter · > commands", filter.label())
+    } else if dest.is_none() {
+        "⌫ > to go to panes".to_owned()
     } else {
-        format!(
-            "Filter: [{}]{sess_tag}  (/ search · b/e/w/d/i/a state · s session · ←/→ group)",
-            filter.label()
-        )
+        String::new()
     };
-    buf.set_string(
-        inner.x,
-        inner.y,
-        sanitize_label(&bar_text, iw),
-        Style::default().fg(Color::Yellow),
-    );
+    let hint = sanitize_label(&hint, iw.saturating_sub(shown_query.chars().count() + 2));
+    let hint_x = inner.x + inner.width.saturating_sub(hint.chars().count() as u16);
+    buf.set_string(hint_x, inner.y, &hint, Style::default().fg(Color::DarkGray));
 
-    // Reserve top 1 row for search bar and bottom 2 rows for divider + location footer.
+    // Reserve the top row for the input and the bottom 2 rows for divider + footer.
     let list_y = inner.y + 1;
     let list_h = usize::from(inner.height.saturating_sub(3));
     let footer_div_y = inner.y + inner.height - 2;
     let footer_y = inner.y + inner.height - 1;
 
-    // Build flattened display rows (session headers + block entries).
-    enum DisplayRow<'a> {
-        Header(&'a str),
-        Entry {
-            idx: usize,
-            entry: &'a crate::rex::activity::GotoEntry,
-        },
-    }
-    let mut rows: Vec<DisplayRow<'_>> = Vec::new();
+    // Goto view groups panes under session headers.
+    let mut rows: Vec<Option<usize>> = Vec::new();
+    let mut header_labels: Vec<String> = Vec::new();
     let mut last_sid: Option<&str> = None;
-    let mut selected_display_row: usize = 0;
+    let mut selected_row = 0;
     for (idx, entry) in entries.iter().enumerate() {
-        if last_sid != Some(entry.session_id.as_str()) {
-            rows.push(DisplayRow::Header(&entry.session_label));
-            last_sid = Some(&entry.session_id);
+        if let PaletteEntry::Goto(e) = entry
+            && last_sid != Some(e.session_id.as_str())
+        {
+            rows.push(None);
+            header_labels.push(e.session_label.clone());
+            last_sid = Some(&e.session_id);
         }
-        if idx == clamped_sel {
-            selected_display_row = rows.len();
+        if idx == sel {
+            selected_row = rows.len();
         }
-        rows.push(DisplayRow::Entry { idx, entry });
+        rows.push(Some(idx));
     }
 
     if rows.is_empty() {
-        buf.set_string(
-            inner.x + 1,
-            list_y,
-            sanitize_label("No matching panes.", iw.saturating_sub(2)),
-            Style::default().fg(Color::DarkGray),
-        );
+        let empty = if goto_view { "No matching panes." } else { "No matches." };
+        buf.set_string(inner.x + 1, list_y, empty, Style::default().fg(Color::DarkGray));
     } else if list_h > 0 {
-        let scroll_top = if selected_display_row >= list_h {
-            selected_display_row + 1 - list_h
-        } else {
-            0
-        };
+        let scroll_top = (selected_row + 1).saturating_sub(list_h);
+        let mut header_iter = header_labels.iter().skip(
+            rows[..scroll_top].iter().filter(|r| r.is_none()).count(),
+        );
         for (offset, row) in rows.iter().skip(scroll_top).take(list_h).enumerate() {
             let y = list_y + offset as u16;
-            match row {
-                DisplayRow::Header(sess_name) => {
-                    let hdr = format!("▾ {}", sanitize_label(sess_name, iw.saturating_sub(2)));
-                    buf.set_string(
-                        inner.x,
-                        y,
-                        hdr,
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    );
+            let Some(idx) = *row else {
+                let label = header_iter.next().map(String::as_str).unwrap_or("");
+                buf.set_string(
+                    inner.x,
+                    y,
+                    format!("▾ {}", sanitize_label(label, iw.saturating_sub(2))),
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                );
+                continue;
+            };
+            let entry = &entries[idx];
+            let is_sel = idx == sel;
+            let row_rect = Rect::new(inner.x, y, inner.width, 1);
+            layout.palette_rows.push(PaletteRowSlot {
+                key: entry.key(),
+                rect: row_rect,
+            });
+            let row_style = if is_sel {
+                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            for x in row_rect.x..row_rect.x + row_rect.width {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.set_symbol(" ").set_style(row_style);
                 }
-                DisplayRow::Entry { idx, entry } => {
-                    let is_sel = *idx == clamped_sel;
-                    let row_rect = Rect::new(inner.x, y, inner.width, 1);
-                    layout.goto_rows.push(GotoRowSlot {
-                        host_id: entry.host_id.clone(),
-                        session_id: entry.session_id.clone(),
-                        window_id: entry.window_id.clone(),
-                        block_id: entry.block_id.clone(),
-                        rect: row_rect,
-                    });
-
-                    let (glyph, glyph_color) = state_badge(entry.state, entry.unseen_bell);
-                    let row_style = if is_sel {
-                        Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(Color::White)
+            }
+            let dim = if is_sel { row_style } else { Style::default().fg(Color::DarkGray) };
+            match entry {
+                PaletteEntry::Command {
+                    title,
+                    category,
+                    chord,
+                    ..
+                } => {
+                    let right = match chord {
+                        Some(c) => format!("{category}  {c} "),
+                        None => format!("{category} "),
                     };
-                    for x in row_rect.x..row_rect.x + row_rect.width {
-                        if let Some(cell) = buf.cell_mut((x, y)) {
-                            cell.set_symbol(" ").set_style(row_style);
-                        }
-                    }
-
+                    let right = sanitize_label(&right, iw / 2);
+                    let rw = right.chars().count();
+                    buf.set_string(
+                        inner.x + 1,
+                        y,
+                        sanitize_label(title, iw.saturating_sub(rw + 2)),
+                        row_style,
+                    );
+                    buf.set_string(inner.x + inner.width - rw as u16, y, right, dim);
+                }
+                PaletteEntry::Destination { label, .. } => {
+                    buf.set_string(inner.x + 1, y, sanitize_label(label, iw.saturating_sub(1)), row_style);
+                }
+                PaletteEntry::Goto(entry) => {
+                    let (glyph, glyph_color) = state_badge(entry.state, entry.unseen_bell);
                     let glyph_style = if is_sel {
                         row_style
                     } else {
-                        Style::default()
-                            .fg(glyph_color)
-                            .add_modifier(Modifier::BOLD)
+                        Style::default().fg(glyph_color).add_modifier(Modifier::BOLD)
                     };
                     buf.set_string(inner.x + 2, y, glyph, glyph_style);
-
                     let app_or_proc = entry
                         .app_name
                         .as_deref()
@@ -361,33 +343,26 @@ fn draw_goto_overlay(
         }
     }
 
-    // Footer separator + selected entry's full location & status message.
     for x in inner.x..inner.x + inner.width {
         if let Some(cell) = buf.cell_mut((x, footer_div_y)) {
-            cell.set_symbol("─")
-                .set_style(Style::default().fg(Color::DarkGray));
+            cell.set_symbol("─").set_style(Style::default().fg(Color::DarkGray));
         }
     }
-    let footer_text = if let Some(sel) = entries.get(clamped_sel) {
-        let cwd = sel.cwd.as_deref().unwrap_or("~");
-        let msg = sel
-            .status_msg
-            .as_deref()
-            .map(|m| format!(" · {m}"))
-            .unwrap_or_default();
-        if snap.host_groups.len() > 1 {
-            format!(
-                "{} · {} · {} · {}{msg}",
-                sel.host_label, sel.session_label, sel.window_label, cwd
-            )
-        } else {
-            format!(
-                "{} · {} · {}{msg}",
-                sel.session_label, sel.window_label, cwd
-            )
+    let footer_text = match entries.get(sel) {
+        Some(PaletteEntry::Goto(sel)) => {
+            let cwd = sel.cwd.as_deref().unwrap_or("~");
+            let msg = sel.status_msg.as_deref().map(|m| format!(" · {m}")).unwrap_or_default();
+            if snap.host_groups.len() > 1 {
+                format!("{} · {} · {} · {}{msg}", sel.host_label, sel.session_label, sel.window_label, cwd)
+            } else {
+                format!("{} · {} · {}{msg}", sel.session_label, sel.window_label, cwd)
+            }
         }
-    } else {
-        "Enter: jump · Esc: close".to_owned()
+        _ if !goto_view && dest.is_none() && !snap.shadowed_bindings.is_empty() => format!(
+            "⚠ rtui shortcuts shadow rex bindings: {}",
+            snap.shadowed_bindings.join(" · ")
+        ),
+        _ => "Enter run · ↑↓ select · Esc close".to_owned(),
     };
     buf.set_string(
         inner.x,
@@ -395,6 +370,14 @@ fn draw_goto_overlay(
         sanitize_label(&footer_text, iw),
         Style::default().fg(Color::Gray),
     );
+
+    let cursor_x = inner.x + (shown_query.chars().count() as u16).min(inner.width.saturating_sub(1));
+    Some(OuterCursor {
+        x: cursor_x,
+        y: inner.y,
+        blinking: true,
+        shape: CursorShape::Bar,
+    })
 }
 
 fn draw_help_overlay(
@@ -610,12 +593,17 @@ fn draw_context_menu(
     if items.is_empty() || total.width < 12 || total.height < 4 {
         return;
     }
+    let chords: Vec<String> = items
+        .iter()
+        .map(|i| crate::commands::chord_label(i.cmd).unwrap_or_default())
+        .collect();
     let max_label = items
         .iter()
-        .map(|i| i.label.chars().count())
+        .zip(&chords)
+        .map(|(i, c)| i.label.chars().count() + if c.is_empty() { 0 } else { c.chars().count() + 2 })
         .max()
         .unwrap_or(10)
-        .clamp(12, 34);
+        .clamp(12, 50);
     let w = ((max_label + 4) as u16).min(total.width);
     let h = ((items.len() + 2) as u16).min(total.height);
     let max_x = total.x + total.width.saturating_sub(w);
@@ -633,8 +621,11 @@ fn draw_context_menu(
 
     let buf = f.buffer_mut();
     let iw = usize::from(inner.width);
-    for (idx, item) in items.iter().take(usize::from(inner.height)).enumerate() {
-        let y = inner.y + idx as u16;
+    // Scroll so the selected row stays visible when the menu is taller than the screen.
+    let visible = usize::from(inner.height);
+    let top = (selected + 1).saturating_sub(visible);
+    for (idx, item) in items.iter().enumerate().skip(top).take(visible) {
+        let y = inner.y + (idx - top) as u16;
         let row_rect = Rect::new(inner.x, y, inner.width, 1);
         layout
             .context_menu_rows
@@ -654,8 +645,14 @@ fn draw_context_menu(
                 cell.set_symbol(" ").set_style(style);
             }
         }
-        let text = sanitize_label(&format!(" {}", item.label), iw);
+        let chord = &chords[idx];
+        let cw = if chord.is_empty() { 0 } else { chord.chars().count() + 1 };
+        let text = sanitize_label(&format!(" {}", item.label), iw.saturating_sub(cw));
         buf.set_string(inner.x, y, text, style);
+        if cw > 0 && cw < iw {
+            let dim = if is_sel { style } else { style.fg(Color::DarkGray) };
+            buf.set_string(inner.x + (iw - cw) as u16, y, chord, dim);
+        }
     }
 }
 

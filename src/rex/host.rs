@@ -29,7 +29,7 @@ use rexrs::api::{
     session::{
         Attach, Bootstrap, BootstrapDataTicket, Bounds, CloseWindow, Create, CreateInitialWindow,
         DescribeBlock, Destroy, DisownBlock, FloatBlock, FocusBlock, List as SessionList,
-        MoveWindow, NewSplit, NewWindow, OwnBlock, RaiseLayer, ResizeLayer, ResizePane,
+        MoveBlock, MoveWindow, NewSplit, NewWindow, OwnBlock, RaiseLayer, ResizeLayer, ResizePane,
         SetLabel, SetLayerState, SetWindowLabel, SwapBlocks, TransferWindow,
         View as SessionView, ViewLayoutNode, ZoomBlock,
     },
@@ -338,6 +338,13 @@ pub enum HostCommand {
     SwapBlocks {
         block_id: String,
         other_block_id: String,
+    },
+    /// `session.move_block`: place `block_id` beside `anchor_block_id` (any window of the session).
+    MoveBlock {
+        block_id: String,
+        anchor_block_id: String,
+        direction: SplitDirection,
+        side: Side,
     },
     ToggleZoom {
         block_id: Option<String>,
@@ -2161,6 +2168,31 @@ async fn run_connected_session(
                                     pending_resize_at = Some(Instant::now());
                                 }
                                 Err(err) => set_notice(&mut notice, format!("Swap failed: {err:#}")),
+                            }
+                        }
+                    }
+                    HostCommand::MoveBlock { block_id, anchor_block_id, direction, side } => {
+                        if let Some(sid) = state.active_session_id.clone() {
+                            let mut req = MoveBlock::new(&sid, &block_id, &anchor_block_id).direction(direction);
+                            req.side = Some(side);
+                            match call_timed(&mut client, req).await {
+                                Ok(_) => {
+                                    if let Ok(view_reply) = call_with_seq_timed(&mut client, SessionView::new(&sid)).await {
+                                        state.apply_view(&sid, view_reply.value, view_reply.seq);
+                                    }
+                                    last_sent_resize.clear();
+                                    sync_active_window_resources(
+                                        config,
+                                        &mut client,
+                                        &mut state,
+                                        &mut bootstrap_tickets,
+                                        &mut active_streams,
+                                        &mut stream_errors,
+                                        &stream_sig_tx,
+                                    ).await;
+                                    pending_resize_at = Some(Instant::now());
+                                }
+                                Err(err) => set_notice(&mut notice, format!("Move failed: {err:#}")),
                             }
                         }
                     }
