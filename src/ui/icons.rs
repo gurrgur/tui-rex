@@ -4,19 +4,6 @@
 //! off-centre. The split buttons therefore use JetBrains Mono's own box glyphs in every set.
 
 use crate::ui::layout::HeaderButton;
-use ratatui::{buffer::Buffer, layout::Rect, style::{Color, Style}};
-
-pub(crate) fn draw_plus(buf: &mut Buffer, rect: Rect, icons: IconSet, fill: Color, surrounding: Color) {
-    let body = Style::default().fg(Color::White).bg(fill);
-    if icons == IconSet::Nerd {
-        let cap = Style::default().fg(fill).bg(surrounding);
-        buf.set_string(rect.x, rect.y, "\u{e0b6}", cap);
-        buf.set_string(rect.x + 1, rect.y, "+", body);
-        buf.set_string(rect.x + 2, rect.y, "\u{e0b4}", cap);
-    } else {
-        buf.set_string(rect.x, rect.y, " + ", body);
-    }
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IconSet {

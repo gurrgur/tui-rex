@@ -40,7 +40,6 @@ pub fn draw_sidebar(
     f: &mut RatatuiFrame<'_>,
     snap: &HostSnapshot,
     layout: &mut ComputedLayout,
-    icons: crate::ui::icons::IconSet,
 ) {
     let Some(area) = layout.sidebar_rect else {
         return;
@@ -66,11 +65,12 @@ pub fn draw_sidebar(
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
     );
+    let btn_style = Style::default().fg(Color::White).bg(Color::DarkGray);
     let multi_host = snap.host_groups.len() > 1;
     // `+` on the title creates a session on the active host (per-host `+` when multi-host).
     if !multi_host && area.width >= 12 {
         let r = Rect::new(area.x + area.width - 3, area.y, 3, 1);
-        crate::ui::icons::draw_plus(buf, r, icons, Color::DarkGray, Color::Reset);
+        buf.set_string(r.x, r.y, " + ", btn_style);
         layout.new_session_btns.push((r, None));
     }
 
@@ -112,7 +112,7 @@ pub fn draw_sidebar(
             );
             if area.width >= 12 {
                 let r = Rect::new(area.x + area.width - 3, row_y, 3, 1);
-                crate::ui::icons::draw_plus(buf, r, icons, Color::DarkGray, Color::Reset);
+                buf.set_string(r.x, r.y, " + ", btn_style);
                 layout.new_session_btns.push((r, Some(group.host_id.clone())));
             }
             row_y += 1;
@@ -272,12 +272,11 @@ mod tests {
                 sidebar_rect: Some(Rect::new(0, 0, 30, 4)),
                 ..Default::default()
             };
-            draw_sidebar(f, &snap, &mut layout, crate::ui::icons::IconSet::Nerd);
+            draw_sidebar(f, &snap, &mut layout);
         })
         .unwrap();
         let buf = term.backend().buffer();
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
-        assert!(text.contains("\u{e0b6}+\u{e0b4}"), "{text}");
         assert!(!text.contains("working"), "{text}");
         assert!(buf.content().iter().any(|c| c.symbol() == "●" && c.fg == Color::Green));
     }
