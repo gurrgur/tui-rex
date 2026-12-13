@@ -6,7 +6,7 @@ use crate::{
     },
     ui::{
         layout::{ComputedLayout, MinimizedLayerChipSlot, TabSlot},
-        sidebar::state_badge,
+        sidebar::{is_dot, state_badge},
         terminal::sanitize_label,
     },
 };
@@ -164,6 +164,11 @@ pub fn draw_tab_bar(
         let pill = format!(" {prefix}{clean_name}{state_suffix}{prog_suffix}{zoom_mark} ");
         let pill_w = display_width(&pill) as u16;
         let style = tab_style(win.active, win.state, win.unseen_bell);
+        // Cell of the state dot inside the pill (coloured after the pill is drawn).
+        let dot = (is_dot(win.state)).then(|| {
+            let (_, color) = state_badge(win.state, win.unseen_bell);
+            (x + display_width(&format!(" {prefix}{clean_name} ")) as u16, color)
+        });
 
         if x + pill_w > tab_limit {
             let avail = tab_limit.saturating_sub(x);
@@ -172,6 +177,7 @@ pub fn draw_tab_bar(
             }
             let truncated = sanitize_label(&pill, usize::from(avail));
             buf.set_string(x, area.y, &truncated, style);
+            color_dot(buf, dot, x + avail, area.y);
             layout.tabs.push(TabSlot {
                 window_id: win.window_id.clone(),
                 rect: Rect::new(x, area.y, avail, 1),
@@ -180,6 +186,7 @@ pub fn draw_tab_bar(
             break;
         }
         buf.set_string(x, area.y, &pill, style);
+        color_dot(buf, dot, x + pill_w, area.y);
         layout.tabs.push(TabSlot {
             window_id: win.window_id.clone(),
             rect: Rect::new(x, area.y, pill_w, 1),
@@ -199,6 +206,17 @@ pub fn draw_tab_bar(
     }
 }
 
+/// Recolour the state dot at `dot.0` (if it was drawn left of `end`), keeping the pill's bg.
+fn color_dot(buf: &mut ratatui::buffer::Buffer, dot: Option<(u16, Color)>, end: u16, y: u16) {
+    if let Some((dx, color)) = dot
+        && dx < end
+        && let Some(cell) = buf.cell_mut((dx, y))
+        && cell.symbol() == "●"
+    {
+        cell.set_fg(color);
+    }
+}
+
 fn tab_style(active: bool, state: ProgramState, unseen_bell: bool) -> Style {
     if active {
         return crate::ui::terminal::ACTIVE_STYLE;
@@ -212,11 +230,9 @@ fn tab_style(active: bool, state: ProgramState, unseen_bell: bool) -> Style {
             .fg(Color::White)
             .bg(Color::Red)
             .add_modifier(Modifier::BOLD),
-        ProgramState::Done => Style::default()
-            .fg(Color::Black)
-            .bg(Color::Green)
-            .add_modifier(Modifier::BOLD),
-        ProgramState::Working => Style::default().fg(Color::Cyan).bg(Color::DarkGray),
+        ProgramState::Done | ProgramState::Working => {
+            Style::default().fg(Color::Gray).bg(Color::DarkGray)
+        }
         ProgramState::Idle if unseen_bell => Style::default().fg(Color::Yellow).bg(Color::DarkGray),
         ProgramState::Idle => Style::default().fg(Color::Gray).bg(Color::DarkGray),
     }
@@ -232,4 +248,48 @@ fn display_width(s: &str) -> usize {
         i += consumed.max(1);
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rex::state::WindowTab;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn working_and_done_tabs_show_green_and_yellow_dots() {
+        let tab = |id: &str, state| WindowTab {
+            window_id: id.into(),
+            label: id.into(),
+            active: id == "a",
+            zoomed: false,
+            pane_count: 1,
+            state,
+            blocked_kind: None,
+            progress: None,
+            unseen_bell: false,
+            anchor_block_id: None,
+        };
+        let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
+        snap.status = ConnectionStatus::Connected;
+        snap.windows = vec![tab("a", ProgramState::Working), tab("b", ProgramState::Done)];
+        let mut term = Terminal::new(TestBackend::new(60, 1)).unwrap();
+        term.draw(|f| {
+            let mut layout = ComputedLayout {
+                tab_bar_rect: Rect::new(0, 0, 60, 1),
+                ..Default::default()
+            };
+            draw_tab_bar(f, &snap, &mut layout, &UiMode::Terminal, false);
+        })
+        .unwrap();
+        let dots: Vec<Color> = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .filter(|c| c.symbol() == "●")
+            .map(|c| c.fg)
+            .collect();
+        assert_eq!(dots, [Color::Green, Color::Yellow]);
+    }
 }

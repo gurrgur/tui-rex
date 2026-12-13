@@ -15,16 +15,23 @@ use ratatui::{
     style::{Color, Modifier, Style},
 };
 
-/// Return unambiguous width-1 `(glyph, color)` for a rolled-up agent/program state.
+/// `(glyph, color)` for a rolled-up agent/program state. `●` is East Asian ambiguous width:
+/// one cell everywhere except terminals set to treat ambiguous characters as wide.
 pub fn state_badge(state: ProgramState, unseen_bell: bool) -> (&'static str, Color) {
     match state {
         ProgramState::Blocked => ("!", Color::Yellow),
         ProgramState::Error => ("x", Color::Red),
-        ProgramState::Working => ("*", Color::Cyan),
-        ProgramState::Done => ("+", Color::Green),
+        // Coloured dots: an agent is working (green) / all agents are done (yellow).
+        ProgramState::Working => ("●", Color::Green),
+        ProgramState::Done => ("●", Color::Yellow),
         ProgramState::Idle if unseen_bell => ("~", Color::Yellow),
         ProgramState::Idle => (".", Color::DarkGray),
     }
+}
+
+/// Whether `state` is shown as a coloured dot (working / done).
+pub fn is_dot(state: ProgramState) -> bool {
+    matches!(state, ProgramState::Working | ProgramState::Done)
 }
 
 /// Draw the collapsible left workspace sidebar and vertical border, showing per-session rolled-up
@@ -210,8 +217,11 @@ fn draw_session_row(
 
     let glyph_x = area.x + if indented { 2 } else { 1 };
     let label_x = glyph_x + 2;
-    let glyph_style = if highlighted {
+    // Dots keep their colour on the active row too; other glyphs take the row style.
+    let glyph_style = if highlighted && !is_dot(s.state) {
         base_style
+    } else if highlighted {
+        base_style.fg(glyph_color)
     } else {
         Style::default()
             .fg(glyph_color)
