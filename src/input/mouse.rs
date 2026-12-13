@@ -129,6 +129,12 @@ impl MouseController {
                 }
             } else if matches!(router.mode(), UiMode::ContextMenu { .. }) {
                 match event.kind {
+                    MouseEventKind::ScrollUp if router.scroll_context_menu(-1) => {
+                        actions.push(InputAction::ModeChanged);
+                    }
+                    MouseEventKind::ScrollDown if router.scroll_context_menu(1) => {
+                        actions.push(InputAction::ModeChanged);
+                    }
                     MouseEventKind::Moved => {
                         if let Some(row_hit) = layout
                             .context_menu_rows

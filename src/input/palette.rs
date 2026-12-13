@@ -33,6 +33,12 @@ pub enum PaletteEntry {
         label: String,
         action: HostCommand,
     },
+    /// A session without known panes (empty, or not hydrated yet), so it stays reachable.
+    Session {
+        host_id: String,
+        session_id: String,
+        label: String,
+    },
 }
 
 impl PaletteEntry {
@@ -42,6 +48,11 @@ impl PaletteEntry {
             Self::Command { cmd, .. } => format!("cmd:{}", cmd.id()),
             Self::Goto(e) => format!("goto:{}:{}", e.host_id, e.block_id),
             Self::Destination { key, .. } => format!("dest:{key}"),
+            Self::Session {
+                host_id,
+                session_id,
+                ..
+            } => format!("session:{host_id}:{session_id}"),
         }
     }
 }
@@ -99,10 +110,44 @@ pub fn entries(
         .filter_map(|(i, e)| e.match_score(query).map(|s| (s, i, e)))
         .collect();
     scored.sort_by_key(|(s, i, _)| (*s, *i));
-    scored
+    let mut out: Vec<PaletteEntry> = scored
         .into_iter()
         .map(|(_, _, e)| PaletteEntry::Goto(e.clone()))
-        .collect()
+        .collect();
+    if filter == GotoFilter::All {
+        let sessions: Vec<(&str, &crate::rex::state::SessionItem)> = if snap.host_groups.len() > 1 {
+            snap.host_groups
+                .iter()
+                .flat_map(|g| g.sessions.iter().map(move |s| (g.host_id.as_str(), s)))
+                .collect()
+        } else {
+            snap.sessions
+                .iter()
+                .map(|s| (snap.host_id.as_str(), s))
+                .collect()
+        };
+        let paneless = sessions.into_iter().filter(|(h, s)| {
+            !snap
+                .goto_entries
+                .iter()
+                .any(|e| e.host_id == *h && e.session_id == s.session_id)
+        });
+        out.extend(ranked(
+            paneless
+                .map(|(h, s)| PaletteEntry::Session {
+                    host_id: h.to_owned(),
+                    session_id: s.session_id.clone(),
+                    label: s.label.clone(),
+                })
+                .collect(),
+            query,
+            |e| match e {
+                PaletteEntry::Session { label, .. } => vec![label.clone()],
+                _ => Vec::new(),
+            },
+        ));
+    }
+    out
 }
 
 fn ranked(
@@ -125,39 +170,24 @@ fn ranked(
 
 fn destinations(dest: &Dest, snap: &HostSnapshot) -> Vec<PaletteEntry> {
     match dest {
-        Dest::PaneToTab { block_id } => {
-            let own_window = snap
-                .goto_entries
-                .iter()
-                .find(|e| e.host_id == snap.host_id && e.block_id == *block_id)
-                .map(|e| e.window_id.as_str());
-            snap.windows
-                .iter()
-                .enumerate()
-                .filter(|(_, w)| Some(w.window_id.as_str()) != own_window && !w.active)
-                .filter_map(|(i, w)| {
-                    // Anchor beside the tab's focused pane, else its first known pane.
-                    let in_tab =
-                        |e: &&GotoEntry| e.host_id == snap.host_id && e.window_id == w.window_id;
-                    let anchor = snap
-                        .goto_entries
-                        .iter()
-                        .filter(in_tab)
-                        .find(|e| e.is_active)
-                        .or_else(|| snap.goto_entries.iter().find(in_tab))?;
-                    Some(PaletteEntry::Destination {
-                        key: w.window_id.clone(),
-                        label: format!("{}: {}", i + 1, w.label),
-                        action: HostCommand::MoveBlock {
-                            block_id: block_id.clone(),
-                            anchor_block_id: anchor.block_id.clone(),
-                            direction: SplitDirection::Horizontal,
-                            side: Side::After,
-                        },
-                    })
+        Dest::PaneToTab { block_id } => snap
+            .windows
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| !w.active)
+            .filter_map(|(i, w)| {
+                Some(PaletteEntry::Destination {
+                    key: w.window_id.clone(),
+                    label: format!("{}: {}", i + 1, w.label),
+                    action: HostCommand::MoveBlock {
+                        block_id: block_id.clone(),
+                        anchor_block_id: w.anchor_block_id.clone()?,
+                        direction: SplitDirection::Horizontal,
+                        side: Side::After,
+                    },
                 })
-                .collect()
-        }
+            })
+            .collect(),
         Dest::TabToSession { window_id } => snap
             .sessions
             .iter()

@@ -226,6 +226,14 @@ impl RenderMailbox {
         }
     }
 
+    /// Scroll offset the last frame used for the open palette or context menu.
+    pub fn overlay_scroll(&self) -> usize {
+        self.last_layout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .overlay_scroll
+    }
+
     pub fn last_layout(&self) -> ComputedLayout {
         self.last_layout
             .lock()

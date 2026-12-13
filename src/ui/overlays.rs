@@ -36,13 +36,14 @@ pub fn draw_overlay(
             query,
             filter,
             selected,
+            scroll,
             dest,
         } => draw_palette_overlay(
             f,
             total,
             query,
             *filter,
-            selected.as_deref(),
+            (selected.as_deref(), *scroll),
             dest.as_ref(),
             snap,
             layout,
@@ -53,8 +54,9 @@ pub fn draw_overlay(
             y,
             items,
             selected,
+            scroll,
         } => {
-            draw_context_menu(f, total, title, *x, *y, items, *selected, layout);
+            draw_context_menu(f, total, title, *x, *y, items, (*selected, *scroll), layout);
             None
         }
         UiMode::Prompt {
@@ -89,8 +91,22 @@ pub fn draw_overlay(
                 None
             }
         }
-        UiMode::Terminal | UiMode::Resize | UiMode::Copy { .. } => None,
+        UiMode::Terminal | UiMode::SendNextKey | UiMode::Resize | UiMode::Copy { .. } => None,
     }
+}
+
+/// First visible row: keep `top` unless `selected` would leave the window, and never scroll past
+/// the end.
+fn keep_visible(top: usize, selected: usize, visible: usize, total: usize) -> usize {
+    let visible = visible.max(1);
+    let top = if selected < top {
+        selected
+    } else if selected >= top + visible {
+        selected + 1 - visible
+    } else {
+        top
+    };
+    top.min(total.saturating_sub(visible))
 }
 
 fn centered_rect(total: Rect, width: u16, height: u16) -> Rect {
@@ -113,7 +129,7 @@ fn draw_palette_overlay(
     total: Rect,
     query: &str,
     filter: GotoFilter,
-    selected: Option<&str>,
+    (selected, scroll): (Option<&str>, usize),
     dest: Option<&Dest>,
     snap: &HostSnapshot,
     layout: &mut ComputedLayout,
@@ -139,8 +155,9 @@ fn draw_palette_overlay(
     let buf = f.buffer_mut();
     let iw = usize::from(inner.width);
 
-    // Row 0: query input (cursor at end) + view hint on the right.
-    let shown_query = sanitize_label(query, iw.saturating_sub(24));
+    // Row 0: query input (cursor at end) + view hint on the right when there is room.
+    let hint_room = if iw > 48 { 30 } else { 0 };
+    let shown_query = sanitize_label(query, iw.saturating_sub(hint_room + 1));
     buf.set_string(inner.x, inner.y, &shown_query, Style::default().fg(Color::White));
     let hint = if goto_view {
         format!("[{}] Tab filter · > commands", filter.label())
@@ -149,7 +166,7 @@ fn draw_palette_overlay(
     } else {
         String::new()
     };
-    let hint = sanitize_label(&hint, iw.saturating_sub(shown_query.chars().count() + 2));
+    let hint = sanitize_label(&hint, hint_room);
     let hint_x = inner.x + inner.width.saturating_sub(hint.chars().count() as u16);
     buf.set_string(hint_x, inner.y, &hint, Style::default().fg(Color::DarkGray));
 
@@ -182,7 +199,8 @@ fn draw_palette_overlay(
         let empty = if goto_view { "No matching panes." } else { "No matches." };
         buf.set_string(inner.x + 1, list_y, empty, Style::default().fg(Color::DarkGray));
     } else if list_h > 0 {
-        let scroll_top = (selected_row + 1).saturating_sub(list_h);
+        let scroll_top = keep_visible(scroll, selected_row, list_h, rows.len());
+        layout.overlay_scroll = scroll_top;
         let mut header_iter = header_labels.iter().skip(
             rows[..scroll_top].iter().filter(|r| r.is_none()).count(),
         );
@@ -236,6 +254,14 @@ fn draw_palette_overlay(
                         row_style,
                     );
                     buf.set_string(inner.x + inner.width - rw as u16, y, right, dim);
+                }
+                PaletteEntry::Session { label, .. } => {
+                    buf.set_string(
+                        inner.x + 2,
+                        y,
+                        sanitize_label(&format!("▸ session {label} (no panes)"), iw.saturating_sub(2)),
+                        row_style,
+                    );
                 }
                 PaletteEntry::Destination { label, .. } => {
                     buf.set_string(inner.x + 1, y, sanitize_label(label, iw.saturating_sub(1)), row_style);
@@ -445,7 +471,7 @@ fn draw_context_menu(
     anchor_x: u16,
     anchor_y: u16,
     items: &[ContextMenuItem],
-    selected: usize,
+    (selected, scroll): (usize, usize),
     layout: &mut ComputedLayout,
 ) {
     if items.is_empty() || total.width < 12 || total.height < 4 {
@@ -481,7 +507,8 @@ fn draw_context_menu(
     let iw = usize::from(inner.width);
     // Scroll so the selected row stays visible when the menu is taller than the screen.
     let visible = usize::from(inner.height);
-    let top = (selected + 1).saturating_sub(visible);
+    let top = keep_visible(scroll, selected, visible, items.len());
+    layout.overlay_scroll = top;
     for (idx, item) in items.iter().enumerate().skip(top).take(visible) {
         let y = inner.y + (idx - top) as u16;
         let row_rect = Rect::new(inner.x, y, inner.width, 1);
@@ -737,6 +764,7 @@ mod tests {
             query: query.into(),
             filter: GotoFilter::All,
             selected: None,
+            scroll: 0,
             dest,
         };
         let commands = render(&palette(">", None), 100, 30);
@@ -747,6 +775,45 @@ mod tests {
         assert!(render(&palette("", dest), 100, 30).contains("Move Tab to Session"));
         for (w, h) in [(12, 5), (30, 8), (1, 1)] {
             render(&palette(">tab", None), w, h);
+        }
+        // Narrow: the query stays visible (no hint reserves its space).
+        assert!(render(&palette(">new t", None), 28, 10).contains(">new t"));
+    }
+
+    #[test]
+    fn keep_visible_scrolls_minimally() {
+        // Hovering a visible row keeps the window; moving past either edge scrolls by one.
+        assert_eq!(keep_visible(6, 6, 10, 30), 6);
+        assert_eq!(keep_visible(6, 15, 10, 30), 6);
+        assert_eq!(keep_visible(6, 16, 10, 30), 7);
+        assert_eq!(keep_visible(6, 5, 10, 30), 5);
+        assert_eq!(keep_visible(25, 29, 10, 30), 20, "never past the end");
+        assert_eq!(keep_visible(0, 0, 0, 0), 0);
+    }
+
+    #[test]
+    fn context_menu_scrolls_and_survives_tiny_terminals() {
+        let target = crate::commands::Target::Focused;
+        let items: Vec<ContextMenuItem> = Command::ALL
+            .iter()
+            .map(|&cmd| ContextMenuItem {
+                label: cmd.spec().title.into(),
+                cmd,
+                target: target.clone(),
+            })
+            .collect();
+        let menu = |selected| UiMode::ContextMenu {
+            title: "Pane".into(),
+            x: 3,
+            y: 2,
+            items: items.clone(),
+            selected,
+            scroll: 0,
+        };
+        let last = items.len() - 1;
+        assert!(render(&menu(last), 60, 12).contains(Command::ALL[last].spec().title));
+        for (w, h) in [(12, 4), (13, 5), (1, 1)] {
+            render(&menu(last), w, h);
         }
     }
 }

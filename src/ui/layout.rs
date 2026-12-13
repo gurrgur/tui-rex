@@ -132,6 +132,9 @@ pub struct ComputedLayout {
     pub sidebar_hosts: Vec<SidebarHostSlot>,
     pub sidebar_rows: Vec<SidebarRowSlot>,
     pub palette_rows: Vec<PaletteRowSlot>,
+    /// First visible row of the palette / context menu in this frame (fed back to the router so
+    /// hovering never re-scrolls the list under the pointer).
+    pub overlay_scroll: usize,
     pub context_menu_rect: Option<Rect>,
     pub context_menu_rows: Vec<ContextMenuRowSlot>,
 }

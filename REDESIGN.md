@@ -154,7 +154,7 @@ enum PaletteEntry {
   - **destination picker**: opened by "Move to…" in menus. It lists valid destination tabs and sessions, plus "New tab" when supported.
   - Typing or deleting `>` switches between the commands and goto views.
 - **Filtering:** reuses the existing `filtered_goto_entries` matcher, generalised to entry labels.
-- **Stable selection:** selection is tracked by the entry's identity, not its row index. If the filtered list no longer contains the selected entry, the selection moves to the first row. Destructive entries are never auto-selected: a row that becomes first by filtering is highlighted, but `Enter` on a destructive entry still goes to Confirm.
+- **Stable selection:** selection is tracked by the entry's identity, not its row index, so a snapshot that reorders rows never runs a different entry. Editing the query resets the selection to the best match (first row), as in VS Code. Destructive entries are never auto-selected: a row that becomes first by filtering is highlighted, but `Enter` on a destructive entry still goes to Confirm.
 - **Confirm hardening:** `Confirm` ignores `KeyEventKind::Repeat` and needs a fresh press after it opens. On legacy terminals, which send no key-release information, it ignores Enter for 200 ms after opening. This stops a held Enter from accepting a confirmation it just opened.
 - **Mouse:** reuses the Goto row slots (wheel, hover, click).
 

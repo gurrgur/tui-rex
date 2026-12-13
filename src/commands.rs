@@ -369,8 +369,8 @@ impl Command {
             | Self::PaneFocus(_)
             | Self::PaneSwap(_)
             | Self::PaneResize
-            | Self::PaneMoveTo
             | Self::PaneSendNextKey => block.is_some(),
+            Self::PaneMoveTo => block.is_some() && snap.windows.len() > 1,
             Self::PaneCopyMode | Self::PaneYankScreen | Self::PaneDisown => terminal_block,
             Self::TabClose | Self::TabRename => window_pos.is_some(),
             Self::TabNext | Self::TabPrev | Self::TabLast => snap.windows.len() > 1,
@@ -382,6 +382,33 @@ impl Command {
                 matches!(target, Target::Session { .. }) || snap.sessions.iter().any(|s| s.active)
             }
             _ => true,
+        }
+    }
+}
+
+/// Whether an explicit target still exists in `snap` (menus capture targets before running).
+pub fn target_exists(target: &Target, snap: &HostSnapshot) -> bool {
+    match target {
+        Target::Focused => true,
+        Target::Block { block_id, .. } => {
+            snap.panes.contains_key(block_id)
+                || snap
+                    .target
+                    .as_ref()
+                    .is_some_and(|t| t.block_id == *block_id)
+        }
+        Target::Window { window_id, .. } => snap.windows.iter().any(|w| w.window_id == *window_id),
+        Target::Session {
+            host_id,
+            session_id,
+            ..
+        } => {
+            snap.host_groups
+                .iter()
+                .filter(|g| g.host_id == *host_id)
+                .any(|g| g.sessions.iter().any(|s| s.session_id == *session_id))
+                || (snap.host_id == *host_id
+                    && snap.sessions.iter().any(|s| s.session_id == *session_id))
         }
     }
 }

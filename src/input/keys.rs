@@ -1,5 +1,5 @@
 use crate::{
-    commands::{Command, Target, resolve_block, resolve_window},
+    commands::{Command, Target, resolve_block, resolve_window, target_exists},
     input::palette::{self, Dest, PaletteEntry},
     input::keymap::Keymap,
     rex::{
@@ -77,6 +77,8 @@ pub struct ContextMenuItem {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiMode {
     Terminal,
+    /// `pane.send_next_key`: the next key goes to the pane even if it is a bound chord.
+    SendNextKey,
     /// Keyboard split-border resize mode ("Resize Pane…").
     Resize,
     /// Copy / Yank / Scrollback mode.
@@ -98,6 +100,8 @@ pub enum UiMode {
         y: u16,
         items: Vec<ContextMenuItem>,
         selected: usize,
+        /// First visible row (synced from the last rendered frame).
+        scroll: usize,
     },
     /// Command palette: `>` commands, goto panes, or a destination picker (REDESIGN.md §4).
     Palette {
@@ -105,6 +109,8 @@ pub enum UiMode {
         filter: GotoFilter,
         /// Stable `PaletteEntry::key` of the highlighted row; `None` = first row.
         selected: Option<String>,
+        /// First visible display row (synced from the last rendered frame).
+        scroll: usize,
         dest: Option<Dest>,
     },
     Prompt {
@@ -147,6 +153,7 @@ impl UiMode {
 
     pub fn chip_label(&self) -> Option<&'static str> {
         match self {
+            Self::SendNextKey => Some("NEXT KEY → PANE"),
             Self::Resize => Some("RESIZE"),
             Self::Copy { .. } => Some("COPY"),
             Self::ContextMenu { .. } => Some("MENU"),
@@ -244,8 +251,6 @@ pub struct InputRouter {
     /// Normalized keys whose press was forwarded to the pane; prevents leaking Release events for
     /// keys consumed by bound chords or overlays.
     forwarded_presses: HashSet<KeyCode>,
-    /// `pane.send_next_key`: forward the next key unmatched, even if it is a bound chord.
-    send_next_key: bool,
 }
 
 impl InputRouter {
@@ -256,7 +261,6 @@ impl InputRouter {
             mode: UiMode::Terminal,
             kitty_enhanced,
             forwarded_presses: HashSet::new(),
-            send_next_key: false,
         }
     }
 
@@ -275,6 +279,7 @@ impl InputRouter {
             filter,
             selected,
             dest,
+            ..
         } = &mut self.mode
         else {
             return false;
@@ -330,6 +335,14 @@ impl InputRouter {
                 block_id: e.block_id,
             },
             PaletteEntry::Destination { action, .. } => InputAction::Host(action),
+            PaletteEntry::Session {
+                host_id,
+                session_id,
+                ..
+            } => InputAction::SelectHostSession {
+                host_id,
+                session_id,
+            },
         }
     }
 
@@ -514,7 +527,30 @@ impl InputRouter {
             y,
             items,
             selected: 0,
+            scroll: 0,
         };
+    }
+
+    /// Adopt the scroll offset the renderer last used, so selection changes scroll minimally.
+    pub fn sync_overlay_scroll(&mut self, top: usize) {
+        if let UiMode::Palette { scroll, .. } | UiMode::ContextMenu { scroll, .. } = &mut self.mode {
+            *scroll = top;
+        }
+    }
+
+    pub fn scroll_context_menu(&mut self, delta: isize) -> bool {
+        if let UiMode::ContextMenu {
+            items, selected, ..
+        } = &mut self.mode
+            && !items.is_empty()
+        {
+            let next = (*selected as isize + delta).clamp(0, items.len() as isize - 1) as usize;
+            if next != *selected {
+                *selected = next;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn hover_context_menu(&mut self, index: usize) -> bool {
@@ -551,6 +587,7 @@ impl InputRouter {
             query: query.to_owned(),
             filter: GotoFilter::All,
             selected: None,
+            scroll: 0,
             dest,
         };
         InputAction::HydrateAllForGoto
@@ -570,6 +607,9 @@ impl InputRouter {
     /// Execute a registry command on `target` (REDESIGN.md §2). Commands whose target vanished
     /// do nothing.
     pub fn run_command(&mut self, cmd: Command, target: &Target, snap: &HostSnapshot) -> InputAction {
+        if !target_exists(target, snap) {
+            return InputAction::ModeChanged;
+        }
         let block = resolve_block(target, snap).map(str::to_owned);
         let explicit_block = match target {
             Target::Block { block_id, .. } => Some(block_id.clone()),
@@ -591,7 +631,15 @@ impl InputRouter {
             })
         };
         match cmd {
-            Command::PaletteCommands => self.open_palette(">", None),
+            Command::PaletteCommands => {
+                let query = match target {
+                    Target::Focused => ">",
+                    Target::Block { .. } => ">pane ",
+                    Target::Window { .. } => ">tab ",
+                    Target::Session { .. } => ">session ",
+                };
+                self.open_palette(query, None)
+            }
             Command::PaletteGoto => self.open_palette("", None),
             Command::PaneMoveTo => match block {
                 Some(block_id) => self.open_palette("", Some(Dest::PaneToTab { block_id })),
@@ -633,7 +681,7 @@ impl InputRouter {
                 InputAction::ModeChanged
             }
             Command::PaneSendNextKey => {
-                self.send_next_key = true;
+                self.mode = UiMode::SendNextKey;
                 InputAction::ModeChanged
             }
             Command::PaneCopyMode => {
@@ -813,7 +861,7 @@ impl InputRouter {
     }
 
     /// Handle pasted text according to active mode: Terminal forwards paste to Rex; Prompt inserts
-    /// single-line sanitized text at cursor; Help/Goto search appends to query.
+    /// single-line sanitized text at cursor; the palette appends to its query.
     pub fn handle_paste(&mut self, text: &str) -> InputAction {
         match &mut self.mode {
             UiMode::Terminal => InputAction::Host(HostCommand::Paste(text.to_owned())),
@@ -912,6 +960,11 @@ impl InputRouter {
             };
         }
 
+        // A held Enter must not accept the overlay that the previous Enter opened.
+        if event.kind == KeyEventKind::Repeat && event.code == KeyCode::Enter && self.mode.is_overlay() {
+            return InputAction::None;
+        }
+
         if in_no_server && !self.mode.is_overlay() {
             let on_remote = snap.host_groups.len() > 1 && snap.host_id != "local";
             match event.code {
@@ -926,6 +979,11 @@ impl InputRouter {
 
         match self.mode.clone() {
             UiMode::Terminal => self.handle_terminal_key(event, norm_code, snap),
+            UiMode::SendNextKey => match self.handle_terminal_key(event, norm_code, snap) {
+                // Redraw so the NEXT KEY chip disappears.
+                act @ InputAction::SendKey(_) => InputAction::Batch(vec![InputAction::ModeChanged, act]),
+                act => act,
+            },
             UiMode::Resize => self.handle_resize_key(event, snap),
             UiMode::Copy { .. } => self.handle_copy_key(event, snap),
             UiMode::ContextMenu { .. } => self.handle_context_menu_key(event, snap),
@@ -942,8 +1000,15 @@ impl InputRouter {
         norm_code: KeyCode,
         snap: &HostSnapshot,
     ) -> InputAction {
-        if self.send_next_key {
-            self.send_next_key = false;
+        let send_next = self.mode == UiMode::SendNextKey;
+        if send_next {
+            // Wait for a fresh, forwardable press (a held Enter from the palette must not count).
+            if event.kind != KeyEventKind::Press {
+                return InputAction::None;
+            }
+            if key_event_to_rex_payload(&event, self.kitty_enhanced).is_some() {
+                self.mode = UiMode::Terminal;
+            }
         } else if let Some(cmd) = self.keymap.lookup(&event) {
             // Consume Repeat events for bound chords so held chords never leak unmatched
             // `action:"repeat"` keystrokes into the active pane.
@@ -1422,6 +1487,7 @@ impl InputRouter {
             filter,
             selected,
             dest,
+            ..
         } = &mut self.mode
         else {
             return InputAction::None;
@@ -2141,6 +2207,105 @@ mod tests {
         HostSnapshot::initial("unix:///tmp/rex.sock".into())
     }
 
+    fn session_item(id: &str, active: bool) -> crate::rex::state::SessionItem {
+        crate::rex::state::SessionItem {
+            session_id: id.into(),
+            label: id.into(),
+            active,
+            state: crate::rex::activity::ProgramState::Idle,
+            attention_state: None,
+            blocked_kind: None,
+            progress: None,
+            unseen_bell: false,
+            attention_count: 0,
+        }
+    }
+
+    fn window_tab(id: &str, active: bool) -> crate::rex::state::WindowTab {
+        crate::rex::state::WindowTab {
+            window_id: id.into(),
+            label: id.into(),
+            active,
+            zoomed: false,
+            pane_count: 1,
+            state: crate::rex::activity::ProgramState::Idle,
+            blocked_kind: None,
+            progress: None,
+            unseen_bell: false,
+            anchor_block_id: Some(format!("{id}-b")),
+        }
+    }
+
+    /// Menus capture targets; if the target vanished before the row runs, nothing happens.
+    #[test]
+    fn vanished_targets_do_nothing() {
+        let snap = empty_snap();
+        let mut router = InputRouter::new("never".into(), false);
+        let block = Target::Block {
+            block_id: "gone".into(),
+            label: "x".into(),
+        };
+        let window = Target::Window {
+            window_id: "gone".into(),
+            label: "x".into(),
+        };
+        for (cmd, target) in [
+            (Command::PaneSplitRight, &block),
+            (Command::PaneClose, &block),
+            (Command::PaneFloat, &block),
+            (Command::TabClose, &window),
+            (Command::TabMoveLeft, &window),
+        ] {
+            assert!(matches!(router.run_command(cmd, target, &snap), InputAction::ModeChanged));
+            assert_eq!(router.mode(), &UiMode::Terminal);
+        }
+    }
+
+    /// Sessions without panes stay reachable from the goto view.
+    #[test]
+    fn goto_view_lists_paneless_sessions() {
+        let mut snap = empty_snap();
+        snap.sessions = vec![session_item("empty", false)];
+        let mut router = InputRouter::new("never".into(), false);
+        router.run_command(Command::PaletteGoto, &Target::Focused, &snap);
+        match router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap) {
+            InputAction::SelectHostSession { session_id, .. } => assert_eq!(session_id, "empty"),
+            other => panic!("expected SelectHostSession, got {other:?}"),
+        }
+    }
+
+    /// "Move Pane to…" anchors beside the destination tab's tiled anchor block.
+    #[test]
+    fn move_pane_to_tab_uses_tiled_anchor() {
+        let mut snap = empty_snap();
+        snap.windows = vec![window_tab("w1", true), window_tab("w2", false)];
+        snap.target = Some(crate::rex::state::ActiveTarget {
+            session_id: "s1".into(),
+            session_label: "work".into(),
+            window_id: "w1".into(),
+            window_label: "w1".into(),
+            block_id: "b1".into(),
+            block_label: "sh".into(),
+            creator_name: "com.superlogical.terminal".into(),
+            is_terminal: true,
+            owner: None,
+        });
+        let mut router = InputRouter::new("never".into(), false);
+        let target = Target::Block {
+            block_id: "b1".into(),
+            label: "sh".into(),
+        };
+        router.run_command(Command::PaneMoveTo, &target, &snap);
+        match router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap) {
+            InputAction::Host(HostCommand::MoveBlock {
+                block_id,
+                anchor_block_id,
+                ..
+            }) => assert_eq!((block_id.as_str(), anchor_block_id.as_str()), ("b1", "w2-b")),
+            other => panic!("expected MoveBlock, got {other:?}"),
+        }
+    }
+
     #[test]
     fn encodes_shifted_letter_with_consumed_mods_and_unshifted_codepoint() {
         let ev = KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT);
@@ -2361,6 +2526,7 @@ mod tests {
                 attention_count: 0,
             });
         }
+        snap.windows.push(window_tab("w1", true));
         let mut router =
             InputRouter::new("never".into(), false);
         let target = Target::Window {
@@ -2589,7 +2755,15 @@ mod tests {
             .with_keymap(Keymap::defaults());
         let new_tab = KeyEvent::new(KeyCode::Char('T'), KeyModifiers::CONTROL);
         router.run_command(Command::PaneSendNextKey, &Target::Focused, &snap);
-        assert!(matches!(router.handle_key(new_tab, false, &snap), InputAction::SendKey(_)));
+        let held_enter =
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert!(matches!(router.handle_key(held_enter, false, &snap), InputAction::None));
+        assert_eq!(router.mode(), &UiMode::SendNextKey);
+        assert!(matches!(
+            router.handle_key(new_tab, false, &snap),
+            InputAction::Batch(ref v) if matches!(v[1], InputAction::SendKey(_))
+        ));
+        assert_eq!(router.mode(), &UiMode::Terminal);
         assert!(matches!(
             router.handle_key(new_tab, false, &snap),
             InputAction::Host(HostCommand::NewWindow)
@@ -2637,6 +2811,18 @@ mod tests {
             InputAction::None
         ));
 
+        let mut snap = snap;
+        snap.host_groups.push(crate::rex::host::HostGroupItem {
+            host_id: "studio".into(),
+            label: "studio".into(),
+            endpoint: String::new(),
+            status: crate::rex::host::ConnectionStatus::Connected,
+            active: false,
+            collapsed: false,
+            sessions: vec![session_item("s9", false)],
+            state: crate::rex::activity::ProgramState::Idle,
+            attention_count: 0,
+        });
         router.open_context_menu(
             "Session".into(),
             0,

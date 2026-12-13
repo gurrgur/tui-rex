@@ -166,6 +166,9 @@ pub struct WindowTab {
     pub blocked_kind: Option<BlockedKind>,
     pub progress: Option<TerminalProgress>,
     pub unseen_bell: bool,
+    /// Tiled block to place moved panes beside: the window's focused block if tiled, else its
+    /// first tiled block (`None` = no tiled layout).
+    pub anchor_block_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -756,7 +759,21 @@ impl HostState {
                     .collect();
                 let rollup = rollup_group(&summaries);
                 let zoomed = w.tiled_zoomed_block_id.is_some() || w.zoomed_block_id.is_some();
+                let tiled: Vec<&str> = w
+                    .layers
+                    .iter()
+                    .filter(|l| l.kind == "tiled")
+                    .flat_map(|l| l.blocks.iter())
+                    .filter_map(|b| b.block_id.as_deref())
+                    .collect();
+                let anchor_block_id = w
+                    .focused_block_id
+                    .as_deref()
+                    .filter(|f| tiled.contains(f))
+                    .or_else(|| tiled.first().copied())
+                    .map(str::to_owned);
                 Some(WindowTab {
+                    anchor_block_id,
                     active: active_wid == Some(wid.as_str()),
                     window_id: wid,
                     label,

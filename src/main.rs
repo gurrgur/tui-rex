@@ -326,6 +326,7 @@ fn handle_crossterm_event(
                 current_snap.status,
                 ConnectionStatus::NoServer(_) | ConnectionStatus::NeedsPairing(_)
             );
+            router.sync_overlay_scroll(mailbox.overlay_scroll());
             let action = router.handle_key(key, in_no_server, current_snap);
             if dispatch_action(action, router, chrome, manager, mailbox, current_snap) {
                 return true;
@@ -333,6 +334,7 @@ fn handle_crossterm_event(
         }
         Event::Mouse(me) => {
             let layout = mailbox.last_layout();
+            router.sync_overlay_scroll(layout.overlay_scroll);
             match mouse.handle_mouse(me, &layout, current_snap, router) {
                 MouseOutcome::None => {}
                 MouseOutcome::ResizeSidebar(new_w) => {
