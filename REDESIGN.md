@@ -1,304 +1,319 @@
 # rtui Input Redesign: Prefix-Free, Mouse-First, Discoverable
 
-Status: proposal. Supersedes `DESIGN.md` §5 "Keyboard State Machine" and the prefix-related parts of §4 and §8.
+Status: proposal, rev 2 (incorporates the GPT-6.3 Astra review). This supersedes `DESIGN.md` §5 "Keyboard State Machine" and the prefix-related parts of §4 and §8.
 
 ## 1. Goals
 
-- **No prefix key.** Remove `ctrl+b`, the `Prefix` mode, and the one-shot prefix tables entirely.
-- **One command palette** (`ctrl+shift+p`, VS Code style) that reaches every action. Trivial actions get direct `ctrl+shift+…` chords, for example `ctrl+shift+t` opens a new tab.
-- **Keep and extend herdr-style mouse control.** Right-click menus stay. Panes can be arranged by dragging, including into other tabs and sessions.
-- **Discoverable buttons.** Pane headers carry window buttons (split, maximize, menu, move, close). Sidebar and tab bar get `+` buttons. Hovering a button shows what it does and its shortcut.
+- **No prefix key.** Remove `ctrl+b`, `Prefix` mode and `Navigate` mode.
+- **Command palette** (`ctrl+shift+p`, as in VS Code) reaches every action. Trivial actions get direct `ctrl+shift+…` chords, for example `ctrl+shift+t` for a new tab.
+- **Keep and extend herdr-style mouse control.** Right-click menus stay. Dragging a pane header rearranges panes. Dragging separators resizes, as today.
+- **Discoverable buttons.** Pane headers carry window buttons (split, maximize, menu, close). The sidebar and tab bar get `+` buttons. Hovering a button shows what it does and its chord.
 
-Non-goals: a general multi-key or chord-sequence keymap, and vim-style modal navigation. Copy mode stays, because it is a real tool and not a prefix.
+Non-goals:
+- multi-key sequences
+- vim-style modal navigation
+- MRU ordering in the palette
+- hover submenus
+- drag ghost labels
+- drag-to-dock for floating layers
 
-## 2. Command Registry (the backbone)
+## 2. Command Registry
 
-New `src/commands.rs` holds a single `Command` enum plus a static table:
+New `src/commands.rs` holds a `Command` enum and a static table. The table is shared metadata and execution, not a universal dispatch layer.
 
 ```rust
 struct CommandSpec {
-    id: &'static str,             // "pane.split_right", stable, used in config
-    title: &'static str,          // "Split Pane Right"
-    category: Category,           // Pane | Tab | Session | View | Host | Copy
+    id: &'static str,              // "pane.split_right", stable, used in config
+    title: &'static str,           // "Split Pane Right"
+    category: Category,            // Pane | Tab | Session | View | Host | Copy
     default_keys: &'static [&'static str],
-    icon: Option<Icon>,           // shared with header buttons
+    destructive: bool,             // routes through Confirm
 }
 impl Command {
-    fn enabled(&self, ctx: &CommandCtx) -> bool; // ctx: HostState + focused/target block
-    fn run(&self, ctx: &CommandCtx) -> InputAction;
+    fn enabled(&self, target: &Target, state: &HostState) -> bool;
+    fn run(&self, target: &Target) -> InputAction;
 }
+enum Target { Block(BlockRef), Window(WindowRef), Session(SessionRef), Host(HostId), Focused }
 ```
 
-Everything that triggers an action goes through this table:
-- the palette
-- the keymap
-- right-click menus
-- pane-header buttons and the burger menu
-- the Help overlay
-- hover hints
-
-This replaces three things:
-- the prefix table in `handle_prefix_key`
-- `ContextMenuAction`
-- the hardcoded Help text
-
-Context menus become lists of `Command`s bound to a target (a block, tab or session). The registry is the only place an action is defined, so no action can be reachable one way but not another.
-
-Commands that need input do not take it directly:
-- Rename and new session open the existing `Prompt` overlay.
-- Close and destroy go through `Confirm`, as decided by `ui.close_confirm`.
+Rules:
+- **Explicit targets.** A `Target` holds the IDs (host, session, window and block) captured at the moment a menu opens, the palette opens or a drag starts. It is re-checked against the current snapshot when the command runs. If the target has gone, the command does nothing and shows a notice.
+  - Existing commands that act on whatever is focused, like `SwapBlocks`, which reads its source from `state.active_target()` at `host.rs:2149`, gain explicit block-ID variants. A menu or drag must never act on whichever pane happens to have focus.
+- **Shared by keys, palette, menus and buttons.** The keymap, the palette's command view, context menus (as lists of command ids), header buttons and Help all read the registry. It replaces the prefix table and `ContextMenuAction`.
+- **Not in the registry:** destination lists ("Move to tab 3", "Move tab to session X"), drag gestures and overlay transitions. Destinations are picker entries (§4).
 
 ## 3. Keyboard
 
-### 3.1 Modes after the redesign
+### 3.1 Modes
 
 | Mode | Fate |
 |---|---|
-| `Terminal` | default. Matches the keymap; everything else goes to the pane |
-| `Prefix` | **removed** |
-| `Navigate` | **removed**. Its actions become palette commands and mouse actions |
-| `Resize` | **removed**. Use mouse drag or the palette commands `pane.resize_*` |
-| `Copy` | kept. Entered via `ctrl+shift+space`, the palette, or the burger menu |
-| `ContextMenu`, `Help`, `Prompt`, `Confirm`, `RexPrompt` | kept |
+| `Terminal` | default. Matches the keymap; anything else goes to the pane |
+| `Prefix`, `Navigate` | **removed** |
+| `Resize` | kept as a tool mode, entered via the palette or the pane menu ("Resize Pane…"). Arrows/hjkl resize repeatedly, `Esc`/`Enter` exit |
+| `Copy` | kept. Entered via `ctrl+shift+space`, the palette or the pane menu |
 | `Goto` | becomes `Palette` (§4) |
-| `Drag` (new, internal) | active while a pane or tab drag is in progress (§5.3) |
+| `ContextMenu`, `Help`, `Prompt`, `Confirm`, `RexPrompt` | kept |
 
-This is expected to delete about 600–800 LOC from `input/keys.rs`.
+No new `UiMode` is needed for dragging. Drags extend `ActiveDrag` in `input/mouse.rs` (§5.3).
 
 ### 3.2 Default bindings
 
-All defaults use `ctrl+shift`, which programs inside panes practically never receive.
-
 | Chord | Command |
 |---|---|
-| `ctrl+shift+p`, `F1` | `palette.commands` |
-| `ctrl+shift+g` | `palette.goto` (sessions, tabs and panes) |
+| `ctrl+shift+p`, `alt+shift+p` | `palette.commands` |
+| `ctrl+shift+g` | `palette.goto` |
 | `ctrl+shift+t` | `tab.new` |
 | `ctrl+shift+n` | `session.new` |
 | `ctrl+shift+w` | `pane.close` |
-| `ctrl+shift+d` | `pane.split_right` |
-| `ctrl+shift+e` | `pane.split_down` |
+| `ctrl+shift+d` / `ctrl+shift+e` | `pane.split_right` / `pane.split_down` |
 | `ctrl+shift+z` | `pane.toggle_zoom` |
 | `ctrl+shift+←↑↓→` | `pane.focus_{left,up,down,right}` |
 | `ctrl+shift+pgup` / `pgdn` | `tab.prev` / `tab.next` |
-| `alt+1` … `alt+9` | `tab.select_{n}` |
 | `ctrl+shift+a` | `pane.next_attention` |
 | `ctrl+shift+b` | `view.toggle_sidebar` |
 | `ctrl+shift+space` | `copy.enter` |
 | `ctrl+shift+u` | `pane.undo_close` |
 | `ctrl+shift+q` | `host.detach` |
 
-Everything else is palette-only by default: swap, resize, float, minimize, disown, rename, destroy, transfer, retry and focus history.
+Notes:
+- **Reserved:** `ctrl+shift+c` and `ctrl+shift+v` are never bound by default. They belong to the emulator's copy and paste.
+- **`alt+shift+p`** is the fallback palette chord. It survives legacy encoding as `ESC P`, so the palette is always reachable from the keyboard, including with `ui.mouse_capture = false`.
+- **Opt-in only:** `tab.select_{1..9}` (`alt+digit` clashes with readline's numeric argument) and `F1` (htop and mc use it).
+- **`pane.send_next_key`** (palette only) forwards the next key to the pane unchanged. It is the escape hatch for a chord rtui has taken.
 
-### 3.3 Config
+### 3.3 Emulator conflicts
+
+Many terminal emulators bind `ctrl+shift+t/n/w/p/…` themselves: kitty's default `kitty_mod`, Windows Terminal, GNOME Terminal, Konsole and Ghostty on Linux. A key the emulator intercepts never reaches rtui, and the kitty protocol cannot change that. Mitigations:
+- The README documents how to unbind these in common emulators.
+- Every chord can be remapped (§3.5).
+- The palette is always reachable via `alt+shift+p` and the `⌘` buttons.
+
+### 3.4 Decoding: kitty, legacy, tmux
+
+- **Shift recovery (fixes a real bug):** rtui requests `REPORT_ALTERNATE_KEYS` (`ui/thread.rs:181`). With it, crossterm 0.29 replaces the key with the shifted character and **clears SHIFT** (`crossterm/src/event/sys/unix/parse.rs:594-605`). So `ctrl+shift+p` arrives as `Char('P') + CONTROL`.
+  - The matcher must treat an uppercase ASCII letter with modifiers as having SHIFT, before it normalizes case.
+  - The same applies to shifted symbols, which arrive as their shifted character.
+  - Forwarding to the pane is unchanged.
+- **Legacy ctrl+letter:** a plain `ctrl+letter` byte carries no shift information. Without kitty, `ctrl+shift+<letter>` chords are disabled so they cannot steal `ctrl+<letter>` from pane programs. Shift is never inferred from plain control bytes.
+- **Legacy, modifiers kept:** xterm-style modified arrows and pgup/pgdn (`CSI 1;6A`) do carry modifiers. Those chords stay enabled.
+- **tmux:** rtui inside tmux needs `extended-keys on` with `extended-keys-format csi-u`. Otherwise it behaves as legacy. This is documented.
+- **One-time notice when the protocol is missing:** `ctrl+shift letter shortcuts off (no kitty keyboard protocol); alt+shift+p for commands`.
+- **Test matrix** (step 0 in §7): feed recorded byte sequences through crossterm's parser and assert the matcher result for each of:
+  - kitty CSI-u with and without alternate keys
+  - legacy xterm
+  - tmux with and without extended-keys
+  - nested rtui
+
+### 3.5 Config and migration
 
 ```toml
 [keys]
 "tab.new"          = ["ctrl+shift+t"]
 "pane.split_right" = ["ctrl+shift+d", "alt+shift+d"]
-"host.detach"      = []            # unbind
+"host.detach"      = []             # unbind
 ```
 
-- Each key is a command id and each value is a list of chords.
-- Unknown ids are config errors.
-- Duplicate chords produce a warning, and the first binding wins.
-- The chord grammar is extended beyond `DirectChord`'s single ASCII character:
-  - named keys: arrows, `pgup`/`pgdn`, `home`/`end`, `space`, `tab`, `enter`, `f1`–`f12`
+- **Chord grammar:**
   - modifiers: `ctrl`, `alt`, `shift`, `super`
-- The old `prefix` key and `prefix+…` entries produce a one-time deprecation warning and are otherwise ignored.
+  - keys: ASCII characters or named keys (arrows, `pgup`/`pgdn`, `home`/`end`, `space`, `tab`, `enter`, `f1`–`f12`)
+  - All modifiers are compared exactly.
+- **Precedence:** user entries replace that command's defaults completely.
+  - A chord bound to two commands is a config error that names both commands.
+  - A chord from the defaults that a user entry reuses is silently dropped from the default.
+- **Legacy names are translated with a one-time warning**, not rejected:
 
-### 3.4 Terminal protocol gotcha
+| Old `[keys]` name | New id |
+|---|---|
+| `focus_pane_{left,down,up,right}` | `pane.focus_*` |
+| `toggle_sidebar` | `view.toggle_sidebar` |
+| `goto` | `palette.goto` |
+| `next_attention` | `pane.next_attention` |
 
-Telling `ctrl+shift+t` apart from `ctrl+t` needs the kitty keyboard protocol. rtui already pushes `DISAMBIGUATE_ESCAPE_CODES` when supported (`ui/thread.rs`). Without kitty support, ctrl+shift chords would steal the plain ctrl chords from programs in the pane, so:
+  Old `prefix+…` entries are dropped and `prefix` is ignored, each with a warning. Explicit empty lists (unbinds) are kept as unbinds.
+- Unknown ids in new-style entries are errors.
 
-- every chord whose meaning depends on `shift`+`ctrl` is **disabled**
-- `F1` and the clickable palette button still work
-- the status bar shows a one-time notice: `legacy terminal: ctrl+shift shortcuts off. F1 for commands`
+## 4. Palette
 
-Crossterm may report `Char('T')` + SHIFT or `Char('t')` + SHIFT. The matcher normalizes letter case before comparing, as `match_direct_chord` already does.
+The Goto overlay becomes `Palette`, which has typed entries:
 
-## 4. Command Palette
+```rust
+enum PaletteEntry {
+    Command { cmd: Command, target: Target },
+    Goto(BlockRef),                               // existing Goto rows
+    Destination { kind: MoveKind, dest: DestRef }, // "Move pane to tab 3: logs"
+}
+```
 
-The Goto overlay is extended into a single palette with two views, as in VS Code's `ctrl+p` / `ctrl+shift+p`:
-
-- **`>` commands view**:
-  - Every enabled `Command`, plus a dynamic entry for each other tab and session, such as "Move pane to tab 3: logs" and "Move tab to session rtui".
-  - Each row shows the icon, title, category and bound chord, aligned to the right. This is how users learn the shortcuts.
-- **Goto view** (no `>`): the current Goto entries (blocks across hosts and sessions) together with sessions and tabs.
-
-Behaviour:
-- Typing or deleting a leading `>` switches between the two views.
-- Fuzzy filtering reuses `filtered_goto_entries` (substring first, then subsequence).
-- The most recently used commands come first. This list is kept in memory only.
-- Mouse support (wheel, hover, click) reuses the Goto row slots.
-- `Enter` runs the selected entry and `Esc` closes the palette.
+- **Views:**
+  - **commands** (`>` prefix): every enabled command plus its bound chords, aligned to the right.
+  - **goto** (no `>`): blocks, tabs and sessions.
+  - **destination picker**: opened by "Move to…" in menus. It lists valid destination tabs and sessions, plus "New tab" when supported.
+  - Typing or deleting `>` switches between the commands and goto views.
+- **Filtering:** reuses the existing `filtered_goto_entries` matcher, generalised to entry labels.
+- **Stable selection:** selection is tracked by the entry's identity, not its row index. If the filtered list no longer contains the selected entry, the selection moves to the first row. Destructive entries are never auto-selected: a row that becomes first by filtering is highlighted, but `Enter` on a destructive entry still goes to Confirm.
+- **Confirm hardening:** `Confirm` ignores `KeyEventKind::Repeat` and needs a fresh press after it opens. On legacy terminals, which send no key-release information, it ignores Enter for 200 ms after opening. This stops a held Enter from accepting a confirmation it just opened.
+- **Mouse:** reuses the Goto row slots (wheel, hover, click).
 
 ## 5. Mouse
 
 ### 5.1 Pane header (window title bar)
 
-Each tiled and floating pane gets a 1-row header bar:
+```
+ claude · working ◐ ▓▓▓░ 62%                       ◫  ⊟  □  ≡  ×
+ └ title area: click focus, drag move, double-click zoom
+                                                    │  │  │  │  └ close
+                                                    │  │  │  └─── pane menu
+                                                    │  │  └────── maximize / restore
+                                                    │  └───────── split down
+                                                    └──────────── split right
+```
+
+| Button | Nerd Font glyph | Unicode | ASCII | Command |
+|---|---|---|---|---|
+| split right | `U+EB56` nf-cod-split_horizontal | `◫` | `\|` | `pane.split_right` |
+| split down | `U+EB57` nf-cod-split_vertical | `⊟` | `-` | `pane.split_down` |
+| maximize / restore | `U+EB4C` nf-cod-screen_full / `U+EB4D` nf-cod-screen_normal | `□` / `▣` | `z` | `pane.toggle_zoom` |
+| menu | `U+EB94` nf-cod-menu | `≡` | `=` | opens the pane menu |
+| close | `U+EA76` nf-cod-close | `×` | `x` | `pane.close` |
+
+- **The whole title area is the move handle.** There is no separate move button.
+- **Icon set:**
+  - `ui.icons = "nerd" | "unicode" | "ascii"`, default `nerd`. This is a deliberate choice; the reviewer preferred a Unicode default.
+  - A terminal cannot report font coverage. Remote and SSH users without a Nerd Font set `unicode`, which the README says.
+- **Widths:** label widths are measured with `unicode-width`, and labels are clipped before the buttons. The rectangles used for drawing and for hit-testing come from the same function, so they cannot drift apart. Each glyph is assumed to be 1 cell plus 1 space of padding.
+- **Narrow headers:** buttons fold away in this order: split down, split right, maximize, then menu. Close stays when the header is at least 4 cells wide. Every folded action is always present in the pane menu, so it is never unreachable, even with headers hidden.
+- **Hover:** highlights the button and shows `Split Right · ctrl+shift+d` in the status bar.
+- **Header visibility:** the default `ui.pane_headers` becomes `always`, so a single pane still shows its split buttons. `auto` and `hidden` remain.
+  - A pane shorter than 2 rows has no header. It can still be moved via its menu: right-click on content when the pane has no mouse tracking, or the palette.
+
+### 5.2 Menus
+
+Menus are generated from the registry and filtered by `enabled()`. They are flat, with no submenus. When a menu has more rows than fit, it scrolls; today the excess rows are silently truncated (`overlays.rs:610`).
+
+**Pane** (burger, header right-click, or content right-click when the pane has no mouse tracking):
+1. Split Right, Split Down, Maximize/Restore
+2. Swap Left / Right / Up / Down (only directions that have a neighbour)
+3. Move to… (opens the destination picker)
+4. Resize Pane…
+5. Float Pane / Dock Pane, Minimize (floating)
+6. Copy Mode, Yank Visible Screen
+7. Disown Pane
+8. Undo Close, Close Pane
+9. More Commands… (palette filtered to `Pane`)
+
+**Other menus:**
+
+| Target | Items |
+|---|---|
+| Tab pill | Rename, Move Left/Right, Move to Session…, Close, More Commands… |
+| Session row | New Tab, Rename, Destroy, More Commands… |
+| Sidebar empty area / host header | New Session, Retry Connection, Collapse |
+| Tab bar empty area | New Tab, Rename Session |
+
+### 5.3 Drag lifecycle (shared)
+
+`ActiveDrag` (`mouse.rs:20`) gains a pending state:
 
 ```
- ✥  claude · working ◐ ▓▓▓░ 62%                    ◫  ⊟  □  ≡  ×
- │  └ label / state / progress (existing)          │  │  │  │  └ close
- │                                                 │  │  │  └─── burger menu
- └ move handle                                     │  │  └────── maximize / restore
-                                                   │  └───────── split down
-                                                   └──────────── split right
+press on draggable ──► Pending{source IDs, origin, hit}
+   │ release before 2-cell move ──► click action (select tab/session, focus pane)
+   │ move ≥ 2 cells ──► Dragging{source IDs, hover target}
+        │ release on valid target ──► revalidate IDs ──► command with explicit IDs
+        │ Esc / right-click / terminal resize / overlay opens / source vanishes ──► cancel
 ```
 
-| Button | Nerd Font glyph | Unicode fallback | ASCII | Click | Command |
-|---|---|---|---|---|---|
-| move | `U+F0B2` nf-fa-up_down_left_right | `✥` | `+` | drag: arrange (§5.3). Click: "Move to…" menu | `pane.move` |
-| split right | `U+EB56` nf-cod-split_horizontal | `◫` | `\|` | split side by side | `pane.split_right` |
-| split down | `U+EB57` nf-cod-split_vertical | `⊟` | `-` | split stacked | `pane.split_down` |
-| maximize | `U+EB4C` nf-cod-screen_full / `U+EB4D` nf-cod-screen_normal | `□` / `▣` | `z` | toggle zoom | `pane.toggle_zoom` |
-| menu | `U+EB94` nf-cod-menu | `≡` | `=` | open the pane menu (§5.2) | n/a |
-| close | `U+EA76` nf-cod-close | `×` | `x` | close (with confirm) | `pane.close` |
+- **Click acts on release.** Tab pills, session rows and pane headers currently act on press. Deferring to release, or to "no drag happened", means starting a drag never switches away from its own source.
+- **Locked to the source.** While dragging, hit-testing uses the layout captured at drag start plus live hover. Drop targets only include the same host. Cross-host drags show as invalid.
+- **Feedback:**
+  - A valid target is highlighted with an exact preview of where the pane will land (§5.4).
+  - An invalid target shows the status-bar hint `can't drop here: <reason>`.
+- **Unchanged:** pane content drags, meaning mouse forwarded to applications (including the release) and Shift-drag selection, keep their current paths. Only header, tab and session presses enter this lifecycle.
 
-- These codepoints were checked against the installed JetBrainsMono Nerd Font Mono.
-- The split icons follow VS Code's codicon convention and rex's direction names, where `horizontal` means side by side.
+### 5.4 Pane header drag: rearrange
 
-**Icon set:**
-- Set with `ui.icons = "nerd" | "unicode" | "ascii"`, default `nerd`.
-- A terminal cannot report whether a Nerd Font is installed, so this has to be configured.
-- Each glyph is assumed to be 1 cell wide and is followed by a space. Users of proportional `Nerd Font Propo` fonts should choose `unicode`.
+**Drop zones on a target pane:**
+- **Centre** (the inner 50% × 50%) → swap, via `SwapBlocks { a, b }` with explicit IDs.
+- **Otherwise the nearest edge wins**, measured by distance normalised to the pane's width and height. Ties go to the left or right edge. → `session.move_block { block, anchor, direction, side }`.
+- **Small targets:** panes narrower than 8 columns or shorter than 4 rows only offer the centre (swap).
+- **Preview:** the target half that will receive the pane is shaded, with a label `◂ insert left of bash`.
+- Dropping on the source pane cancels.
 
-**Header behaviour:**
-- Hovering highlights the button. The status bar then shows the button's title and chord, for example `Split Right · ctrl+shift+d`.
-- Double-clicking the header title toggles zoom, like a window title bar.
-- Right-clicking the header opens the pane menu, the same as the burger.
-- The focused pane's header uses the accent colour. Unfocused headers are dimmed.
+**Other drop targets:**
 
-**Narrow panes:** buttons fold into the burger in this order: split down, split right, maximize. `move`, `menu` and `close` stay as long as the header is at least 8 cells wide. Below that only `≡` remains.
-
-**Header visibility:** the default for `ui.pane_headers` changes from `auto` to `always`, so a single pane still shows the split buttons. Without that, a new user has no visible way to split. `auto` and `hidden` remain available. When headers are hidden, the interactions in §5.4 fall back to dividers.
-
-### 5.2 Burger and right-click menus
-
-All menus are generated from the registry and filtered by `enabled()`.
-
-**Pane (burger, header right-click, or content right-click when the pane has no mouse tracking):**
-1. Split Right, Split Down, Maximize/Restore. These are shown only when folded out of the header.
-2. Float Pane / Dock Pane, Minimize (for floating panes)
-3. Swap ▸ (Left/Right/Up/Down, only the directions that have a neighbour)
-4. Move to ▸ (New Tab, Tab *n: name*…, Session *name*…)
-5. Copy Mode, Yank Visible Screen
-6. Disown Pane
-7. Undo Close, Close Pane
-8. More Commands… (opens the palette filtered to `Pane`)
-
-**Tab pill:** Rename, Move Left/Right, Move to Session ▸, Close, More Commands…
-
-**Session row:** New Tab, Rename, Destroy, More Commands…
-
-**Sidebar empty area or host header:** New Session, Retry Connection (host), Toggle Collapse
-
-**Tab bar empty area:** New Tab, Rename Session
-
-Menus get **one level of submenu** (`▸`), which opens on hover or `→`. This needs a small extension to `draw_context_menu`, because the "Transfer → …" entries currently capped at 4 sessions don't scale.
-
-### 5.3 Arranging panes by dragging (move handle `✥`)
-
-A drag that starts on `✥` enters the internal `Drag` mode. It only begins after the pointer has moved 2 cells; a click without a drag opens the "Move to…" menu.
-
-**Drop targets** (highlighted while hovering, with a ghost label following the pointer):
-
-| Drop on | Effect | API |
+| Drop on | Effect | Status |
 |---|---|---|
-| another pane, edge quarter (L/R/T/B) | insert beside it on that side | `session.move_block {anchor, direction, side}` |
-| another pane, centre | swap | `SwapBlocks` |
-| tab pill | move into that tab, beside its focused block | `session.move_block` (works across windows) |
-| tab-bar `+` | move into a new tab | `NewWindow`, then `move_block`, then close the placeholder (see caveat) |
-| sidebar session (same host) | move to that session | **needs a new rex API** (see caveat) |
-| own original position, or `Esc` / right-click | cancel | n/a |
+| tab pill, same session | `move_block` beside that tab's focused block | available (works across windows) |
+| tab-bar `+` | move the pane into a new tab | **blocked on rex**: needs `move_block` to a new window |
+| sidebar session, same host | move the pane to that session | **blocked on rex**: needs a cross-session `transfer_block` |
 
-**Floating panes:**
-- The floating layer's `✥` moves the layer, which replaces the current title-bar drag.
-- Dropping it on a tiled pane's edge zone docks it with `move_block`, which already handles moving across layers.
-- **Tiled → floating** goes through the burger's "Float Pane". There is no drag gesture for it, so drop zones stay unambiguous.
+- **Floating layers:** dragging a floating layer's header moves the layer (the current title-bar move, `mouse.rs:267-312`). Floating layers cannot be dropped into the tiling. "Dock Pane" in the menu does that via `move_block`, anchored to the tab's focused tiled block.
+- **Server behaviour:** `move_block` closes a window it empties, removes a floating layer it empties, and moves focus with the block (`session.rs:2133`). The UI just follows the next snapshot.
+- **While the two rex calls are missing:**
+  - The two blocked targets show as invalid during the drag.
+  - Moving a single-pane tab to another session works now, via tab transfer (§5.6).
+  - The placeholder workaround (create a window, move, close the placeholder shell) is rejected: it starts a real process, and a partial failure leaves a stray shell behind or changes focus.
 
-**API caveats:**
-- `session.move_block` only works within one session. There is no cross-session block move and no "move block into a new window".
-- Requested upstream: `session.move_block` should accept a `new_window: true` target, and a cross-session `session.transfer_block` should be added.
-- Until those exist:
-  - "Move to new tab" uses the non-atomic placeholder sequence above. It is marked best-effort and its partial failure is reported as a notice.
-  - "Move to session" for a single pane is disabled, with the hint "move the whole tab instead".
-- Whole tabs can already move across sessions (`TransferWindow`).
+### 5.5 Separators: resize
 
-### 5.4 Resizing without split lines
+- **No change:** both `│` and `─` separators stay, and dragging them resizes via the existing `ratio_from_drag` path.
+- **New:** double-clicking a separator resets its split to 0.5.
+- **Keyboard:** resizing goes through Resize mode (§3.1).
 
-The pane header doubles as a resize handle. Dragging the title area (not a button) moves the pane's **top-left corner**:
-- Vertical motion resizes the border above the pane: the split whose `after` side contains this pane and whose direction is `vertical`.
-- Horizontal motion resizes the border to the left: the same rule for `horizontal` splits.
-- The axis locks after 2 cells of motion. Holding `alt` frees both axes.
-- If there is no border on an axis (a top-row or left-column pane), that axis does nothing.
-- It goes through the existing `ratio_from_drag` and `ResizePane` path with the existing one-in-flight-per-border throttling.
+### 5.6 Tab and session drags
 
-Effect on the layout:
-- **Horizontal divider lines (`─`) between stacked panes are removed.** The lower pane's header row is the separator, which saves one row per stacked split.
-- **Vertical separators (`│`) stay** as 1-column visual separators, because side-by-side content would otherwise run together. They remain draggable, since a pane on the right side of a split can resize via its header but the left neighbour's right edge has no other handle.
-- The `┼`/`├` junction glyphs go away. A `│` simply ends at the header row below it.
-- With `ui.pane_headers = "hidden"`, both kinds of divider come back unchanged as the fallback.
+| Drag | Drop | Effect | Server semantics to respect |
+|---|---|---|---|
+| tab pill | between tabs | reorder | `MoveWindow{before_window_id}` inserts *before* a window. An insertion marker is drawn between pills, and the last slot maps to "after the last" |
+| tab pill | sidebar session, same host | transfer | `TransferWindow`. The source session's streams for that window end. Focus follows the tab, as the existing handler does (`host.rs:1862-1900`). If the source session is left with no windows, it remains (server behaviour) |
+| session row | between sessions, same host | reorder | `session.move{before_session_id}` changes the order **for every client**, requires attachment and rejects self-targets. An insertion marker is shown and the source row is excluded |
+| sidebar border | n/a | sidebar width | existing |
 
-Double-clicking a separator or header resets its split to a 0.5 ratio.
-
-### 5.5 Other drags
-
-| Drag | Effect | API |
-|---|---|---|
-| tab pill → tab bar | reorder | `MoveWindow` |
-| tab pill → sidebar session | transfer tab | `TransferWindow` |
-| sidebar session → sidebar (same host) | reorder sessions | `session.move` |
-| sidebar border | resize sidebar | existing |
+If any of these calls is rejected (conflict or not found), the result is a notice. The next snapshot shows the true state, and rtui keeps no optimistic local state.
 
 ## 6. Buttons and Chrome
 
 ```
-┌─ Sessions ─────── [+] ┬─ [1:agents ●] [2:logs] [3:server] [+] ───────────── [≡] ┐
-│ ▾ local           [+] │ ✥ claude · working  ◫ ⊟ □ ≡ ×│✥ bash        ◫ ⊟ □ ≡ × │
-│   ! rtui    blocked   │                              │                         │
-│   ◐ rex-rune working  │   ghostty_vt cell grid       │                         │
-│   ✓ dotfiles done     │                              │✥ cargo test  ◫ ⊟ □ ≡ × │
-│ ▸ devbox (tailnet)[+] │                              │                         │
-│ + New session         │                              │                         │
-└───────────────────────┴──────────────────────────────┴─────────────────────────┘
- rtui · agents · claude                       Split Right · ctrl+shift+d   ⌘ Commands
+┌─ Sessions ───────── + ┬─ [1:agents ●] [2:logs] [3:server] +  ─────────────── ⌘ ┐
+│ ▾ local             + │ claude · working  ◫ ⊟ □ ≡ × │ bash           ◫ ⊟ □ ≡ × │
+│   ! rtui    blocked   │                             │                          │
+│   ◐ rex-rune working  │   ghostty_vt cell grid      ├──────────────────────────┤
+│   ✓ dotfiles done     │                             │ cargo test     ◫ ⊟ □ ≡ × │
+│ ▸ devbox (tailnet)  + │                             │                          │
+│ + New session         │                             │                          │
+└───────────────────────┴─────────────────────────────┴──────────────────────────┘
+ rtui · agents · claude                      Split Right · ctrl+shift+d  ⌘ Commands
 ```
 
 - **Sidebar:**
-  - `[+]` on each host header creates a session on that host. On a single host it sits in the sidebar title.
+  - `+` on each host header (or in the title when there is a single host) → new session on that host.
   - A `+ New session` row at the bottom does the same.
 - **Tab bar:**
-  - `+` creates a new tab (existing).
-  - `[≡]` at the right edge opens the palette.
-  - Mode and health chips stay to the left of `[≡]`. The `PREFIX`, `NAV` and `RESIZE` chips go away.
-- **Status bar:**
-  - On the left: the location.
-  - In the middle: the hover hint or notice.
-  - On the right: the clickable `⌘ Commands` (palette).
-  - In copy mode it shows `COPY · Esc to exit`.
+  - `+` → new tab.
+  - `⌘` at the right edge → palette.
+  - The `PREFIX` and `NAV` chips are removed. `RESIZE`, `COPY`, `ZOOM` and the health chips stay.
+- **Status bar:** location on the left, hover hint or notice in the middle, clickable `⌘ Commands` on the right.
+- **Implementation:** `PaneSlot.zoom_btn`/`close_btn` become `buttons: Vec<(Rect, HeaderButton)>` plus `title: Rect`. The sidebar and tab-bar buttons follow the `new_tab_btn` pattern, and a `hover` field drives highlights and hints.
 
-Implementation: each button is a `Rect` in `ComputedLayout`, plus one branch in `MouseController::handle_press` and a `hover` field for the highlight and hint, following the `new_tab_btn` pattern. `PaneSlot`'s `zoom_btn`/`close_btn` become `buttons: Vec<(Rect, HeaderButton)>`.
+## 7. Implementation Plan
 
-## 7. Implementation Plan (one commit each)
+| Step | Commit | Depends on |
+|---|---|---|
+| 0 | **Spikes.** Decoding test fixtures (§3.4) and the shift-recovery fix. Document the rex capabilities (`move_block`, `transfer_window`, `session.move` constraints) as tests against the live M4 test server | none |
+| 1 | **Registry and config migration.** Explicit-ID `HostCommand` variants. No behaviour change | 0 |
+| 2 | **Palette.** Typed entries, goto merged in, destination picker, Confirm hardening | 1 |
+| 3 | **Keymap defaults.** Legacy guard, `alt+shift+p` fallback, `pane.send_next_key` | 0, 1 |
+| 4 | **Remove modes.** Drop `Prefix` and `Navigate`; Resize is entered from the palette and menus. Update Help, `DESIGN.md` and the README (including emulator and tmux notes) | 2, 3 |
+| 5 | **Header buttons and chrome buttons.** Icon sets, folding, hover hints, scrolling flat menus, `pane_headers = "always"` | 1 |
+| 6 | **Drag lifecycle.** Pending, threshold, cancel and revalidation; click-on-release for tabs, sessions and headers | 5 |
+| 7 | **Tab and session drags.** Reorder, transfer and insertion markers | 6 |
+| 8 | **Pane header drag.** Drop zones, swap, `move_block` within the session, floating layer move, double-click separator reset | 6 |
+| 9 | **Cross-session and new-tab pane moves.** Upstream request: `move_block` to a new window and `session.transfer_block` | rex API, 8 |
 
-1. **Command registry.** Port the context menus and the prefix table onto `Command`, with no behaviour change.
-2. **Palette.** Turn Goto into Palette with the `>` commands view, chord hints and MRU ordering.
-3. **Keymap.** Chord parser with named keys, the `[keys]` command-id config, ctrl+shift defaults, and the legacy-terminal guard.
-4. **Remove modes.** Delete `Prefix`, `Navigate` and `Resize`, and update Help, `DESIGN.md` and the README.
-5. **Header buttons.** Icon sets, folding, hover hints, the default `pane_headers = "always"`, and double-click zoom.
-6. **Burger menu and submenus.** Pane menu with Swap ▸ and Move to ▸, plus the sidebar and tab-bar `+` and `[≡]` buttons.
-7. **Header-drag resize.** Remove horizontal dividers.
-8. **Tab drags.** Reorder and transfer to another session, plus session reorder.
-9. **Pane drag.** Move handle, drop zones, `move_block` and swap, and floating dock.
-10. **Cross-session and new-tab pane moves**, once the rex API exists (or the best-effort fallback for new tab).
-
-Steps 1–6 deliver the keyboard and discoverability redesign by themselves. Steps 7–10 are the drag-to-arrange work and each is independent of the others.
+Steps 0–4 are the keyboard redesign. Steps 5–8 are the mouse redesign. Step 9 is gated on rex.
 
 ## 8. Open Questions
 
-- Should `ctrl+shift+w` close the pane or the tab? The proposal says pane, since tab close is in the palette and on tab right-click.
-- Should `alt+1…9` be the default for tab selection? It conflicts with readline's `alt+digit` argument prefix. The alternative is `ctrl+shift+1…9`, which needs kitty and whose shifted digits are layout-dependent.
-- Should the icon set auto-switch to `unicode` when `TERM_PROGRAM`/`TERM` suggests a terminal that rarely ships Nerd Fonts? The proposal says no; keep it explicit.
+1. Should `ctrl+shift+w` close the pane or the tab? This proposal says pane.
+2. Should the default icon set be `nerd` or `unicode`? This proposal says `nerd`, to match the requester's setup.
+3. When a dropped pane's `move_block` would exceed the target window's block limit (`conflict`), should rtui pre-check this and mark the target invalid during the drag, or only report it after the drop? This proposal says report after the drop, since the limit isn't in the snapshot.
