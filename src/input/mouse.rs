@@ -236,6 +236,15 @@ impl MouseController {
             self.set_hover(None);
         } else if matches!(event.kind, MouseEventKind::Moved) {
             self.set_hover(hover_target(layout, snap, col, row));
+            let tab = layout
+                .tabs
+                .iter()
+                .find(|t| rect_contains(t.rect, col, row))
+                .map(|t| t.window_id.clone());
+            if self.pointer.hover_tab != tab {
+                self.pointer.hover_tab = tab;
+                self.pointer_dirty = true;
+            }
         }
 
         // Modal overlay capture: emit a synthetic release if a PaneMouse drag was active so the
@@ -432,6 +441,17 @@ impl MouseController {
             {
                 return MouseOutcome::Actions(vec![InputAction::Host(HostCommand::NewWindow)]);
             }
+            if let Some(tab) = layout
+                .tabs
+                .iter()
+                .find(|t| t.close_btn.is_some_and(|r| rect_contains(r, col, row)))
+            {
+                return MouseOutcome::Actions(vec![router.run_command(
+                    Command::TabClose,
+                    &window_target(snap, &tab.window_id),
+                    snap,
+                )]);
+            }
             if let Some(tab) = layout.tabs.iter().find(|t| rect_contains(t.rect, col, row)) {
                 let Some(source) = DragSource::tab(snap, &tab.window_id) else {
                     return MouseOutcome::Actions(vec![InputAction::Host(
@@ -517,6 +537,17 @@ impl MouseController {
                 self.drag = Some(ActiveDrag::Divider(div.clone()));
                 return MouseOutcome::None;
             }
+        }
+
+        // Middle-click a tab pill closes it (browser convention).
+        if button == MouseButton::Middle
+            && let Some(tab) = layout.tabs.iter().find(|t| rect_contains(t.rect, col, row))
+        {
+            return MouseOutcome::Actions(vec![router.run_command(
+                Command::TabClose,
+                &window_target(snap, &tab.window_id),
+                snap,
+            )]);
         }
 
         if button == MouseButton::Right {
@@ -780,6 +811,7 @@ impl MouseController {
             }
             let pointer = PointerUi {
                 hover: None,
+                hover_tab: None,
                 drop: target.map(|t| t.preview),
                 peek_window: peek.clone(),
             };
@@ -1243,6 +1275,18 @@ fn scroll_by(block_id: &str, from: u64, to: u64) -> Vec<InputAction> {
     })]
 }
 
+/// Window target with its current label, for tab buttons.
+fn window_target(snap: &HostSnapshot, window_id: &str) -> Target {
+    Target::Window {
+        window_id: window_id.to_owned(),
+        label: snap
+            .windows
+            .iter()
+            .find(|w| w.window_id == window_id)
+            .map_or_else(|| "tab".to_owned(), |w| w.label.clone()),
+    }
+}
+
 /// Block target with its current label, for header buttons.
 fn block_target(snap: &HostSnapshot, block_id: &str) -> Target {
     Target::Block {
@@ -1275,6 +1319,14 @@ fn hover_target(layout: &ComputedLayout, snap: &HostSnapshot, col: u16, row: u16
     }
     if let Some(r) = layout.new_tab_btn.filter(|r| hit(r)) {
         return Some((r, command_hint(Command::TabNew, &Target::Focused, snap)));
+    }
+    if let Some(t) = layout.tabs.iter().find(|t| t.close_btn.is_some_and(|r| hit(&r))) {
+        let target = window_target(snap, &t.window_id);
+        let Target::Window { label, .. } = &target else {
+            unreachable!()
+        };
+        let hint = format!("{} · {label}", command_hint(Command::TabClose, &target, snap));
+        return Some((t.close_btn?, hint));
     }
     let pane = layout.pane_at(col, row)?;
     let &(b, r) = pane.buttons.iter().find(|(_, r)| hit(r))?;
@@ -1428,10 +1480,12 @@ mod tests {
             crate::ui::layout::TabSlot {
                 window_id: "w1".into(),
                 rect: Rect::new(0, 0, 6, 1),
+                close_btn: None,
             },
             crate::ui::layout::TabSlot {
                 window_id: "w2".into(),
                 rect: Rect::new(7, 0, 6, 1),
+                close_btn: None,
             },
         ];
         let (_, mut snap) = header_layout();
@@ -1486,6 +1540,25 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(mouse.take_pointer(), Some(PointerUi::default()), "preview cleared on drop");
+    }
+
+    #[test]
+    fn tab_close_button_and_middle_click_close_tabs() {
+        let (mut layout, snap) = two_pane_layout();
+        layout.tabs[1].close_btn = Some(Rect::new(11, 0, 2, 1));
+        let mut router = InputRouter::new("never".into(), false);
+        let mut mouse = MouseController::default();
+        let closes = |out: MouseOutcome| {
+            matches!(out, MouseOutcome::Actions(ref a)
+                if matches!(a.as_slice(), [InputAction::Host(HostCommand::CloseWindow { window_id: Some(w) })] if w == "w2"))
+        };
+        mouse.handle_mouse(left(MouseEventKind::Moved, 11, 0), &layout, &snap, &mut router);
+        let p = mouse.take_pointer().unwrap();
+        assert_eq!(p.hover_tab.as_deref(), Some("w2"));
+        assert_eq!(p.hover.map(|(_, h)| h), Some("Close Tab · w2".into()));
+        assert!(closes(mouse.handle_mouse(left(MouseEventKind::Down(MouseButton::Left), 11, 0), &layout, &snap, &mut router)));
+        assert!(!mouse.is_dragging(), "the close tile never starts a tab drag");
+        assert!(closes(mouse.handle_mouse(left(MouseEventKind::Down(MouseButton::Middle), 8, 0), &layout, &snap, &mut router)));
     }
 
     #[test]

@@ -164,7 +164,7 @@ pub fn draw_workspace(
     }
 
     draw_sidebar(f, snap, &mut layout);
-    draw_tab_bar(f, snap, &mut layout, cfg.tab_numbers);
+    draw_tab_bar(f, snap, &mut layout, cfg.tab_numbers, cfg.icons, cfg.pointer.hover_tab.as_deref());
 
     let focused_block_id = snap.target.as_ref().map(|t| t.block_id.as_str());
 
@@ -296,7 +296,8 @@ pub fn draw_workspace(
     if layout.status_bar_rect.height > 0 {
         draw_status_bar(f, &mut layout, snap, mode, cfg);
     }
-    draw_pointer(f, &cfg.pointer, cfg.truecolor, &layout.palette_btns);
+    let tab_closes: Vec<Rect> = layout.tabs.iter().filter_map(|t| t.close_btn).collect();
+    draw_pointer(f, &cfg.pointer, cfg.truecolor, &layout.palette_btns, &tab_closes);
 
     // Overlays draw last and own the outer cursor (e.g., Prompt input bar).
     let overlay_cursor = draw_overlay(f, total, mode, snap, &mut layout);
@@ -490,17 +491,30 @@ fn draw_scrollbar(f: &mut RatatuiFrame<'_>, pane: &PaneSlot, frame: Option<&Fram
 }
 
 /// Hover highlight and drag preview, drawn over the workspace (below overlays).
-fn draw_pointer(f: &mut RatatuiFrame<'_>, pointer: &PointerUi, truecolor: bool, palette_btns: &[Rect]) {
+fn draw_pointer(
+    f: &mut RatatuiFrame<'_>,
+    pointer: &PointerUi,
+    truecolor: bool,
+    palette_btns: &[Rect],
+    tab_closes: &[Rect],
+) {
     let buf = f.buffer_mut();
     let area = *buf.area();
     let clip = |r: Rect| r.intersection(area);
     if let Some((r, _)) = &pointer.hover {
-        // The Commands button lights up in the active blue; other buttons invert.
+        // Commands lights up in the active blue, a tab's × turns red, other buttons invert.
         let blue = palette_btns.contains(r);
+        let close = tab_closes.contains(r);
         for p in clip(*r).positions() {
             if let Some(cell) = buf.cell_mut(p) {
                 let st = cell.style();
-                cell.set_style(if blue { ACTIVE_STYLE } else { st.add_modifier(Modifier::REVERSED) });
+                cell.set_style(if blue {
+                    ACTIVE_STYLE
+                } else if close {
+                    st.fg(Color::LightRed).add_modifier(Modifier::BOLD)
+                } else {
+                    st.add_modifier(Modifier::REVERSED)
+                });
             }
         }
     }
@@ -1223,6 +1237,7 @@ mod pointer_tests {
                 label: "insert right of b2".into(),
             }),
             peek_window: Some("w2".into()),
+            hover_tab: None,
         };
         for (w, h) in [(100, 30), (40, 10), (12, 4), (1, 1)] {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
