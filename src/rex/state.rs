@@ -272,18 +272,29 @@ impl HostState {
 
     pub fn active_session_label(&self) -> Option<String> {
         let sid = self.active_session_id.as_deref()?;
-        self.views
-            .get(sid)
-            .and_then(|v| v.label.clone())
+        // Prefer `sessions[].label` (kept fresh on `session_label_changed`) over `view.label`.
+        self.sessions
+            .iter()
+            .find(|s| s.session_id == sid)
+            .map(|s| s.label.clone())
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                self.sessions
-                    .iter()
-                    .find(|s| s.session_id == sid)
-                    .map(|s| s.label.clone())
+                self.views
+                    .get(sid)
+                    .and_then(|v| v.label.clone())
                     .filter(|s| !s.is_empty())
             })
             .or_else(|| Some(short_id(sid)))
+    }
+
+    /// Raw session label (empty if server assigned no explicit label) for rename pre-fill.
+    pub fn active_session_raw_label(&self) -> Option<String> {
+        let sid = self.active_session_id.as_deref()?;
+        self.sessions
+            .iter()
+            .find(|s| s.session_id == sid)
+            .map(|s| s.label.clone())
+            .or_else(|| self.views.get(sid).and_then(|v| v.label.clone()))
     }
 
     pub fn active_view_revision(&self) -> u64 {
@@ -350,17 +361,31 @@ impl HostState {
             return;
         };
 
+        // If the tiled layer is zoomed, local active focus must follow the zoomed block so keys
+        // never go to a hidden pane.
+        if let Some(zoomed) = win.tiled_zoomed_block_id.as_deref()
+            && find_tiled_block_in_window(win, zoomed).is_some()
+        {
+            self.active_block_id = Some(zoomed.to_owned());
+            return;
+        }
+
         let block_valid = self
             .active_block_id
             .as_deref()
-            .is_some_and(|bid| find_block_in_window(win, bid).is_some());
+            .is_some_and(|bid| find_tiled_block_in_window(win, bid).is_some());
         if !block_valid {
             self.active_block_id = win
                 .focused_block_id
                 .clone()
-                .filter(|bid| find_block_in_window(win, bid).is_some())
-                .or_else(|| first_block_in_window(win).and_then(|b| b.block_id.clone()));
+                .filter(|bid| find_tiled_block_in_window(win, bid).is_some())
+                .or_else(|| first_tiled_block_in_window(win).and_then(|b| b.block_id.clone()));
         }
+    }
+
+    pub fn has_block_in_active_window(&self, block_id: &str) -> bool {
+        self.active_window()
+            .is_some_and(|w| find_tiled_block_in_window(w, block_id).is_some())
     }
 
     pub fn active_window(&self) -> Option<&Window> {
@@ -381,11 +406,10 @@ impl HostState {
             .and_then(|l| l.layout.clone())
     }
 
+    /// Zoom state comes strictly from `tiled_zoomed_block_id` until floating layers land in Phase 4.
     pub fn active_zoomed_block_id(&self) -> Option<String> {
         let win = self.active_window()?;
-        win.zoomed_block_id
-            .clone()
-            .or_else(|| win.tiled_zoomed_block_id.clone())
+        win.tiled_zoomed_block_id.clone()
     }
 
     pub fn session_items(&self) -> Vec<SessionItem> {
@@ -440,8 +464,8 @@ impl HostState {
                     .clone()
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| short_id(&wid));
-                let pane_count = w.layers.iter().map(|l| l.blocks.len()).sum();
-                let zoomed = w.zoomed_block_id.is_some() || w.tiled_zoomed_block_id.is_some();
+                let pane_count = tiled_layer(w).map_or(0, |l| l.blocks.len());
+                let zoomed = w.tiled_zoomed_block_id.is_some();
                 Some(WindowTab {
                     active: active_wid == Some(wid.as_str()),
                     window_id: wid,
@@ -458,8 +482,10 @@ impl HostState {
         let Some(win) = self.active_window() else {
             return map;
         };
-        for layer in &win.layers {
-            for block in &layer.blocks {
+        let Some(layer) = tiled_layer(win) else {
+            return map;
+        };
+        for block in &layer.blocks {
                 let Some(bid) = block.block_id.clone() else {
                     continue;
                 };
@@ -486,7 +512,6 @@ impl HostState {
                     },
                 );
             }
-        }
         map
     }
 
@@ -499,19 +524,10 @@ impl HostState {
             .iter()
             .find(|w| w.window_id.as_deref() == Some(wid))?;
         let bid = self.active_block_id.as_deref()?;
-        let block = find_block_in_window(win, bid)?;
+        let block = find_tiled_block_in_window(win, bid)?;
 
-        let session_label = view
-            .label
-            .clone()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                self.sessions
-                    .iter()
-                    .find(|s| s.session_id == sid)
-                    .map(|s| s.label.clone())
-                    .filter(|s| !s.is_empty())
-            })
+        let session_label = self
+            .active_session_label()
             .unwrap_or_else(|| short_id(sid));
         let window_label = win
             .label
@@ -542,22 +558,20 @@ impl HostState {
         let Some(win) = self.active_window() else {
             return Vec::new();
         };
-        if let Some(zoomed) = win
-            .zoomed_block_id
-            .as_deref()
-            .or(win.tiled_zoomed_block_id.as_deref())
-        {
-            if let Some(b) = find_block_in_window(win, zoomed)
+        if let Some(zoomed) = win.tiled_zoomed_block_id.as_deref() {
+            if let Some(b) = find_tiled_block_in_window(win, zoomed)
                 && b.creator_name.as_deref() == Some(TERMINAL_CREATOR)
             {
                 return vec![zoomed.to_owned()];
             }
             return Vec::new();
         }
-        win.layers
+        let Some(layer) = tiled_layer(win) else {
+            return Vec::new();
+        };
+        layer
+            .blocks
             .iter()
-            .filter(|l| l.state.as_deref() != Some("minimized"))
-            .flat_map(|l| l.blocks.iter())
             .filter(|b| b.creator_name.as_deref() == Some(TERMINAL_CREATOR))
             .filter_map(|b| b.block_id.clone())
             .collect()
@@ -567,29 +581,39 @@ impl HostState {
         let Some(win) = self.active_window() else {
             return Vec::new();
         };
-        win.layers
+        let Some(layer) = tiled_layer(win) else {
+            return Vec::new();
+        };
+        layer
+            .blocks
             .iter()
-            .filter(|l| l.state.as_deref() != Some("minimized"))
-            .flat_map(|l| l.blocks.iter())
             .filter(|b| b.creator_name.as_deref() != Some(TERMINAL_CREATOR))
             .filter_map(|b| b.block_id.clone())
             .collect()
     }
 }
 
-fn find_block_in_window<'a>(win: &'a Window, block_id: &str) -> Option<&'a LayerBlock> {
+fn tiled_layer(win: &Window) -> Option<&rexrs::api::session::Layer> {
     win.layers
         .iter()
-        .flat_map(|l| l.blocks.iter())
+        .find(|l| l.kind == "tiled")
+        .or_else(|| win.layers.first())
+}
+
+fn find_tiled_block_in_window<'a>(win: &'a Window, block_id: &str) -> Option<&'a LayerBlock> {
+    tiled_layer(win)?
+        .blocks
+        .iter()
         .find(|b| b.block_id.as_deref() == Some(block_id))
 }
 
-fn first_block_in_window(win: &Window) -> Option<&LayerBlock> {
-    win.layers
+fn first_tiled_block_in_window(win: &Window) -> Option<&LayerBlock> {
+    let layer = tiled_layer(win)?;
+    layer
+        .blocks
         .iter()
-        .flat_map(|l| l.blocks.iter())
         .find(|b| b.creator_name.as_deref() == Some(TERMINAL_CREATOR))
-        .or_else(|| win.layers.iter().flat_map(|l| l.blocks.iter()).next())
+        .or_else(|| layer.blocks.first())
 }
 
 fn short_id(id: &str) -> String {

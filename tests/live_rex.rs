@@ -227,7 +227,59 @@ async fn run_m2_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         ));
     }
 
-    // Zoom focused pane -> server sets zoomed_block_id.
+    // Verify `block.event` mouse `"motion"` is accepted (does NOT stall input) and `ResizePane`
+    // updates the split ratio on the live server.
+    let ids: Vec<String> = after_split.panes.keys().cloned().collect();
+    host.send(HostCommand::MouseEvent {
+        block_id: ids[0].clone(),
+        event_type: "mouse",
+        payload: serde_json::json!({ "action": "motion", "x": 1, "y": 1 }),
+        claim_focus: false,
+    });
+    let rev_before = after_split.view_revision;
+    let layout_root = after_split
+        .layout_root
+        .as_ref()
+        .ok_or_else(|| "missing layout_root after split".to_owned())?;
+    let split = layout_root
+        .split
+        .as_ref()
+        .ok_or_else(|| "expected split root after Split".to_owned())?;
+    let before_id = split
+        .before
+        .as_deref()
+        .and_then(|n| n.block_id.clone())
+        .ok_or_else(|| "missing before block_id".to_owned())?;
+    let after_id = split
+        .after
+        .as_deref()
+        .and_then(|n| n.block_id.clone())
+        .ok_or_else(|| "missing after block_id".to_owned())?;
+    host.send(HostCommand::ResizePane {
+        direction: SplitDirection::Horizontal,
+        before_block_id: before_id,
+        after_block_id: after_id,
+        ratio: 0.65,
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let snap = host.latest();
+        if snap.view_revision > rev_before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let after_resize = host.latest();
+    if after_resize.view_revision <= rev_before {
+        host.shutdown();
+        return Err("expected ResizePane to advance view_revision".into());
+    }
+    if after_resize.input_stalled {
+        host.shutdown();
+        return Err("mouse motion unexpectedly triggered input_stalled".into());
+    }
+
+    // Zoom focused pane -> server sets zoomed_block_id AND local target follows it.
     host.send(HostCommand::ToggleZoom { block_id: None });
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {

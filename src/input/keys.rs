@@ -1,10 +1,10 @@
 use crate::{
     config::PrefixKey,
     rex::host::{HostCommand, HostSnapshot},
-    ui::layout::NavDirection,
+    ui::{layout::NavDirection, overlays::help_line_count, terminal::sanitize_label},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use rexrs::api::{Direction as SplitDirection, Side, session::Direction as FocusDir};
+use rexrs::api::{Direction as SplitDirection, Side};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -27,8 +27,8 @@ impl PromptKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmAction {
-    CloseBlock { block_id: Option<String> },
-    CloseWindow { window_id: Option<String> },
+    CloseBlock { block_id: String },
+    CloseWindow { window_id: String },
     DestroySession { session_id: String },
 }
 
@@ -44,7 +44,7 @@ pub enum UiMode {
     Prompt {
         kind: PromptKind,
         input: String,
-        /// Byte offset in `input`, always on a UTF-8 char boundary.
+        /// Byte offset in `input`, always on a UTF-8 grapheme boundary.
         cursor: usize,
     },
     Confirm {
@@ -83,11 +83,13 @@ pub enum InputAction {
     ToggleSidebar,
     /// Execute a host control/layout command.
     Host(HostCommand),
+    /// Move focus to nearest tiled pane in direction (resolved via ComputedLayout).
+    FocusDirection(NavDirection),
     /// Swap focused pane with neighbor in direction (resolved via ComputedLayout).
     SwapDirection(NavDirection),
     /// Detach (`prefix+q`) and exit `rtui` cleanly.
     Detach,
-    /// Retry connecting when in `NoServer` or stream error state.
+    /// Retry connecting or restarting errored streams.
     Retry,
 }
 
@@ -96,8 +98,8 @@ pub struct InputRouter {
     close_confirm: String,
     mode: UiMode,
     kitty_enhanced: bool,
-    /// Keys whose press was forwarded to the pane; prevents leaking Release events for keys
-    /// consumed by Prefix mode or overlays.
+    /// Normalized keys whose press was forwarded to the pane; prevents leaking Release events for
+    /// keys consumed by Prefix mode or overlays.
     forwarded_presses: HashSet<KeyCode>,
 }
 
@@ -116,30 +118,74 @@ impl InputRouter {
         &self.mode
     }
 
-    pub fn scroll_help(&mut self, delta: isize) -> bool {
-        if let UiMode::Help { scroll, .. } = &mut self.mode {
+    pub fn scroll_help(&mut self, delta: isize, snap: &HostSnapshot) -> bool {
+        if let UiMode::Help { filter, scroll, .. } = &mut self.mode {
+            let max_lines = help_line_count(filter, snap);
             if delta < 0 {
                 *scroll = scroll.saturating_sub(delta.unsigned_abs());
             } else {
-                *scroll = scroll.saturating_add(delta as usize);
+                *scroll = scroll.saturating_add(delta as usize).min(max_lines);
             }
             return true;
         }
         false
     }
 
-    /// Initiate closing a specific block, honoring `close_confirm`.
+    /// Handle pasted text according to active mode: Terminal forwards paste to Rex; Prompt inserts
+    /// single-line sanitized text at cursor; Help search appends to filter.
+    pub fn handle_paste(&mut self, text: &str) -> InputAction {
+        match &mut self.mode {
+            UiMode::Terminal => InputAction::Host(HostCommand::Paste(text.to_owned())),
+            UiMode::Prompt { input, cursor, .. } => {
+                let clean = sanitize_label(text, 256);
+                if clean.is_empty() {
+                    return InputAction::None;
+                }
+                let at = (*cursor).min(input.len());
+                input.insert_str(at, &clean);
+                *cursor = at + clean.len();
+                InputAction::ModeChanged
+            }
+            UiMode::Help {
+                filter,
+                scroll,
+                searching: true,
+            } => {
+                let clean = sanitize_label(text, 64);
+                if clean.is_empty() {
+                    return InputAction::None;
+                }
+                filter.push_str(&clean);
+                *scroll = 0;
+                InputAction::ModeChanged
+            }
+            _ => InputAction::None,
+        }
+    }
+
+    /// Initiate closing a specific captured block ID, honoring `close_confirm` (`never` /
+    /// `if_running` skips prompt when the pane's process has already exited / `always`).
     pub fn request_close_block(
         &mut self,
-        block_id: Option<String>,
+        block_id: String,
         label: &str,
+        snap: &HostSnapshot,
     ) -> InputAction {
-        if self.close_confirm == "never" {
-            return InputAction::Host(HostCommand::CloseBlock { block_id });
+        let already_exited = snap
+            .frames
+            .get(&block_id)
+            .is_some_and(|f| f.exit_code.is_some());
+        if self.close_confirm == "never"
+            || (self.close_confirm == "if_running" && already_exited)
+        {
+            return InputAction::Host(HostCommand::CloseBlock {
+                block_id: Some(block_id),
+            });
         }
+        let clean = sanitize_label(label, 48);
         self.mode = UiMode::Confirm {
             action: ConfirmAction::CloseBlock { block_id },
-            message: format!("Close pane `{label}`? (y/Enter to confirm, n/Esc to cancel)"),
+            message: format!("Close pane `{clean}`? (y/Enter to confirm, n/Esc to cancel)"),
         };
         InputAction::ModeChanged
     }
@@ -150,8 +196,9 @@ impl InputRouter {
         in_no_server: bool,
         snap: &HostSnapshot,
     ) -> InputAction {
+        let norm_code = normalize_key_code(event.code);
         if event.kind == KeyEventKind::Release {
-            if !self.kitty_enhanced || !self.forwarded_presses.remove(&event.code) {
+            if !self.kitty_enhanced || !self.forwarded_presses.remove(&norm_code) {
                 return InputAction::None;
             }
             return match key_event_to_rex_payload(&event, self.kitty_enhanced) {
@@ -171,23 +218,26 @@ impl InputRouter {
         }
 
         match self.mode.clone() {
-            UiMode::Terminal => self.handle_terminal_key(event),
-            UiMode::Prefix => self.handle_prefix_key(event, snap),
-            UiMode::Help { .. } => self.handle_help_key(event),
+            UiMode::Terminal => self.handle_terminal_key(event, norm_code),
+            UiMode::Prefix => self.handle_prefix_key(event, norm_code, snap),
+            UiMode::Help { .. } => self.handle_help_key(event, snap),
             UiMode::Prompt { .. } => self.handle_prompt_key(event),
             UiMode::Confirm { .. } => self.handle_confirm_key(event),
         }
     }
 
-    fn handle_terminal_key(&mut self, event: KeyEvent) -> InputAction {
+    fn handle_terminal_key(&mut self, event: KeyEvent, norm_code: KeyCode) -> InputAction {
         if self.is_prefix(&event) {
+            if event.kind == KeyEventKind::Repeat {
+                return InputAction::None;
+            }
             self.mode = UiMode::Prefix;
             return InputAction::ModeChanged;
         }
         match key_event_to_rex_payload(&event, self.kitty_enhanced) {
             Some(payload) => {
                 if self.kitty_enhanced && event.kind == KeyEventKind::Press {
-                    self.forwarded_presses.insert(event.code);
+                    self.forwarded_presses.insert(norm_code);
                 }
                 InputAction::SendKey(payload)
             }
@@ -195,13 +245,23 @@ impl InputRouter {
         }
     }
 
-    fn handle_prefix_key(&mut self, event: KeyEvent, snap: &HostSnapshot) -> InputAction {
+    fn handle_prefix_key(
+        &mut self,
+        event: KeyEvent,
+        norm_code: KeyCode,
+        snap: &HostSnapshot,
+    ) -> InputAction {
+        // Holding down the prefix key emits Repeat events under Kitty protocol; ignore them so
+        // holding ctrl+b doesn't immediately fire double-prefix literal.
+        if event.kind == KeyEventKind::Repeat {
+            return InputAction::None;
+        }
         self.mode = UiMode::Terminal;
         if self.is_prefix(&event) {
             return match key_event_to_rex_payload(&event, self.kitty_enhanced) {
                 Some(payload) => {
                     if self.kitty_enhanced && event.kind == KeyEventKind::Press {
-                        self.forwarded_presses.insert(event.code);
+                        self.forwarded_presses.insert(norm_code);
                     }
                     InputAction::SendKey(payload)
                 }
@@ -214,7 +274,7 @@ impl InputRouter {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match event.code {
             KeyCode::Char('q') if no_ctrl_alt => InputAction::Detach,
-            KeyCode::Char('r') if no_ctrl_alt => InputAction::Retry,
+            KeyCode::Char('R') if no_ctrl_alt => InputAction::Retry,
             KeyCode::Char('b') if no_ctrl_alt => InputAction::ToggleSidebar,
             KeyCode::Char('c') if no_ctrl_alt => InputAction::Host(HostCommand::NewWindow),
             KeyCode::Char('v') if no_ctrl_alt => InputAction::Host(HostCommand::Split {
@@ -226,16 +286,16 @@ impl InputRouter {
                 side: Side::After,
             }),
             KeyCode::Char('h') | KeyCode::Left if no_ctrl_alt => {
-                InputAction::Host(HostCommand::FocusDirection(FocusDir::Left))
+                InputAction::FocusDirection(NavDirection::Left)
             }
             KeyCode::Char('j') | KeyCode::Down if no_ctrl_alt => {
-                InputAction::Host(HostCommand::FocusDirection(FocusDir::Down))
+                InputAction::FocusDirection(NavDirection::Down)
             }
             KeyCode::Char('k') | KeyCode::Up if no_ctrl_alt => {
-                InputAction::Host(HostCommand::FocusDirection(FocusDir::Up))
+                InputAction::FocusDirection(NavDirection::Up)
             }
             KeyCode::Char('l') | KeyCode::Right if no_ctrl_alt => {
-                InputAction::Host(HostCommand::FocusDirection(FocusDir::Right))
+                InputAction::FocusDirection(NavDirection::Right)
             }
             KeyCode::Char('H') if no_ctrl_alt => InputAction::SwapDirection(NavDirection::Left),
             KeyCode::Char('J') if no_ctrl_alt => InputAction::SwapDirection(NavDirection::Down),
@@ -253,30 +313,37 @@ impl InputRouter {
                 InputAction::Host(HostCommand::SelectWindowIndex(idx))
             }
             KeyCode::Char('x') if no_ctrl_alt => {
-                let label = snap
-                    .target
-                    .as_ref()
-                    .map(|t| t.block_label.as_str())
-                    .unwrap_or("focused");
-                self.request_close_block(None, label)
-            }
-            KeyCode::Char('X') if no_ctrl_alt => {
-                if self.close_confirm == "never" {
-                    InputAction::Host(HostCommand::CloseWindow { window_id: None })
+                if let Some(target) = snap.target.as_ref() {
+                    self.request_close_block(target.block_id.clone(), &target.block_label, snap)
                 } else {
-                    let label = snap
-                        .target
-                        .as_ref()
-                        .map(|t| t.window_label.as_str())
-                        .unwrap_or("active");
-                    self.mode = UiMode::Confirm {
-                        action: ConfirmAction::CloseWindow { window_id: None },
-                        message: format!(
-                            "Close tab `{label}` and all its panes? (y/Enter to confirm, n/Esc to cancel)"
-                        ),
-                    };
                     InputAction::ModeChanged
                 }
+            }
+            KeyCode::Char('X') if no_ctrl_alt => {
+                if let Some(tab) = snap.windows.iter().find(|w| w.active) {
+                    let wid = tab.window_id.clone();
+                    let all_exited = !snap.panes.is_empty()
+                        && snap.panes.keys().all(|bid| {
+                            snap.frames
+                                .get(bid)
+                                .is_some_and(|f| f.exit_code.is_some())
+                        });
+                    if self.close_confirm == "never"
+                        || (self.close_confirm == "if_running" && all_exited)
+                    {
+                        return InputAction::Host(HostCommand::CloseWindow {
+                            window_id: Some(wid),
+                        });
+                    }
+                    let clean = sanitize_label(&tab.label, 48);
+                    self.mode = UiMode::Confirm {
+                        action: ConfirmAction::CloseWindow { window_id: wid },
+                        message: format!(
+                            "Close tab `{clean}` and all its panes? (y/Enter to confirm, n/Esc to cancel)"
+                        ),
+                    };
+                }
+                InputAction::ModeChanged
             }
             KeyCode::Char('N') if no_ctrl_alt => {
                 self.mode = UiMode::Prompt {
@@ -293,7 +360,11 @@ impl InputRouter {
                     .find(|s| s.active)
                     .map(|s| s.session_id.clone())
                 {
-                    let cur = snap.active_session_label.clone().unwrap_or_default();
+                    // Pre-fill only an actual server label (empty for unlabeled sessions, never a short ID).
+                    let cur = sanitize_label(
+                        snap.active_session_raw_label.as_deref().unwrap_or(""),
+                        128,
+                    );
                     let len = cur.len();
                     self.mode = UiMode::Prompt {
                         kind: PromptKind::RenameSession { session_id: sid },
@@ -310,13 +381,13 @@ impl InputRouter {
                             session_id: active.session_id.clone(),
                         });
                     }
+                    let clean = sanitize_label(&active.label, 48);
                     self.mode = UiMode::Confirm {
                         action: ConfirmAction::DestroySession {
                             session_id: active.session_id.clone(),
                         },
                         message: format!(
-                            "Destroy session `{}` and all its tabs? (y/Enter to confirm, n/Esc to cancel)",
-                            active.label
+                            "Destroy session `{clean}` and all its tabs? (y/Enter to confirm, n/Esc to cancel)"
                         ),
                     };
                 }
@@ -324,7 +395,7 @@ impl InputRouter {
             }
             KeyCode::Char('T') if no_ctrl_alt => {
                 if let Some(tab) = snap.windows.iter().find(|w| w.active) {
-                    let cur = tab.label.clone();
+                    let cur = sanitize_label(&tab.label, 128);
                     let len = cur.len();
                     self.mode = UiMode::Prompt {
                         kind: PromptKind::RenameWindow {
@@ -349,7 +420,7 @@ impl InputRouter {
         }
     }
 
-    fn handle_help_key(&mut self, event: KeyEvent) -> InputAction {
+    fn handle_help_key(&mut self, event: KeyEvent, snap: &HostSnapshot) -> InputAction {
         let UiMode::Help {
             filter,
             scroll,
@@ -387,6 +458,7 @@ impl InputRouter {
             return InputAction::ModeChanged;
         }
 
+        let max_lines = help_line_count(filter, snap);
         match event.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => {
                 if !filter.is_empty() && event.code == KeyCode::Esc {
@@ -399,9 +471,11 @@ impl InputRouter {
             KeyCode::Char('/') => {
                 *searching = true;
             }
-            KeyCode::Char('j') | KeyCode::Down => *scroll = scroll.saturating_add(1),
+            KeyCode::Char('j') | KeyCode::Down => {
+                *scroll = scroll.saturating_add(1).min(max_lines);
+            }
             KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
-            KeyCode::PageDown => *scroll = scroll.saturating_add(8),
+            KeyCode::PageDown => *scroll = scroll.saturating_add(8).min(max_lines),
             KeyCode::PageUp => *scroll = scroll.saturating_sub(8),
             _ => {}
         }
@@ -445,37 +519,37 @@ impl InputRouter {
                 };
                 return InputAction::Host(cmd);
             }
-            KeyCode::Left => *cursor = prev_char_boundary(input, *cursor),
-            KeyCode::Right => *cursor = next_char_boundary(input, *cursor),
+            KeyCode::Left => *cursor = prev_grapheme_boundary(input, *cursor),
+            KeyCode::Right => *cursor = next_grapheme_boundary(input, *cursor),
             KeyCode::Home => *cursor = 0,
             KeyCode::End => *cursor = input.len(),
             KeyCode::Backspace => {
                 if *cursor > 0 {
-                    let prev = prev_char_boundary(input, *cursor);
+                    let prev = prev_grapheme_boundary(input, *cursor);
                     input.drain(prev..*cursor);
                     *cursor = prev;
                 }
             }
             KeyCode::Delete => {
                 if *cursor < input.len() {
-                    let next = next_char_boundary(input, *cursor);
+                    let next = next_grapheme_boundary(input, *cursor);
                     input.drain(*cursor..next);
                 }
             }
             KeyCode::Char('a') if ctrl => *cursor = 0,
             KeyCode::Char('e') if ctrl => *cursor = input.len(),
-            KeyCode::Char('b') if ctrl => *cursor = prev_char_boundary(input, *cursor),
-            KeyCode::Char('f') if ctrl => *cursor = next_char_boundary(input, *cursor),
+            KeyCode::Char('b') if ctrl => *cursor = prev_grapheme_boundary(input, *cursor),
+            KeyCode::Char('f') if ctrl => *cursor = next_grapheme_boundary(input, *cursor),
             KeyCode::Char('h') if ctrl => {
                 if *cursor > 0 {
-                    let prev = prev_char_boundary(input, *cursor);
+                    let prev = prev_grapheme_boundary(input, *cursor);
                     input.drain(prev..*cursor);
                     *cursor = prev;
                 }
             }
             KeyCode::Char('d') if ctrl => {
                 if *cursor < input.len() {
-                    let next = next_char_boundary(input, *cursor);
+                    let next = next_grapheme_boundary(input, *cursor);
                     input.drain(*cursor..next);
                 }
             }
@@ -492,8 +566,11 @@ impl InputRouter {
                 *cursor = start;
             }
             KeyCode::Char(c) if !ctrl && !alt => {
-                input.insert(*cursor, c);
-                *cursor += c.len_utf8();
+                let clean = sanitize_label(&c.to_string(), 4);
+                if !clean.is_empty() {
+                    input.insert_str(*cursor, &clean);
+                    *cursor += clean.len();
+                }
             }
             _ => {}
         }
@@ -508,10 +585,12 @@ impl InputRouter {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 self.mode = UiMode::Terminal;
                 let cmd = match action {
-                    ConfirmAction::CloseBlock { block_id } => HostCommand::CloseBlock { block_id },
-                    ConfirmAction::CloseWindow { window_id } => {
-                        HostCommand::CloseWindow { window_id }
-                    }
+                    ConfirmAction::CloseBlock { block_id } => HostCommand::CloseBlock {
+                        block_id: Some(block_id),
+                    },
+                    ConfirmAction::CloseWindow { window_id } => HostCommand::CloseWindow {
+                        window_id: Some(window_id),
+                    },
                     ConfirmAction::DestroySession { session_id } => {
                         HostCommand::DestroySession { session_id }
                     }
@@ -536,26 +615,44 @@ impl InputRouter {
     }
 }
 
-fn prev_char_boundary(s: &str, idx: usize) -> usize {
-    if idx == 0 {
-        return 0;
+fn normalize_key_code(code: KeyCode) -> KeyCode {
+    match code {
+        KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
+        other => other,
     }
-    let mut i = idx.min(s.len()) - 1;
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
 }
 
-fn next_char_boundary(s: &str, idx: usize) -> usize {
-    if idx >= s.len() {
-        return s.len();
+/// Compute grapheme boundaries in `s` using Ghostty's `grapheme_width` (mode 2027).
+fn grapheme_boundaries(s: &str) -> Vec<usize> {
+    let chars: Vec<(usize, char)> = s.char_indices().collect();
+    let only_chars: Vec<char> = chars.iter().map(|&(_, c)| c).collect();
+    let mut bounds = vec![0usize];
+    let mut i = 0;
+    while i < only_chars.len() {
+        let (consumed, _) = ghostty_vt::unicode::grapheme_width(&only_chars[i..]);
+        i += consumed.max(1);
+        let byte_pos = chars.get(i).map_or(s.len(), |&(b, _)| b);
+        bounds.push(byte_pos);
     }
-    let mut i = idx + 1;
-    while i < s.len() && !s.is_char_boundary(i) {
-        i += 1;
-    }
-    i
+    bounds
+}
+
+fn prev_grapheme_boundary(s: &str, idx: usize) -> usize {
+    let bounds = grapheme_boundaries(s);
+    bounds
+        .iter()
+        .copied()
+        .rfind(|&b| b < idx.min(s.len()))
+        .unwrap_or(0)
+}
+
+fn next_grapheme_boundary(s: &str, idx: usize) -> usize {
+    let bounds = grapheme_boundaries(s);
+    bounds
+        .iter()
+        .copied()
+        .find(|&b| b > idx.min(s.len()))
+        .unwrap_or(s.len())
 }
 
 fn prev_word_boundary(s: &str, idx: usize) -> usize {
@@ -793,21 +890,33 @@ mod tests {
     }
 
     #[test]
-    fn prefix_consumed_key_release_does_not_leak() {
+    fn prefix_repeat_does_not_fire_literal_and_consumed_release_does_not_leak() {
         let snap = empty_snap();
         let mut router = InputRouter::new(
             PrefixKey::parse("ctrl+b").unwrap(),
             "if_running".into(),
             true,
         );
+        router.handle_key(
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            false,
+            &snap,
+        );
+        // Holding prefix sends Repeat -> must stay in Prefix mode, not emit SendKey!
         assert!(matches!(
             router.handle_key(
-                KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+                KeyEvent::new_with_kind(
+                    KeyCode::Char('b'),
+                    KeyModifiers::CONTROL,
+                    KeyEventKind::Repeat,
+                ),
                 false,
                 &snap
             ),
-            InputAction::ModeChanged
+            InputAction::None
         ));
+        assert_eq!(*router.mode(), UiMode::Prefix);
+
         assert!(matches!(
             router.handle_key(
                 KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
@@ -831,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn prompt_supports_readline_editing_and_emits_create_session() {
+    fn prompt_supports_readline_paste_and_grapheme_editing() {
         let snap = empty_snap();
         let mut router = InputRouter::new(
             PrefixKey::parse("ctrl+b").unwrap(),
@@ -848,18 +957,20 @@ mod tests {
             false,
             &snap,
         );
-        for ch in "foo bar".chars() {
-            router.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), false, &snap);
-        }
-        // Ctrl+W deletes "bar"
+        assert!(matches!(
+            router.handle_paste("foo\nbar"),
+            InputAction::ModeChanged
+        ));
+        // Insert combining grapheme `e\u{0301}` then backspace should remove the whole grapheme.
+        router.handle_paste(" e\u{0301}");
         router.handle_key(
-            KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
             false,
             &snap,
         );
         match router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap) {
             InputAction::Host(HostCommand::CreateSession { label }) => {
-                assert_eq!(label.as_deref(), Some("foo"));
+                assert_eq!(label.as_deref(), Some("foobar"));
             }
             other => panic!("expected CreateSession, got {other:?}"),
         }

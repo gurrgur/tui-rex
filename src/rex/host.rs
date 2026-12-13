@@ -17,9 +17,9 @@ use rexrs::api::{
     data::Connect as DataConnect,
     session::{
         Attach, Bootstrap, BootstrapDataTicket, CloseWindow, Create, CreateInitialWindow,
-        DescribeBlock, Destroy, Direction as FocusDir, FocusBlock, FocusDirection, FocusWindow,
-        List as SessionList, NewSplit, NewWindow, OwnBlock, ResizePane, SetLabel, SetWindowLabel,
-        SwapBlocks, View as SessionView, ViewLayoutNode, ZoomBlock,
+        DescribeBlock, Destroy, FocusBlock, List as SessionList, NewSplit, NewWindow, OwnBlock,
+        ResizePane, SetLabel, SetWindowLabel, SwapBlocks, View as SessionView, ViewLayoutNode,
+        ZoomBlock,
     },
     terminal::{Resize as TerminalResize, Size as TerminalSize},
 };
@@ -71,6 +71,7 @@ pub struct HostSnapshot {
     pub frames: HashMap<String, Arc<Frame>>,
     pub target: Option<ActiveTarget>,
     pub active_session_label: Option<String>,
+    pub active_session_raw_label: Option<String>,
     pub session_empty: bool,
     pub frame: Option<Arc<Frame>>,
     pub owned_by_self: bool,
@@ -95,6 +96,7 @@ impl HostSnapshot {
             frames: HashMap::new(),
             target: None,
             active_session_label: None,
+            active_session_raw_label: None,
             session_empty: false,
             frame: None,
             owned_by_self: false,
@@ -110,8 +112,13 @@ impl HostSnapshot {
 
 #[derive(Clone, Debug)]
 pub enum HostCommand {
-    /// Forward a logical key payload through pipelined `client.key`.
+    /// Forward a logical key payload through pipelined `client.key` to the focused block.
     Key(Value),
+    /// Forward a logical key payload to a specific block without claiming focus (e.g. ALT_SCROLL).
+    KeyTo {
+        block_id: String,
+        payload: Value,
+    },
     /// Forward bracketed paste through `block.event(type="paste")`.
     Paste(String),
     /// Forward mouse or wheel event (`block.event`) to a specific block.
@@ -148,7 +155,6 @@ pub enum HostCommand {
         block_id: String,
         take_ownership: bool,
     },
-    FocusDirection(FocusDir),
     /// Layout & resource mutations.
     NewWindow,
     CloseWindow {
@@ -532,6 +538,9 @@ async fn run_connected_session(
     // Coalesce divider drags to at most one in-flight `session.resize_pane` per border per frame.
     let mut pending_border_resizes: HashMap<BorderKey, PendingBorderResize> = HashMap::new();
     let mut border_resize_at: Option<Instant> = None;
+    // Coalesce mouse motion per block (latest-wins) so motion never floods `InputQueue`.
+    let mut pending_mouse_motion: HashMap<String, Value> = HashMap::new();
+    let mut motion_flush_at: Option<Instant> = None;
 
     // 1. Bootstrap control connection with event_scope = "all" and terminal data_tickets.
     let mut ticket_req = BootstrapDataTicket::new(TERMINAL_CREATOR, "terminal");
@@ -617,19 +626,7 @@ async fn run_connected_session(
     }
 
     // Fetch server keymap to detect bindings shadowed by `rtui`'s prefix chord.
-    if let Ok(km) = call_timed(&mut client, Keymap::new()).await {
-        let needle = config.prefix_spec.trim().to_ascii_lowercase();
-        for b in km.bindings {
-            if b.mode.is_none()
-                && b.keys
-                    .first()
-                    .is_some_and(|k| k.to_ascii_lowercase() == needle)
-            {
-                let src = b.source.unwrap_or_else(|| "server".to_owned());
-                shadowed_bindings.push(format!("{} -> {} ({src})", b.keys.join(" "), b.action));
-            }
-        }
-    }
+    refresh_shadowed_bindings(&mut client, &config.prefix_spec, &mut shadowed_bindings).await;
 
     sync_active_window_resources(
         config,
@@ -677,6 +674,12 @@ async fn run_connected_session(
                 None => std::future::pending::<()>().await,
             }
         };
+        let motion_sleep = async {
+            match motion_flush_at {
+                Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         let frame_sleep = async {
             match next_frame_at {
                 Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
@@ -704,7 +707,14 @@ async fn run_connected_session(
                             .map(|(id, p)| (id, p.owner))
                             .collect();
 
-                        handle_control_event(&mut client, &mut state, &mut is_stale, ev).await;
+                        handle_control_event(
+                            &mut client,
+                            &mut state,
+                            &mut is_stale,
+                            &config.prefix_spec,
+                            &mut shadowed_bindings,
+                            ev,
+                        ).await;
 
                         let new_visible: HashSet<String> =
                             state.visible_terminal_block_ids().into_iter().collect();
@@ -793,6 +803,7 @@ async fn run_connected_session(
                                 pending_resize_at = Some(Instant::now());
                             }
                             let now = Instant::now();
+                            input_queue.poll_completions(now);
                             if !input_queue.can_accept() {
                                 input_queue.mark_dropped(now);
                             } else {
@@ -813,6 +824,24 @@ async fn run_connected_session(
                             }
                         }
                     }
+                    HostCommand::KeyTo { block_id, payload } => {
+                        if let Some(sid) = state.active_session_id.clone()
+                            && state.has_block_in_active_window(&block_id)
+                        {
+                            let now = Instant::now();
+                            input_queue.poll_completions(now);
+                            if input_queue.can_accept() {
+                                let wire = json!({
+                                    "session_id": sid,
+                                    "block_id": block_id,
+                                    "key": payload,
+                                });
+                                if let Ok(rx) = client.transport().detach("client.key", wire).await {
+                                    input_queue.push(rx, now);
+                                }
+                            }
+                        }
+                    }
                     HostCommand::Paste(text) => {
                         if let Some(target) = state.active_target()
                             && target.is_terminal
@@ -822,6 +851,7 @@ async fn run_connected_session(
                                 last_sent_resize.remove(&target.block_id);
                             }
                             let now = Instant::now();
+                            input_queue.poll_completions(now);
                             if !input_queue.can_accept() {
                                 input_queue.mark_dropped(now);
                             } else {
@@ -855,7 +885,9 @@ async fn run_connected_session(
                         payload,
                         claim_focus,
                     } => {
-                        if let Some(sid) = state.active_session_id.clone() {
+                        if let Some(sid) = state.active_session_id.clone()
+                            && state.has_block_in_active_window(&block_id)
+                        {
                             if claim_focus {
                                 state.active_block_id = Some(block_id.clone());
                                 let owned = state
@@ -870,8 +902,25 @@ async fn run_connected_session(
                                     let _ = call_timed(&mut client, FocusBlock::new(&sid, &block_id)).await;
                                 }
                             }
-                            let now = Instant::now();
-                            if input_queue.can_accept() {
+                            let is_motion = event_type == "mouse"
+                                && payload["action"].as_str() == Some("motion");
+                            if is_motion {
+                                // Coalesce latest motion per block so moving the mouse never
+                                // saturates the keyboard `InputQueue`.
+                                pending_mouse_motion.insert(block_id, payload);
+                                motion_flush_at.get_or_insert_with(|| Instant::now() + FRAME_BUDGET);
+                            } else {
+                                // Flush any pending motion for this block first so press/release
+                                // ordering is preserved, then send press/release/wheel without
+                                // letting InputQueue saturation drop a release.
+                                if let Some(motion) = pending_mouse_motion.remove(&block_id) {
+                                    let m_wire = json!({
+                                        "session_id": sid,
+                                        "block_id": block_id,
+                                        "event": { "type": "mouse", "payload": motion }
+                                    });
+                                    let _ = client.transport().detach("block.event", m_wire).await;
+                                }
                                 let wire_payload = json!({
                                     "session_id": sid,
                                     "block_id": block_id,
@@ -880,9 +929,7 @@ async fn run_connected_session(
                                         "payload": payload,
                                     }
                                 });
-                                if let Ok(rx) = client.transport().detach("block.event", wire_payload).await {
-                                    input_queue.push(rx, now);
-                                }
+                                let _ = client.transport().detach("block.event", wire_payload).await;
                             }
                         }
                     }
@@ -1042,7 +1089,9 @@ async fn run_connected_session(
                         block_id,
                         take_ownership,
                     } => {
-                        if let Some(sid) = state.active_session_id.clone() {
+                        if let Some(sid) = state.active_session_id.clone()
+                            && state.has_block_in_active_window(&block_id)
+                        {
                             state.active_block_id = Some(block_id.clone());
                             if take_ownership {
                                 claim_focus_and_ownership(&mut client, &mut state, &sid, &block_id).await;
@@ -1050,30 +1099,6 @@ async fn run_connected_session(
                                 pending_resize_at = Some(Instant::now());
                             } else {
                                 let _ = call_timed(&mut client, FocusBlock::new(&sid, &block_id)).await;
-                            }
-                        }
-                    }
-                    HostCommand::FocusDirection(dir) => {
-                        if let Some(sid) = state.active_session_id.clone() {
-                            // Ensure server active window matches our local window before directional focus.
-                            if let Some(wid) = state.active_window_id.clone() {
-                                let _ = call_timed(&mut client, FocusWindow::new(&sid, &wid)).await;
-                            }
-                            let mut req = FocusDirection::new(&sid, dir);
-                            req.wrap = Some(false);
-                            match call_timed(&mut client, req).await {
-                                Ok(_) => {
-                                    if let Ok(view_reply) = call_with_seq_timed(&mut client, SessionView::new(&sid)).await {
-                                        state.apply_view(&sid, view_reply.value, view_reply.seq);
-                                        if let Some(bid) = state.active_window().and_then(|w| w.focused_block_id.clone()) {
-                                            state.active_block_id = Some(bid.clone());
-                                            claim_focus_and_ownership(&mut client, &mut state, &sid, &bid).await;
-                                            last_sent_resize.remove(&bid);
-                                            pending_resize_at = Some(Instant::now());
-                                        }
-                                    }
-                                }
-                                Err(err) => set_notice(&mut notice, format!("Focus failed: {err:#}")),
                             }
                         }
                     }
@@ -1203,9 +1228,10 @@ async fn run_connected_session(
                         if let Some(target) = state.active_target() {
                             let bid = block_id.unwrap_or(target.block_id);
                             let mut req = ZoomBlock::new(&target.session_id);
-                            req.block_id = Some(bid);
+                            req.block_id = Some(bid.clone());
                             match call_timed(&mut client, req).await {
                                 Ok(_) => {
+                                    state.active_block_id = Some(bid.clone());
                                     if let Ok(view_reply) = call_with_seq_timed(&mut client, SessionView::new(&target.session_id)).await {
                                         state.apply_view(&target.session_id, view_reply.value, view_reply.seq);
                                     }
@@ -1397,8 +1423,14 @@ async fn run_connected_session(
                         border_resize_at.get_or_insert_with(|| Instant::now() + FRAME_BUDGET);
                     }
                     HostCommand::Retry => {
-                        stream_errors.clear();
-                        stop_all_streams(&mut active_streams);
+                        // Only restart streams that failed; keep healthy panes uninterrupted.
+                        let errored_ids: Vec<String> = stream_errors.keys().cloned().collect();
+                        for bid in errored_ids {
+                            stream_errors.remove(&bid);
+                            if let Some(old) = active_streams.remove(&bid) {
+                                old.stop();
+                            }
+                        }
                         sync_active_window_resources(
                             config,
                             &mut client,
@@ -1482,6 +1514,24 @@ async fn run_connected_session(
                             }
                         }
                     }
+                }
+            }
+
+            _ = motion_sleep => {
+                motion_flush_at = None;
+                if let Some(sid) = state.active_session_id.clone() {
+                    for (bid, payload) in pending_mouse_motion.drain() {
+                        if state.has_block_in_active_window(&bid) {
+                            let wire = json!({
+                                "session_id": sid,
+                                "block_id": bid,
+                                "event": { "type": "mouse", "payload": payload }
+                            });
+                            let _ = client.transport().detach("block.event", wire).await;
+                        }
+                    }
+                } else {
+                    pending_mouse_motion.clear();
                 }
             }
 
@@ -1844,9 +1894,14 @@ async fn handle_control_event(
     client: &mut ControlClient,
     state: &mut HostState,
     is_stale: &mut bool,
+    prefix_spec: &str,
+    shadowed_bindings: &mut Vec<String>,
     ev: rexrs::Event,
 ) {
     match ev.name.as_str() {
+        "keymap_changed" => {
+            refresh_shadowed_bindings(client, prefix_spec, shadowed_bindings).await;
+        }
         "client_prompt_requested" => {
             if let Some(call_id) = ev.payload["call_id"].as_str() {
                 let mut reply = Reply::new(call_id);
@@ -2300,6 +2355,7 @@ fn publish_snapshot(
         frames,
         target,
         active_session_label: state.active_session_label(),
+        active_session_raw_label: state.active_session_raw_label(),
         session_empty: state.active_session_is_empty(),
         frame: focused_frame,
         owned_by_self,
@@ -2310,4 +2366,89 @@ fn publish_snapshot(
         view_revision: state.active_view_revision(),
         frame_seq: *frame_seq,
     });
+}
+
+async fn refresh_shadowed_bindings(
+    client: &mut ControlClient,
+    prefix_spec: &str,
+    shadowed_bindings: &mut Vec<String>,
+) {
+    shadowed_bindings.clear();
+    let Some(needle) = normalize_chord(prefix_spec) else {
+        return;
+    };
+    if let Ok(km) = call_timed(client, Keymap::new()).await {
+        for b in km.bindings {
+            if b.mode.is_none()
+                && b.keys
+                    .first()
+                    .and_then(|k| normalize_chord(k))
+                    .is_some_and(|c| c == needle)
+            {
+                let src = b.source.unwrap_or_else(|| "server".to_owned());
+                shadowed_bindings.push(format!("{} -> {} ({src})", b.keys.join(" "), b.action));
+            }
+        }
+    }
+}
+
+/// Normalize a Rex or rtui key chord (e.g. `ctrl+b`, `Control+[KeyB]`, `alt+ctrl+a`) into a
+/// canonical `(sorted_mods, key_token)` pair so shadow matching handles physical-key syntax and
+/// modifier aliases/reordering.
+fn normalize_chord(spec: &str) -> Option<(Vec<&'static str>, String)> {
+    let raw = spec.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = raw.split('+').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let mut mods = std::collections::BTreeSet::new();
+    for &m in &parts[..parts.len() - 1] {
+        match m.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => {
+                mods.insert("ctrl");
+            }
+            "alt" | "opt" | "option" | "meta" => {
+                mods.insert("alt");
+            }
+            "shift" => {
+                mods.insert("shift");
+            }
+            "cmd" | "super" | "command" | "win" => {
+                mods.insert("super");
+            }
+            _ => return None,
+        }
+    }
+    let key_raw = parts[parts.len() - 1].trim();
+    let key_norm = if let Some(inner) = key_raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let low = inner.to_ascii_lowercase();
+        if let Some(ch) = low.strip_prefix("key").filter(|s| s.len() == 1) {
+            ch.to_owned()
+        } else if let Some(d) = low.strip_prefix("digit").filter(|s| s.len() == 1) {
+            d.to_owned()
+        } else {
+            low
+        }
+    } else {
+        key_raw.to_ascii_lowercase()
+    };
+    Some((mods.into_iter().collect(), key_norm))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_rex_keymap_chord_variants() {
+        assert_eq!(normalize_chord("ctrl+b"), normalize_chord("Control+[KeyB]"));
+        assert_eq!(
+            normalize_chord("alt+ctrl+a"),
+            normalize_chord("ctrl+opt+[KeyA]")
+        );
+        assert_ne!(normalize_chord("ctrl+b"), normalize_chord("ctrl+a"));
+    }
 }

@@ -22,10 +22,11 @@ use crossterm::{
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 use std::{
+    cell::Cell,
     collections::HashMap,
     io::{self, Write},
     sync::{
-        Arc, Condvar, Mutex, OnceLock,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -39,8 +40,33 @@ static MOUSE_ENABLED: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STDOUT_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
 
-fn stdout_lock() -> &'static Mutex<()> {
-    STDOUT_GUARD.get_or_init(|| Mutex::new(()))
+thread_local! {
+    /// Tracks whether the current thread already owns `STDOUT_GUARD` so the panic hook never
+    /// deadlocks on the non-reentrant mutex if `draw_workspace` panics mid-frame.
+    static STDOUT_LOCK_HELD: Cell<bool> = const { Cell::new(false) };
+}
+
+struct StdoutGuard(Option<MutexGuard<'static, ()>>);
+
+impl Drop for StdoutGuard {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            STDOUT_LOCK_HELD.with(|c| c.set(false));
+        }
+    }
+}
+
+fn lock_stdout() -> StdoutGuard {
+    let already_held = STDOUT_LOCK_HELD.with(Cell::get);
+    if already_held {
+        return StdoutGuard(None);
+    }
+    let guard = STDOUT_GUARD
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    STDOUT_LOCK_HELD.with(|c| c.set(true));
+    StdoutGuard(Some(guard))
 }
 
 /// Query outer terminal cell pixel size via `TIOCGWINSZ`, returning `None` if pixel dimensions
@@ -67,7 +93,7 @@ pub fn query_cell_px() -> Option<(u16, u16)> {
 
 /// Global idempotent restore usable from the panic hook, `SIGTSTP`, and normal teardown.
 pub fn restore_outer_terminal() {
-    let _io_guard = stdout_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _io_guard = lock_stdout();
     if !TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
         return;
     }
@@ -142,7 +168,7 @@ impl Drop for TerminalGuard {
 }
 
 fn enter_outer_modes(kitty_supported: bool, mouse_capture: bool) -> Result<bool> {
-    let _io_guard = stdout_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let _io_guard = lock_stdout();
     enable_raw_mode()?;
     let mut out = io::stdout();
     execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
@@ -327,7 +353,7 @@ impl RenderThread {
 
                     let mut computed: Option<ComputedLayout> = None;
                     {
-                        let _io_guard = stdout_lock().lock().unwrap_or_else(|e| e.into_inner());
+                        let _io_guard = lock_stdout();
                         if TERMINAL_ACTIVE.load(Ordering::SeqCst) {
                             if force_clear {
                                 last_cursor_style = None;

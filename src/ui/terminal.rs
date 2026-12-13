@@ -217,26 +217,56 @@ pub fn draw_workspace(
 }
 
 fn draw_dividers(f: &mut RatatuiFrame<'_>, dividers: &[DividerSlot]) {
+    if dividers.is_empty() {
+        return;
+    }
     let buf = f.buffer_mut();
     let style = Style::default().fg(Color::DarkGray);
+    // Collect divider bitmasks per cell (1=up, 2=down, 4=left, 8=right) so nested splits draw
+    // clean box-drawing tees (`├`, `┤`, `┬`, `┴`) and crosses (`┼`) instead of gaps.
+    let mut cells: std::collections::HashMap<(u16, u16), u8> = std::collections::HashMap::new();
     for d in dividers {
         match d.direction {
             SplitDirection::Vertical => {
                 for x in d.span_start..d.span_end {
-                    if let Some(cell) = buf.cell_mut((x, d.line_pos)) {
-                        let sym = if cell.symbol() == "│" { "┼" } else { "─" };
-                        cell.set_symbol(sym).set_style(style);
-                    }
+                    *cells.entry((x, d.line_pos)).or_insert(0) |= 4 | 8;
                 }
             }
             _ => {
                 for y in d.span_start..d.span_end {
-                    if let Some(cell) = buf.cell_mut((d.line_pos, y)) {
-                        let sym = if cell.symbol() == "─" { "┼" } else { "│" };
-                        cell.set_symbol(sym).set_style(style);
-                    }
+                    *cells.entry((d.line_pos, y)).or_insert(0) |= 1 | 2;
                 }
             }
+        }
+    }
+    // Check orthogonal neighbors of every divider cell to upgrade T-junctions where a child
+    // divider meets a parent divider line without overlapping it.
+    let keys: Vec<(u16, u16)> = cells.keys().copied().collect();
+    for (x, y) in keys {
+        let mut mask = cells[&(x, y)];
+        if y > 0 && cells.get(&(x, y - 1)).is_some_and(|m| m & 2 != 0) {
+            mask |= 1;
+        }
+        if cells.get(&(x, y + 1)).is_some_and(|m| m & 1 != 0) {
+            mask |= 2;
+        }
+        if x > 0 && cells.get(&(x - 1, y)).is_some_and(|m| m & 8 != 0) {
+            mask |= 4;
+        }
+        if cells.get(&(x + 1, y)).is_some_and(|m| m & 4 != 0) {
+            mask |= 8;
+        }
+        let sym = match mask {
+            15 => "┼",
+            11 => "├", // up + down + right
+            7 => "┤",  // up + down + left
+            14 => "┬", // down + left + right
+            13 => "┴", // up + left + right
+            12 => "─",
+            _ => "│",
+        };
+        if let Some(cell) = buf.cell_mut((x, y)) {
+            cell.set_symbol(sym).set_style(style);
         }
     }
 }
@@ -306,7 +336,7 @@ fn draw_pane_content(
                 area,
                 "Stream Error",
                 &format!(
-                    "{}\n\nPress `{prefix_label} r` to retry.",
+                    "{}\n\nPress `{prefix_label} R` to retry.",
                     sanitize_label(err, 200)
                 ),
             );

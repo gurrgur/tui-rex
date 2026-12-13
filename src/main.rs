@@ -5,7 +5,7 @@ use futures_util::StreamExt;
 use rtui::{
     config::{Config, detect_truecolor},
     input::{
-        keys::{InputAction, InputRouter, UiMode},
+        keys::{InputAction, InputRouter},
         mouse::{MouseController, MouseOutcome},
     },
     rex::{
@@ -124,12 +124,16 @@ fn main() -> Result<()> {
 
     // Persist last viewed endpoint / session / window / sidebar state.
     let final_snap = host.latest();
+    let endpoint_changed = persisted.last_endpoint.as_deref() != Some(endpoint.as_str());
     persisted.last_endpoint = Some(endpoint);
     if let Some(target) = final_snap.target.as_ref() {
         persisted.last_session_id = Some(target.session_id.clone());
         persisted.last_window_id = Some(target.window_id.clone());
     } else if let Some(active) = final_snap.sessions.iter().find(|s| s.active) {
         persisted.last_session_id = Some(active.session_id.clone());
+        persisted.last_window_id = None;
+    } else if endpoint_changed {
+        persisted.last_session_id = None;
         persisted.last_window_id = None;
     }
     persisted.sidebar_visible = Some(chrome.sidebar_visible);
@@ -267,8 +271,10 @@ fn handle_crossterm_event(
             }
         }
         Event::Paste(text) => {
-            if *router.mode() == UiMode::Terminal {
-                host.send(HostCommand::Paste(text));
+            let snap = snap_rx.borrow().clone();
+            let act = router.handle_paste(&text);
+            if dispatch_action(act, router, chrome, host, mailbox, &snap) {
+                return true;
             }
         }
         Event::Resize(_, _) => {
@@ -296,6 +302,17 @@ fn dispatch_action(
             mailbox.set_chrome(*chrome);
         }
         InputAction::Host(cmd) => host.send(cmd),
+        InputAction::FocusDirection(dir) => {
+            if let Some(target) = snap.target.as_ref() {
+                let layout = mailbox.last_layout();
+                if let Some(neighbor) = find_neighbor_block(&layout.panes, &target.block_id, dir) {
+                    host.send(HostCommand::FocusBlock {
+                        block_id: neighbor,
+                        take_ownership: true,
+                    });
+                }
+            }
+        }
         InputAction::SwapDirection(dir) => {
             if let Some(target) = snap.target.as_ref() {
                 let layout = mailbox.last_layout();

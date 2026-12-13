@@ -7,7 +7,7 @@ use crate::{
     },
 };
 use crossterm::event::{
-    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use serde_json::json;
 
@@ -17,7 +17,11 @@ const WHEEL_SCROLL_LINES: isize = 3;
 enum ActiveDrag {
     Sidebar,
     Divider(DividerSlot),
-    PaneMouse { block_id: String, button: &'static str },
+    PaneMouse {
+        block_id: String,
+        button: &'static str,
+        last_cell: (u16, u16),
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -32,11 +36,14 @@ pub enum MouseOutcome {
 #[derive(Default)]
 pub struct MouseController {
     drag: Option<ActiveDrag>,
+    /// Last forwarded hover `(block_id, x, y)` so unchanged cells don't emit duplicate motions.
+    last_hover_cell: Option<(String, u16, u16)>,
 }
 
 impl MouseController {
     pub fn cancel_drag(&mut self) {
         self.drag = None;
+        self.last_hover_cell = None;
     }
 
     pub fn handle_mouse(
@@ -49,21 +56,41 @@ impl MouseController {
         let col = event.column;
         let row = event.row;
 
-        // Modal overlay capture: never leak clicks or wheels to panes while an overlay is open.
+        // Modal overlay capture: emit a synthetic release if a PaneMouse drag was active so the
+        // server never gets stuck with a pressed button, then suppress all pane forwarding.
         if router.mode().is_overlay() {
-            self.drag = None;
+            let mut actions = Vec::new();
+            if let Some(ActiveDrag::PaneMouse {
+                block_id,
+                button,
+                last_cell: (x, y),
+            }) = self.drag.take()
+            {
+                actions.push(InputAction::Host(HostCommand::MouseEvent {
+                    block_id,
+                    event_type: "mouse",
+                    payload: mouse_wire_payload("release", Some(button), x, y, KeyModifiers::NONE),
+                    claim_focus: false,
+                }));
+            } else {
+                self.drag = None;
+            }
             if matches!(router.mode(), UiMode::Help { .. }) {
                 match event.kind {
-                    MouseEventKind::ScrollUp if router.scroll_help(-3) => {
-                        return MouseOutcome::Actions(vec![InputAction::ModeChanged]);
+                    MouseEventKind::ScrollUp if router.scroll_help(-3, snap) => {
+                        actions.push(InputAction::ModeChanged);
                     }
-                    MouseEventKind::ScrollDown if router.scroll_help(3) => {
-                        return MouseOutcome::Actions(vec![InputAction::ModeChanged]);
+                    MouseEventKind::ScrollDown if router.scroll_help(3, snap) => {
+                        actions.push(InputAction::ModeChanged);
                     }
                     _ => {}
                 }
             }
-            return MouseOutcome::None;
+            return if actions.is_empty() {
+                MouseOutcome::None
+            } else {
+                MouseOutcome::Actions(actions)
+            };
         }
 
         match event.kind {
@@ -77,11 +104,14 @@ impl MouseController {
                 self.handle_release(button, event.modifiers, col, row, layout, snap)
             }
             MouseEventKind::Moved => {
-                // Only forward motion when hovering a mouse-tracking pane (never claims focus).
                 self.handle_motion(event.modifiers, col, row, layout, snap)
             }
-            MouseEventKind::ScrollUp => self.handle_wheel(true, event.modifiers, col, row, layout, snap),
-            MouseEventKind::ScrollDown => self.handle_wheel(false, event.modifiers, col, row, layout, snap),
+            MouseEventKind::ScrollUp => {
+                self.handle_wheel(true, event.modifiers, col, row, layout, snap)
+            }
+            MouseEventKind::ScrollDown => {
+                self.handle_wheel(false, event.modifiers, col, row, layout, snap)
+            }
             MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => MouseOutcome::None,
         }
     }
@@ -158,7 +188,7 @@ impl MouseController {
                     .get(&pane.block_id)
                     .map(|p| p.label.as_str())
                     .unwrap_or("pane");
-                let act = router.request_close_block(Some(pane.block_id.clone()), label);
+                let act = router.request_close_block(pane.block_id.clone(), label, snap);
                 return MouseOutcome::Actions(vec![act]);
             }
         }
@@ -166,15 +196,12 @@ impl MouseController {
         let shift_override = mods.contains(KeyModifiers::SHIFT);
         let btn_name = mouse_button_name(button);
 
-        // If inside pane content and app tracks mouse (and user is not holding Shift), forward
-        // `block.event(type="mouse")` with Shift stripped and press-only focus claim.
         if rect_contains(pane.content_rect, col, row)
             && !shift_override
             && let Some(frame) = snap.frames.get(&pane.block_id)
             && frame.mouse_tracking
         {
             let Some((x, y)) = pane_cell_at(pane.content_rect, frame, col, row, false) else {
-                // Out-of-crop click: still allow left-click to focus/claim the pane, drop mouse wire event.
                 if button == MouseButton::Left {
                     return MouseOutcome::Actions(vec![InputAction::Host(
                         HostCommand::FocusBlock {
@@ -188,6 +215,7 @@ impl MouseController {
             self.drag = Some(ActiveDrag::PaneMouse {
                 block_id: pane.block_id.clone(),
                 button: btn_name,
+                last_cell: (x, y),
             });
             return MouseOutcome::Actions(vec![InputAction::Host(HostCommand::MouseEvent {
                 block_id: pane.block_id.clone(),
@@ -197,7 +225,6 @@ impl MouseController {
             })]);
         }
 
-        // Plain left-click on pane header or non-mouse-tracking pane claims focus + ownership.
         if button == MouseButton::Left {
             return MouseOutcome::Actions(vec![InputAction::Host(HostCommand::FocusBlock {
                 block_id: pane.block_id.clone(),
@@ -217,7 +244,7 @@ impl MouseController {
         layout: &ComputedLayout,
         snap: &HostSnapshot,
     ) -> MouseOutcome {
-        match self.drag.clone() {
+        match &mut self.drag {
             Some(ActiveDrag::Sidebar) => {
                 let max_w = MAX_SIDEBAR_WIDTH.min(layout.total.width.saturating_sub(20));
                 let new_w = col
@@ -226,21 +253,26 @@ impl MouseController {
                 MouseOutcome::ResizeSidebar(new_w)
             }
             Some(ActiveDrag::Divider(div)) => {
-                let ratio = ratio_from_drag(&div, col, row);
+                let ratio = ratio_from_drag(div, col, row);
                 MouseOutcome::Actions(vec![InputAction::Host(HostCommand::ResizePane {
                     direction: div.direction,
-                    before_block_id: div.before_block_id,
-                    after_block_id: div.after_block_id,
+                    before_block_id: div.before_block_id.clone(),
+                    after_block_id: div.after_block_id.clone(),
                     ratio,
                 })])
             }
-            Some(ActiveDrag::PaneMouse { block_id, .. }) => {
+            Some(ActiveDrag::PaneMouse {
+                block_id,
+                last_cell,
+                ..
+            }) => {
                 if mods.contains(KeyModifiers::SHIFT) {
                     return MouseOutcome::None;
                 }
-                let (Some(pane), Some(frame)) =
-                    (layout.pane_for_block(&block_id), snap.frames.get(&block_id))
-                else {
+                let (Some(pane), Some(frame)) = (
+                    layout.pane_for_block(block_id),
+                    snap.frames.get(block_id.as_str()),
+                ) else {
                     return MouseOutcome::None;
                 };
                 if !frame.mouse_tracking {
@@ -250,10 +282,21 @@ impl MouseController {
                 let Some((x, y)) = pane_cell_at(pane.content_rect, frame, col, row, true) else {
                     return MouseOutcome::None;
                 };
+                if *last_cell == (x, y) {
+                    return MouseOutcome::None;
+                }
+                *last_cell = (x, y);
+                // Rex wire protocol uses `"motion"`, not `"move"`.
                 MouseOutcome::Actions(vec![InputAction::Host(HostCommand::MouseEvent {
-                    block_id,
+                    block_id: block_id.clone(),
                     event_type: "mouse",
-                    payload: mouse_wire_payload("move", Some(mouse_button_name(button)), x, y, mods),
+                    payload: mouse_wire_payload(
+                        "motion",
+                        Some(mouse_button_name(button)),
+                        x,
+                        y,
+                        mods,
+                    ),
                     claim_focus: false,
                 })])
             }
@@ -275,19 +318,22 @@ impl MouseController {
             Some(ActiveDrag::PaneMouse {
                 block_id,
                 button: pressed_btn,
+                last_cell: (fallback_x, fallback_y),
             }) => {
-                let (Some(pane), Some(frame)) =
-                    (layout.pane_for_block(&block_id), snap.frames.get(&block_id))
-                else {
-                    return MouseOutcome::None;
+                let (x, y) = match (
+                    layout.pane_for_block(&block_id),
+                    snap.frames.get(&block_id),
+                ) {
+                    (Some(pane), Some(frame)) => {
+                        pane_cell_at(pane.content_rect, frame, col, row, true)
+                            .unwrap_or((fallback_x, fallback_y))
+                    }
+                    _ => (fallback_x, fallback_y),
                 };
-                if !frame.mouse_tracking {
-                    return MouseOutcome::None;
-                }
-                let Some((x, y)) = pane_cell_at(pane.content_rect, frame, col, row, true) else {
-                    return MouseOutcome::None;
-                };
-                let btn = if matches!(button, MouseButton::Left | MouseButton::Right | MouseButton::Middle) {
+                let btn = if matches!(
+                    button,
+                    MouseButton::Left | MouseButton::Right | MouseButton::Middle
+                ) {
                     mouse_button_name(button)
                 } else {
                     pressed_btn
@@ -304,7 +350,7 @@ impl MouseController {
     }
 
     fn handle_motion(
-        &self,
+        &mut self,
         mods: KeyModifiers,
         col: u16,
         row: u16,
@@ -314,9 +360,16 @@ impl MouseController {
         if mods.contains(KeyModifiers::SHIFT) {
             return MouseOutcome::None;
         }
+        // Only forward hover motion to the focused pane and only when the hovered cell changes.
+        let Some(focused_id) = snap.target.as_ref().map(|t| t.block_id.as_str()) else {
+            return MouseOutcome::None;
+        };
         let Some(pane) = layout.pane_at(col, row) else {
             return MouseOutcome::None;
         };
+        if pane.block_id != focused_id {
+            return MouseOutcome::None;
+        }
         let Some(frame) = snap.frames.get(&pane.block_id) else {
             return MouseOutcome::None;
         };
@@ -326,17 +379,26 @@ impl MouseController {
         let Some((x, y)) = pane_cell_at(pane.content_rect, frame, col, row, false) else {
             return MouseOutcome::None;
         };
+        if self
+            .last_hover_cell
+            .as_ref()
+            .is_some_and(|(bid, lx, ly)| bid == &pane.block_id && *lx == x && *ly == y)
+        {
+            return MouseOutcome::None;
+        }
+        self.last_hover_cell = Some((pane.block_id.clone(), x, y));
         MouseOutcome::Actions(vec![InputAction::Host(HostCommand::MouseEvent {
             block_id: pane.block_id.clone(),
             event_type: "mouse",
-            payload: mouse_wire_payload("move", None, x, y, mods),
+            payload: mouse_wire_payload("motion", None, x, y, mods),
             claim_focus: false,
         })])
     }
 
     /// Three-route wheel handling matching `rex-rune`:
     /// 1. App enabled mouse tracking (and Shift not held) → `block.event(type="wheel", ±1)`.
-    /// 2. Alternate screen + DECSET 1007 (`alternate_scroll`) → synthesize Up/Down keys.
+    /// 2. Alternate screen + DECSET 1007 (`alternate_scroll`) → synthesize press+release Up/Down
+    ///    key pair directed to the hovered pane (`KeyTo`, never stealing focus).
     /// 3. Otherwise → scroll local `ghostty_vt` viewport scrollback.
     fn handle_wheel(
         &self,
@@ -377,15 +439,26 @@ impl MouseController {
 
         if frame.alt_screen && frame.alternate_scroll {
             let code = if up { KeyCode::Up } else { KeyCode::Down };
-            let ev = KeyEvent::new(code, KeyModifiers::NONE);
-            if let Some(payload) = key_event_to_rex_payload(&ev, false) {
-                let mut actions = Vec::with_capacity(WHEEL_SCROLL_LINES as usize);
-                for _ in 0..WHEEL_SCROLL_LINES {
-                    actions.push(InputAction::SendKey(payload.clone()));
-                }
-                return MouseOutcome::Actions(actions);
+            let press = KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Press);
+            let release = KeyEvent::new_with_kind(code, KeyModifiers::NONE, KeyEventKind::Release);
+            let mut actions = Vec::with_capacity(2);
+            if let Some(p) = key_event_to_rex_payload(&press, true) {
+                actions.push(InputAction::Host(HostCommand::KeyTo {
+                    block_id: pane.block_id.clone(),
+                    payload: p,
+                }));
             }
-            return MouseOutcome::None;
+            if let Some(r) = key_event_to_rex_payload(&release, true) {
+                actions.push(InputAction::Host(HostCommand::KeyTo {
+                    block_id: pane.block_id.clone(),
+                    payload: r,
+                }));
+            }
+            return if actions.is_empty() {
+                MouseOutcome::None
+            } else {
+                MouseOutcome::Actions(actions)
+            };
         }
 
         let delta = if up {
@@ -493,7 +566,7 @@ mod tests {
     }
 
     #[test]
-    fn wheel_follows_three_routes_and_strips_shift_from_mouse_mods() {
+    fn wheel_follows_three_routes_and_sends_motion_not_move() {
         assert_eq!(
             format_mouse_mods_without_shift(KeyModifiers::SHIFT | KeyModifiers::CONTROL),
             "ctrl"
@@ -509,7 +582,8 @@ mod tests {
             close_btn: None,
         });
 
-        let mut router = InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), false);
+        let mut router =
+            InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), false);
         let mut mouse = MouseController::default();
 
         // Route 1: mouse_tracking -> block.event wheel
@@ -535,14 +609,47 @@ mod tests {
             other => panic!("expected wheel forward, got {other:?}"),
         }
 
-        // Route 2: alt_screen + alternate_scroll -> synthesized arrow_up keys
+        // Drag emits wire action `"motion"`, never `"move"`.
+        let down = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        mouse.handle_mouse(down, &layout, &snap, &mut router);
+        let drag = MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: 3,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        match mouse.handle_mouse(drag, &layout, &snap, &mut router) {
+            MouseOutcome::Actions(acts) => match &acts[0] {
+                InputAction::Host(HostCommand::MouseEvent { payload, .. }) => {
+                    assert_eq!(payload["action"], "motion");
+                }
+                other => panic!("expected MouseEvent motion, got {other:?}"),
+            },
+            other => panic!("expected drag motion, got {other:?}"),
+        }
+
+        // Route 2: alt_screen + alternate_scroll -> KeyTo hovered block with press+release
         snap.frames.insert("b1".into(), test_frame(false, true, true));
         match mouse.handle_mouse(ev, &layout, &snap, &mut router) {
             MouseOutcome::Actions(acts) => {
-                assert_eq!(acts.len(), WHEEL_SCROLL_LINES as usize);
-                assert!(matches!(&acts[0], InputAction::SendKey(v) if v["key"] == "arrow_up"));
+                assert_eq!(acts.len(), 2);
+                assert!(matches!(
+                    &acts[0],
+                    InputAction::Host(HostCommand::KeyTo { block_id, payload })
+                        if block_id == "b1" && payload["key"] == "arrow_up" && payload["action"] == "press"
+                ));
+                assert!(matches!(
+                    &acts[1],
+                    InputAction::Host(HostCommand::KeyTo { block_id, payload })
+                        if block_id == "b1" && payload["key"] == "arrow_up" && payload["action"] == "release"
+                ));
             }
-            other => panic!("expected alt-scroll keys, got {other:?}"),
+            other => panic!("expected alt-scroll KeyTo pair, got {other:?}"),
         }
 
         // Route 3: normal screen -> local ScrollBlock
