@@ -285,6 +285,9 @@ async fn session_move_semantics() {
         assert_eq!(code, "conflict", "unattached session.move");
         let code = api_code(c.call(Move::new(&a).before_session_id(&a)).await);
         assert_eq!(code, "bad_request", "self-targeted session.move");
+        // No `before_session_id` = move to the end (the drag "drop below the last row").
+        c.call(Move::new(&a)).await.expect("session.move to end");
+        assert_eq!(session_order(&mut c).await.last(), Some(&a), "moved to the end");
     })
     .await;
 }

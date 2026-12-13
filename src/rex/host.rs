@@ -29,7 +29,7 @@ use rexrs::api::{
     session::{
         Attach, Bootstrap, BootstrapDataTicket, Bounds, CloseWindow, Create, CreateInitialWindow,
         DescribeBlock, Destroy, DisownBlock, FloatBlock, FocusBlock, List as SessionList,
-        MoveBlock, MoveWindow, NewSplit, NewWindow, OwnBlock, RaiseLayer, ResizeLayer, ResizePane,
+        Move as SessionMove, MoveBlock, MoveWindow, NewSplit, NewWindow, OwnBlock, RaiseLayer, ResizeLayer, ResizePane,
         SetLabel, SetLayerState, SetWindowLabel, SwapBlocks, TransferWindow,
         View as SessionView, ViewLayoutNode, ZoomBlock,
     },
@@ -344,6 +344,12 @@ pub enum HostCommand {
     SwapBlocks {
         block_id: String,
         other_block_id: String,
+    },
+    /// `session.move`: reorder `session_id` before `before_session_id` (`None` = last), for all
+    /// clients.
+    MoveSession {
+        session_id: String,
+        before_session_id: Option<String>,
     },
     /// `session.move_block`: place `block_id` beside `anchor_block_id` (any window of the session).
     MoveBlock {
@@ -2133,7 +2139,8 @@ async fn run_connected_session(
                     } => {
                         if let Some(target) = state.active_target() {
                             let mut req = NewSplit::new(&target.session_id, direction, side, Layout::shell());
-                            req.anchor_id = Some(anchor_block_id.unwrap_or(target.block_id));
+                            let anchor = anchor_block_id.unwrap_or(target.block_id.clone());
+                            req.anchor_id = Some(anchor.clone());
                             req.focus = Some(true);
                             match call_timed(&mut client, req).await {
                                 Ok(resp) => {
@@ -2162,7 +2169,10 @@ async fn run_connected_session(
                                     ).await;
                                     pending_resize_at = Some(Instant::now());
                                 }
-                                Err(err) => set_notice(&mut notice, format!("Split failed: {err:#}")),
+                                Err(err) => {
+                                    learn_block_limit(&mut state, &err, &anchor);
+                                    set_notice(&mut notice, format!("Split failed: {err:#}"));
+                                }
                             }
                         }
                     }
@@ -2204,7 +2214,10 @@ async fn run_connected_session(
                                     ).await;
                                     pending_resize_at = Some(Instant::now());
                                 }
-                                Err(err) => set_notice(&mut notice, format!("Move failed: {err:#}")),
+                                Err(err) => {
+                                    learn_block_limit(&mut state, &err, &anchor_block_id);
+                                    set_notice(&mut notice, format!("Move failed: {err:#}"));
+                                }
                             }
                         }
                     }
@@ -2336,6 +2349,25 @@ async fn run_connected_session(
                                 pending_resize_at = Some(Instant::now());
                             }
                             Err(err) => set_notice(&mut notice, format!("New session failed: {err:#}")),
+                        }
+                    }
+                    HostCommand::MoveSession { session_id, before_session_id } => {
+                        // `session.move` requires the mover to be attached (`conflict` otherwise).
+                        if !state.attached_sessions.contains(&session_id)
+                            && let Ok(reply) = call_with_seq_timed(&mut client, Attach::new(&session_id)).await
+                        {
+                            state.attached_sessions.insert(session_id.clone());
+                            state.apply_view(&session_id, reply.value.view, reply.seq);
+                        }
+                        let mut req = SessionMove::new(&session_id);
+                        req.before_session_id = before_session_id;
+                        match call_timed(&mut client, req).await {
+                            Ok(_) => {
+                                if let Ok(list) = call_timed(&mut client, SessionList::new()).await {
+                                    state.sessions = list.sessions;
+                                }
+                            }
+                            Err(err) => set_notice(&mut notice, format!("Move session failed: {err:#}")),
                         }
                     }
                     HostCommand::RenameSession { session_id, label } => {
@@ -4155,6 +4187,18 @@ async fn refresh_shadowed_bindings(
                 shadowed_bindings.push(format!("{} -> {} ({src})", b.keys.join(" "), b.action));
             }
         }
+    }
+}
+
+/// The API doesn't expose the blocks-per-window limit; a `conflict` while adding a block beside
+/// `anchor` teaches it (REDESIGN.md §5.4) so drags can grey out full tabs.
+fn learn_block_limit(state: &mut HostState, err: &anyhow::Error, anchor: &str) {
+    let conflict = err
+        .downcast_ref::<rexrs::Error>()
+        .and_then(|e| e.api())
+        .is_some_and(|a| a.code() == "conflict");
+    if conflict && let Some(count) = state.window_block_count_of(anchor) {
+        state.block_limit = Some(state.block_limit.map_or(count, |l| l.min(count)));
     }
 }
 
