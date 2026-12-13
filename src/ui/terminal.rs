@@ -1,17 +1,25 @@
 use crate::{
-    input::keys::InputMode,
+    input::keys::UiMode,
     rex::{
         host::{ConnectionStatus, HostSnapshot},
+        state::PaneInfo,
         terminal::{CellWidthKind, CursorInfo, CursorShape, Frame},
+    },
+    ui::{
+        layout::{ChromeLayoutConfig, ComputedLayout, DividerSlot, PaneSlot, compute_layout, crop_row_start},
+        overlays::draw_overlay,
+        sidebar::draw_sidebar,
+        tabs::draw_tab_bar,
     },
 };
 use ratatui::{
     Frame as RatatuiFrame,
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Wrap},
 };
+use rexrs::api::Direction as SplitDirection;
 
 /// Result of rendering one frame, including the outer cursor placement/style to apply after draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +28,14 @@ pub struct OuterCursor {
     pub y: u16,
     pub blinking: bool,
     pub shape: CursorShape,
+}
+
+#[derive(Clone, Debug)]
+pub struct UiRenderConfig {
+    pub chrome: ChromeLayoutConfig,
+    pub tab_numbers: bool,
+    pub prefix_label: String,
+    pub truecolor: bool,
 }
 
 /// Strip C0/C1 control characters, Unicode line/paragraph separators, and bidi overrides from
@@ -87,32 +103,34 @@ fn rgb_to_xterm256(r: u8, g: u8, b: u8) -> u8 {
     16 + 36 * ri + 6 * gi + bi
 }
 
-/// Split the full terminal area into `(pane_area, status_bar_area)`.
-pub fn layout_areas(total: Rect) -> (Rect, Rect) {
-    if total.height <= 1 {
-        return (total, Rect::default());
-    }
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
-        .split(total);
-    (chunks[0], chunks[1])
-}
-
-/// Draw the full Milestone 1 vertical slice view and return the gated outer cursor, if visible.
-pub fn draw_snapshot(
+/// Draw the full Milestone 2 Herdr-style workspace UI and return `(ComputedLayout, Option<OuterCursor>)`.
+pub fn draw_workspace(
     f: &mut RatatuiFrame<'_>,
     snap: &HostSnapshot,
-    mode: InputMode,
-    prefix_label: &str,
-    truecolor: bool,
-) -> Option<OuterCursor> {
-    let (pane_area, status_area) = layout_areas(f.area());
-    let cursor = match &snap.status {
+    mode: &UiMode,
+    cfg: &UiRenderConfig,
+) -> (ComputedLayout, Option<OuterCursor>) {
+    let total = f.area();
+    let fallback_block = snap.target.as_ref().map(|t| t.block_id.as_str());
+    let mut layout = compute_layout(
+        total,
+        cfg.chrome,
+        snap.layout_root.as_ref(),
+        snap.zoomed_block_id.as_deref(),
+        fallback_block,
+    );
+
+    draw_sidebar(f, snap, &mut layout, &cfg.prefix_label);
+    draw_tab_bar(f, snap, &mut layout, mode, cfg.tab_numbers);
+
+    let focused_block_id = snap.target.as_ref().map(|t| t.block_id.as_str());
+
+    let mut pane_cursor: Option<OuterCursor> = None;
+    match &snap.status {
         ConnectionStatus::NoServer(err) => {
             draw_notice(
                 f,
-                pane_area,
+                layout.viewport_rect,
                 "No Rex Server Available",
                 &format!(
                     "{}\n\nEndpoint: {}\n\nPress `r` to retry or `q` to quit.",
@@ -120,81 +138,213 @@ pub fn draw_snapshot(
                     sanitize_label(&snap.endpoint, 120)
                 ),
             );
-            None
         }
-        ConnectionStatus::Connecting if snap.frame.is_none() => {
+        ConnectionStatus::Connecting if snap.frames.is_empty() && layout.panes.is_empty() => {
             draw_notice(
                 f,
-                pane_area,
+                layout.viewport_rect,
                 "Connecting",
                 &format!(
                     "Connecting to Rex at {}...",
                     sanitize_label(&snap.endpoint, 120)
                 ),
             );
-            None
+        }
+        _ if snap.session_empty => {
+            let label = snap
+                .active_session_label
+                .as_deref()
+                .map(|s| sanitize_label(s, 48))
+                .unwrap_or_else(|| "session".to_owned());
+            draw_notice(
+                f,
+                layout.viewport_rect,
+                "Empty Session",
+                &format!(
+                    "Session `{label}` has no windows.\n\nPress `{} c` to create a tab or `{} q` to detach.",
+                    cfg.prefix_label, cfg.prefix_label
+                ),
+            );
+        }
+        _ if layout.panes.is_empty() => {
+            draw_notice(
+                f,
+                layout.viewport_rect,
+                "Restoring",
+                "Waiting for session layout...",
+            );
         }
         _ => {
-            if let Some(err) = snap.stream_error.as_deref() {
-                draw_notice(
+            draw_dividers(f, &layout.dividers);
+            for pane in &layout.panes {
+                let is_focused = focused_block_id == Some(pane.block_id.as_str());
+                let info = snap.panes.get(&pane.block_id);
+                let frame = snap.frames.get(&pane.block_id).map(|arc| arc.as_ref());
+                if let Some(hdr) = pane.header_rect {
+                    draw_pane_header(f, hdr, pane, info, frame, is_focused, snap.zoomed_block_id.is_some());
+                }
+                let c = draw_pane_content(
                     f,
-                    pane_area,
-                    "Terminal Stream Error",
-                    &format!(
-                        "{}\n\nPress `{prefix_label} r` to retry or `{prefix_label} q` to detach.",
-                        sanitize_label(err, 240)
-                    ),
+                    pane.content_rect,
+                    info,
+                    frame,
+                    &cfg.prefix_label,
+                    cfg.truecolor,
                 );
-                None
-            } else if snap.session_empty {
-                let label = snap
-                    .active_session_label
-                    .as_deref()
-                    .map(|s| sanitize_label(s, 48))
-                    .unwrap_or_else(|| "session".to_owned());
-                draw_notice(
-                    f,
-                    pane_area,
-                    "Empty Session",
-                    &format!(
-                        "Session `{label}` has no windows.\n\nCreate a window with `rex` or press `{prefix_label} q` to detach."
-                    ),
-                );
-                None
-            } else if let Some(target) = snap.target.as_ref()
-                && !target.is_terminal
-            {
-                draw_notice(
-                    f,
-                    pane_area,
-                    "Non-Terminal Block",
-                    &format!(
-                        "Block: {}\nCreator: {}\n\nPlaceholder pane (non-terminal blocks are preserved in layout).",
-                        sanitize_label(&target.block_label, 80),
-                        sanitize_label(&target.creator_name, 80),
-                    ),
-                );
-                None
-            } else if let Some(frame) = snap.frame.as_deref() {
-                draw_terminal_frame(f, pane_area, frame, truecolor)
-            } else {
-                draw_notice(f, pane_area, "Restoring", "Restoring terminal snapshot...");
-                None
+                if is_focused {
+                    pane_cursor = c;
+                }
             }
         }
+    }
+
+    if layout.status_bar_rect.height > 0 {
+        draw_status_bar(f, layout.status_bar_rect, snap, mode, &cfg.prefix_label);
+    }
+
+    // Overlays draw last and own the outer cursor (e.g., Prompt input bar).
+    let overlay_cursor = draw_overlay(f, total, mode, snap, &cfg.prefix_label);
+    let final_cursor = if mode.is_overlay() {
+        overlay_cursor
+    } else {
+        pane_cursor
     };
 
-    if status_area.height > 0 {
-        draw_status_bar(f, status_area, snap, mode, prefix_label);
-    }
-
-    if let Some(c) = cursor {
+    if let Some(c) = final_cursor {
         f.set_cursor_position((c.x, c.y));
     }
-    cursor
+    (layout, final_cursor)
+}
+
+fn draw_dividers(f: &mut RatatuiFrame<'_>, dividers: &[DividerSlot]) {
+    let buf = f.buffer_mut();
+    let style = Style::default().fg(Color::DarkGray);
+    for d in dividers {
+        match d.direction {
+            SplitDirection::Vertical => {
+                for x in d.span_start..d.span_end {
+                    if let Some(cell) = buf.cell_mut((x, d.line_pos)) {
+                        let sym = if cell.symbol() == "│" { "┼" } else { "─" };
+                        cell.set_symbol(sym).set_style(style);
+                    }
+                }
+            }
+            _ => {
+                for y in d.span_start..d.span_end {
+                    if let Some(cell) = buf.cell_mut((d.line_pos, y)) {
+                        let sym = if cell.symbol() == "─" { "┼" } else { "│" };
+                        cell.set_symbol(sym).set_style(style);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_pane_header(
+    f: &mut RatatuiFrame<'_>,
+    area: Rect,
+    pane: &PaneSlot,
+    info: Option<&PaneInfo>,
+    frame: Option<&Frame>,
+    focused: bool,
+    zoomed: bool,
+) {
+    let buf = f.buffer_mut();
+    let style = if focused {
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Gray).bg(Color::DarkGray)
+    };
+    for x in area.x..area.x + area.width {
+        if let Some(cell) = buf.cell_mut((x, area.y)) {
+            cell.reset();
+            cell.set_symbol(" ").set_style(style);
+        }
+    }
+
+    let label = info
+        .map(|i| i.label.as_str())
+        .unwrap_or(&pane.block_id);
+    let mut title = format!(" {}", sanitize_label(label, 28));
+    if zoomed && focused {
+        title.push_str(" [Zoomed]");
+    }
+    if let Some(i) = info
+        && !i.owned_by_self
+        && let Some(fr) = frame
+    {
+        title.push_str(&format!(" ({}x{})", fr.cols, fr.rows));
+    }
+    let btn_reserved = if pane.zoom_btn.is_some() { 9 } else { 0 };
+    let max_title = usize::from(area.width.saturating_sub(btn_reserved));
+    buf.set_string(area.x, area.y, sanitize_label(&title, max_title), style);
+
+    if let Some(zb) = pane.zoom_btn {
+        buf.set_string(zb.x, zb.y, if zoomed { "[R]" } else { "[z]" }, style);
+    }
+    if let Some(cb) = pane.close_btn {
+        buf.set_string(cb.x, cb.y, "[x]", style);
+    }
+}
+
+fn draw_pane_content(
+    f: &mut RatatuiFrame<'_>,
+    area: Rect,
+    info: Option<&PaneInfo>,
+    frame: Option<&Frame>,
+    prefix_label: &str,
+    truecolor: bool,
+) -> Option<OuterCursor> {
+    if let Some(i) = info {
+        if let Some(err) = i.stream_error.as_deref() {
+            draw_notice(
+                f,
+                area,
+                "Stream Error",
+                &format!(
+                    "{}\n\nPress `{prefix_label} r` to retry.",
+                    sanitize_label(err, 200)
+                ),
+            );
+            return None;
+        }
+        if !i.is_terminal {
+            let desc = i
+                .description
+                .as_deref()
+                .map(|d| sanitize_label(d, 100))
+                .unwrap_or_default();
+            draw_notice(
+                f,
+                area,
+                "Non-Terminal Block",
+                &format!(
+                    "Block: {}\nCreator: {}\n{}\n\nPlaceholder pane (preserved in layout).",
+                    sanitize_label(&i.label, 64),
+                    sanitize_label(&i.creator_name, 64),
+                    desc
+                ),
+            );
+            return None;
+        }
+    }
+
+    if let Some(fr) = frame {
+        draw_terminal_frame(f, area, fr, truecolor)
+    } else {
+        draw_notice(f, area, "Restoring", "Restoring terminal snapshot...");
+        None
+    }
 }
 
 fn draw_notice(f: &mut RatatuiFrame<'_>, area: Rect, title: &str, body: &str) {
+    if area.width < 4 || area.height < 3 {
+        return;
+    }
     let widget = Paragraph::new(body)
         .block(Block::default().borders(Borders::ALL).title(title))
         .wrap(Wrap { trim: false });
@@ -214,8 +364,6 @@ fn draw_terminal_frame(
         return None;
     }
 
-    // Blank the entire viewport first so cells outside a smaller/cropped frame or clipped wide
-    // glyphs never retain stale characters from previous frames.
     let base_bg = if frame.bg_from_program || frame.reverse_colors {
         rgb_to_color(frame.bg, truecolor)
     } else {
@@ -246,27 +394,17 @@ fn draw_terminal_frame(
             };
             match cell.wide {
                 CellWidthKind::SpacerTail => {
-                    // Mark spacer tail as skipped so ratatui's Buffer::diff never overwrites the
-                    // second cell of a wide glyph even when unicode-width disagrees with Ghostty.
                     if let Some(dst) = buf.cell_mut((out_x, out_y)) {
                         dst.set_skip(true);
                     }
                     continue;
                 }
-                CellWidthKind::SpacerHead => {
-                    // Soft-wrap padding cell at EOL remains a blank cell.
-                    continue;
-                }
-                CellWidthKind::Wide if rel_x + 1 >= vis_cols => {
-                    // Clipped wide char at the right edge of a cropped viewport remains blank.
-                    continue;
-                }
+                CellWidthKind::SpacerHead => continue,
+                CellWidthKind::Wide if rel_x + 1 >= vis_cols => continue,
                 CellWidthKind::Narrow | CellWidthKind::Wide => {}
             }
 
-            let use_default_theme =
-                !cell.explicit_fg && !cell.explicit_bg && !frame.bg_from_program && !frame.reverse_colors;
-            let fg_color = if use_default_theme || (!cell.explicit_fg && !frame.bg_from_program && !frame.reverse_colors) {
+            let fg_color = if !cell.explicit_fg && !frame.bg_from_program && !frame.reverse_colors {
                 Color::Reset
             } else {
                 rgb_to_color(cell.fg, truecolor)
@@ -310,19 +448,6 @@ fn draw_terminal_frame(
     gate_cursor(frame.cursor, area, row_start, vis_cols, vis_rows)
 }
 
-/// Choose the top row of a cropped pane viewport so the visible cursor stays inside the viewport
-/// near the bottom rather than pinned to row 0.
-pub fn crop_row_start(frame: &Frame, vis_rows: usize) -> usize {
-    let vis = vis_rows.max(1);
-    let bottom = usize::from(frame.rows).saturating_sub(vis);
-    match frame.cursor {
-        Some(c) if c.visible => usize::from(c.y)
-            .saturating_sub(vis.saturating_sub(1))
-            .min(bottom),
-        _ => bottom,
-    }
-}
-
 /// Gate cursor visibility, password input, cropping, and `at_wide_tail` head snapping.
 pub fn gate_cursor(
     cursor: Option<CursorInfo>,
@@ -359,16 +484,16 @@ fn draw_status_bar(
     f: &mut RatatuiFrame<'_>,
     area: Rect,
     snap: &HostSnapshot,
-    mode: InputMode,
+    mode: &UiMode,
     prefix_label: &str,
 ) {
     let mut spans = Vec::new();
     let title = match snap.target.as_ref() {
         Some(t) => format!(
             " {} · {} · {} ",
-            sanitize_label(&t.session_label, 24),
-            sanitize_label(&t.window_label, 24),
-            sanitize_label(&t.block_label, 24),
+            sanitize_label(&t.session_label, 20),
+            sanitize_label(&t.window_label, 20),
+            sanitize_label(&t.block_label, 20),
         ),
         None => format!(
             " {} ",
@@ -383,53 +508,23 @@ fn draw_status_bar(
         Style::default().fg(Color::White).bg(Color::DarkGray),
     ));
 
-    if mode == InputMode::Prefix {
+    if let Some(notice) = snap.notice.as_deref() {
         spans.push(Span::styled(
-            " PREFIX ",
+            format!(" {} ", sanitize_label(notice, 48)),
             Style::default()
                 .fg(Color::Black)
                 .bg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ));
-    }
-
-    if !snap.owned_by_self
-        && let Some(frame) = snap.frame.as_deref()
-    {
+    } else if !snap.shadowed_bindings.is_empty() && *mode == UiMode::Prefix {
         spans.push(Span::styled(
-            format!(" VIEW {}x{} ", frame.cols, frame.rows),
-            Style::default().fg(Color::Black).bg(Color::Cyan),
+            format!(" ! {} shadows server keymap ({} ?) ", prefix_label, prefix_label),
+            Style::default().fg(Color::Yellow),
         ));
-    }
-
-    if snap.input_stalled {
-        spans.push(Span::styled(
-            " INPUT STALLED ",
-            Style::default()
-                .fg(Color::White)
-                .bg(Color::Red)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    match &snap.status {
-        ConnectionStatus::Stale => spans.push(Span::styled(
-            " STALE ",
-            Style::default().fg(Color::Black).bg(Color::Yellow),
-        )),
-        ConnectionStatus::Reconnecting(_) => spans.push(Span::styled(
-            " RECONNECTING ",
-            Style::default().fg(Color::Black).bg(Color::Yellow),
-        )),
-        ConnectionStatus::NoServer(_) => spans.push(Span::styled(
-            " OFFLINE ",
-            Style::default().fg(Color::White).bg(Color::Red),
-        )),
-        ConnectionStatus::Connecting | ConnectionStatus::Connected => {}
     }
 
     spans.push(Span::styled(
-        format!("  {prefix_label} q: detach"),
+        format!("  {prefix_label} ?: help · {prefix_label} q: detach"),
         Style::default().fg(Color::Gray),
     ));
 
@@ -440,7 +535,10 @@ fn draw_status_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rex::terminal::Cell;
+    use crate::{
+        rex::terminal::Cell,
+        ui::layout::PaneHeaderMode,
+    };
     use ratatui::{Terminal, backend::TestBackend};
     use std::sync::Arc;
 
@@ -448,7 +546,6 @@ mod tests {
     fn sanitize_strips_controls_separators_and_truncates_by_display_width() {
         let dirty = "ok\x1b]9;evil\x07\u{2028}\u{202e}name\u{009c}!";
         assert_eq!(sanitize_label(dirty, 64), "ok]9;evilname!");
-        // 3 wide CJK chars = 6 cols; truncating to 5 cols keeps 2 chars (4 cols).
         assert_eq!(sanitize_label("世界界", 5), "世界");
     }
 
@@ -491,7 +588,7 @@ mod tests {
 
     #[test]
     fn render_blanks_stale_cells_marks_spacer_skip_and_uses_reset_for_default_fg() {
-        let backend = TestBackend::new(6, 3);
+        let backend = TestBackend::new(6, 4);
         let mut term = Terminal::new(backend).unwrap();
         let make_cell = |text: &str, wide: CellWidthKind| Cell {
             text: text.to_owned(),
@@ -530,20 +627,45 @@ mod tests {
         });
         let mut snap = HostSnapshot::initial("unix:///tmp/rex.sock".into());
         snap.status = ConnectionStatus::Connected;
+        snap.target = Some(crate::rex::state::ActiveTarget {
+            session_id: "s1".into(),
+            session_label: "work".into(),
+            window_id: "w1".into(),
+            window_label: "main".into(),
+            block_id: "b1".into(),
+            block_label: "sh".into(),
+            creator_name: crate::rex::state::TERMINAL_CREATOR.into(),
+            owner: None,
+            is_terminal: true,
+        });
+        snap.frames.insert("b1".into(), frame.clone());
         snap.frame = Some(frame);
 
+        let cfg = UiRenderConfig {
+            chrome: ChromeLayoutConfig {
+                sidebar_visible: false,
+                sidebar_width: 24,
+                sidebar_auto_collapse_cols: 90,
+                pane_headers: PaneHeaderMode::Hidden,
+            },
+            tab_numbers: true,
+            prefix_label: "ctrl+b".into(),
+            truecolor: true,
+        };
+
+        // Row 0 is tab bar, row 1..=2 is pane viewport, row 3 is status bar.
         term.draw(|f| {
-            draw_snapshot(f, &snap, InputMode::Terminal, "ctrl+b", true);
-            assert!(f.buffer_mut()[(2, 0)].skip);
+            draw_workspace(f, &snap, &UiMode::Terminal, &cfg);
+            assert!(f.buffer_mut()[(2, 1)].skip);
         })
         .unwrap();
 
         let buf = term.backend().buffer();
-        assert_eq!(buf[(0, 0)].symbol(), "A");
-        assert_eq!(buf[(0, 0)].fg, Color::Reset);
-        assert_eq!(buf[(0, 0)].bg, Color::Reset);
-        assert_eq!(buf[(1, 0)].symbol(), "界");
-        assert_eq!(buf[(4, 1)].symbol(), " ");
+        assert_eq!(buf[(0, 1)].symbol(), "A");
+        assert_eq!(buf[(0, 1)].fg, Color::Reset);
+        assert_eq!(buf[(0, 1)].bg, Color::Reset);
+        assert_eq!(buf[(1, 1)].symbol(), "界");
+        assert_eq!(buf[(4, 2)].symbol(), " ");
     }
 
     #[test]

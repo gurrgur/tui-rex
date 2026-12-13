@@ -4,12 +4,19 @@ use crossterm::event::{Event, EventStream};
 use futures_util::StreamExt;
 use rtui::{
     config::{Config, detect_truecolor},
-    input::keys::{InputAction, InputRouter},
+    input::{
+        keys::{InputAction, InputRouter, UiMode},
+        mouse::{MouseController, MouseOutcome},
+    },
     rex::{
-        host::{ConnectionStatus, HostCommand, HostConfig, HostHandle},
+        host::{ConnectionStatus, HostCommand, HostConfig, HostHandle, HostSnapshot},
         transport::resolve_endpoint,
     },
-    ui::thread::{RenderThread, TerminalGuard, query_cell_px, restore_outer_terminal},
+    state_store::UiStateStore,
+    ui::{
+        layout::{ChromeLayoutConfig, PaneHeaderMode, find_neighbor_block},
+        thread::{RenderMailbox, RenderThread, TerminalGuard, query_cell_px, restore_outer_terminal},
+    },
 };
 use std::{path::PathBuf, time::Duration};
 
@@ -50,21 +57,58 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let mut persisted = UiStateStore::load_default();
     let endpoint = resolve_endpoint(cli.server.as_deref(), &cfg.connection.default_server);
     let prefix = cfg.prefix_key()?;
     let truecolor = detect_truecolor();
     let client_label = format!("rtui@{}", hostname_label());
 
-    let mut guard = TerminalGuard::enter()?;
+    // Restore last session/window from state.json when targeting the same endpoint and no --session was passed.
+    let same_endpoint = persisted.last_endpoint.as_deref() == Some(endpoint.as_str());
+    let preferred_session = cli.session.or_else(|| {
+        if same_endpoint {
+            persisted.last_session_id.clone()
+        } else {
+            None
+        }
+    });
+    let preferred_window = if same_endpoint && preferred_session.is_some() {
+        persisted.last_window_id.clone()
+    } else {
+        None
+    };
+
+    let mut chrome = ChromeLayoutConfig {
+        sidebar_visible: persisted.sidebar_visible.unwrap_or(cfg.ui.sidebar_visible),
+        sidebar_width: persisted.sidebar_width.unwrap_or(cfg.ui.sidebar_width),
+        sidebar_auto_collapse_cols: cfg.ui.sidebar_auto_collapse_cols,
+        pane_headers: PaneHeaderMode::parse(&cfg.ui.pane_headers),
+    };
+
+    let mut guard = TerminalGuard::enter(cfg.ui.mouse_capture)?;
     let mut host = HostHandle::spawn(HostConfig {
-        endpoint,
+        endpoint: endpoint.clone(),
         autostart: cfg.connection.autostart,
-        preferred_session: cli.session,
-        preferred_window: None,
+        preferred_session,
+        preferred_window,
         prefix_spec: cfg.keys.prefix.clone(),
         client_label,
     });
-    let mut render = RenderThread::spawn(host.latest(), cfg.keys.prefix.clone(), truecolor)?;
+
+    let host_cmd_tx = host.cmd_sender_clone();
+    let mut render = RenderThread::spawn(
+        host.latest(),
+        chrome,
+        cfg.ui.tab_numbers,
+        cfg.keys.prefix.clone(),
+        truecolor,
+        move |rects| {
+            let _ = host_cmd_tx.send(HostCommand::PaneViewports {
+                rects,
+                cell_px: query_cell_px(),
+            });
+        },
+    )?;
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -74,10 +118,25 @@ fn main() -> Result<()> {
         &host,
         render.mailbox(),
         prefix,
+        cfg.ui.close_confirm.clone(),
+        &mut chrome,
     ));
 
-    // Stop rendering and restore the outer terminal BEFORE joining the host thread so a slow or
-    // hung Rex server can never leave the user's shell stuck in raw mode / alt screen.
+    // Persist last viewed endpoint / session / window / sidebar state.
+    let final_snap = host.latest();
+    persisted.last_endpoint = Some(endpoint);
+    if let Some(target) = final_snap.target.as_ref() {
+        persisted.last_session_id = Some(target.session_id.clone());
+        persisted.last_window_id = Some(target.window_id.clone());
+    } else if let Some(active) = final_snap.sessions.iter().find(|s| s.active) {
+        persisted.last_session_id = Some(active.session_id.clone());
+        persisted.last_window_id = None;
+    }
+    persisted.sidebar_visible = Some(chrome.sidebar_visible);
+    persisted.sidebar_width = Some(chrome.sidebar_width);
+    persisted.save_default();
+
+    // Stop rendering and restore outer terminal BEFORE joining host thread.
     render.shutdown();
     drop(guard);
     host.shutdown_with_timeout(Duration::from_secs(1));
@@ -87,20 +146,15 @@ fn main() -> Result<()> {
 async fn run_input_loop(
     guard: &mut TerminalGuard,
     host: &HostHandle,
-    mailbox: rtui::ui::thread::RenderMailbox,
+    mailbox: RenderMailbox,
     prefix: rtui::config::PrefixKey,
+    close_confirm: String,
+    chrome: &mut ChromeLayoutConfig,
 ) -> Result<()> {
-    if let Ok((cols, rows)) = crossterm::terminal::size() {
-        host.send(HostCommand::ViewportResized {
-            cols,
-            rows: rows.saturating_sub(1).max(1),
-            cell_px: query_cell_px(),
-        });
-    }
-
     let mut snap_rx = host.subscribe();
     let mut events = EventStream::new();
-    let mut router = InputRouter::new(prefix, guard.kitty_enhanced());
+    let mut router = InputRouter::new(prefix, close_confirm, guard.kitty_enhanced());
+    let mut mouse = MouseController::default();
 
     #[cfg(unix)]
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
@@ -131,7 +185,7 @@ async fn run_input_loop(
                 let Some(Ok(ev)) = ev else {
                     break;
                 };
-                if handle_crossterm_event(ev, &mut router, host, &mailbox, &snap_rx) {
+                if handle_crossterm_event(ev, &mut router, &mut mouse, chrome, host, &mailbox, &snap_rx) {
                     break;
                 }
             }
@@ -139,11 +193,9 @@ async fn run_input_loop(
             _ = sigterm.recv() => break,
             _ = sighup.recv() => break,
             _ = sigtstp.recv() => {
-                // Wait until any in-flight BSU..ESU frame completes before restoring stdout.
+                mouse.cancel_drag();
                 mailbox.pause_and_wait();
                 restore_outer_terminal();
-                // Raise uncatchable SIGSTOP instead of stomping tokio's SIGTSTP handler with
-                // SIG_DFL so subsequent ^Z / SIGTSTP cycles keep working cleanly.
                 unsafe {
                     libc::raise(libc::SIGSTOP);
                 }
@@ -151,13 +203,6 @@ async fn run_input_loop(
             _ = sigcont.recv() => {
                 let _ = guard.resume_after_sigcont();
                 mailbox.resume();
-                if let Ok((cols, rows)) = crossterm::terminal::size() {
-                    host.send(HostCommand::ViewportResized {
-                        cols,
-                        rows: rows.saturating_sub(1).max(1),
-                        cell_px: query_cell_px(),
-                    });
-                }
             }
         }
 
@@ -174,7 +219,7 @@ async fn run_input_loop(
                 let Some(Ok(ev)) = ev else {
                     break;
                 };
-                if handle_crossterm_event(ev, &mut router, host, &mailbox, &snap_rx) {
+                if handle_crossterm_event(ev, &mut router, &mut mouse, chrome, host, &mailbox, &snap_rx) {
                     break;
                 }
             }
@@ -188,41 +233,81 @@ async fn run_input_loop(
 fn handle_crossterm_event(
     ev: Event,
     router: &mut InputRouter,
+    mouse: &mut MouseController,
+    chrome: &mut ChromeLayoutConfig,
     host: &HostHandle,
-    mailbox: &rtui::ui::thread::RenderMailbox,
-    snap_rx: &tokio::sync::watch::Receiver<rtui::rex::host::HostSnapshot>,
+    mailbox: &RenderMailbox,
+    snap_rx: &tokio::sync::watch::Receiver<HostSnapshot>,
 ) -> bool {
     match ev {
         Event::Key(key) => {
-            let in_no_server = matches!(snap_rx.borrow().status, ConnectionStatus::NoServer(_));
-            match router.handle_key(key, in_no_server) {
-                InputAction::None => {}
-                InputAction::SendKey(payload) => {
-                    mailbox.set_mode(router.mode());
-                    host.send(HostCommand::Key(payload));
+            let snap = snap_rx.borrow().clone();
+            let in_no_server = matches!(snap.status, ConnectionStatus::NoServer(_));
+            let action = router.handle_key(key, in_no_server, &snap);
+            if dispatch_action(action, router, chrome, host, mailbox, &snap) {
+                return true;
+            }
+        }
+        Event::Mouse(me) => {
+            let snap = snap_rx.borrow().clone();
+            let layout = mailbox.last_layout();
+            match mouse.handle_mouse(me, &layout, &snap, router) {
+                MouseOutcome::None => {}
+                MouseOutcome::ResizeSidebar(new_w) => {
+                    chrome.sidebar_width = new_w;
+                    mailbox.set_chrome(*chrome);
                 }
-                InputAction::ModeChanged(m) => {
-                    mailbox.set_mode(m);
+                MouseOutcome::Actions(actions) => {
+                    for act in actions {
+                        if dispatch_action(act, router, chrome, host, mailbox, &snap) {
+                            return true;
+                        }
+                    }
                 }
-                InputAction::Retry => {
-                    mailbox.set_mode(router.mode());
-                    host.send(HostCommand::Retry);
-                }
-                InputAction::Detach => return true,
             }
         }
         Event::Paste(text) => {
-            host.send(HostCommand::Paste(text));
+            if *router.mode() == UiMode::Terminal {
+                host.send(HostCommand::Paste(text));
+            }
         }
-        Event::Resize(cols, rows) => {
-            host.send(HostCommand::ViewportResized {
-                cols,
-                rows: rows.saturating_sub(1).max(1),
-                cell_px: query_cell_px(),
-            });
+        Event::Resize(_, _) => {
             mailbox.request_full_repaint();
         }
         _ => {}
+    }
+    false
+}
+
+fn dispatch_action(
+    action: InputAction,
+    router: &InputRouter,
+    chrome: &mut ChromeLayoutConfig,
+    host: &HostHandle,
+    mailbox: &RenderMailbox,
+    snap: &HostSnapshot,
+) -> bool {
+    mailbox.set_mode(router.mode().clone());
+    match action {
+        InputAction::None | InputAction::ModeChanged => {}
+        InputAction::SendKey(payload) => host.send(HostCommand::Key(payload)),
+        InputAction::ToggleSidebar => {
+            chrome.sidebar_visible = !chrome.sidebar_visible;
+            mailbox.set_chrome(*chrome);
+        }
+        InputAction::Host(cmd) => host.send(cmd),
+        InputAction::SwapDirection(dir) => {
+            if let Some(target) = snap.target.as_ref() {
+                let layout = mailbox.last_layout();
+                if let Some(other) = find_neighbor_block(&layout.panes, &target.block_id, dir) {
+                    host.send(HostCommand::SwapBlocks {
+                        other_block_id: other,
+                    });
+                }
+            }
+        }
+        InputAction::Retry => host.send(HostCommand::Retry),
+        InputAction::Detach => return true,
     }
     false
 }

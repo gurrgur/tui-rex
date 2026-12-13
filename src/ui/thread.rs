@@ -1,14 +1,17 @@
 use crate::{
-    input::keys::InputMode,
+    input::keys::UiMode,
     rex::{host::HostSnapshot, terminal::CursorShape},
-    ui::terminal::{OuterCursor, draw_snapshot},
+    ui::{
+        layout::{ChromeLayoutConfig, ComputedLayout},
+        terminal::{OuterCursor, UiRenderConfig, draw_workspace},
+    },
 };
 use anyhow::Result;
 use crossterm::{
     cursor::{SetCursorStyle, Show},
     event::{
-        DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     style::{Attribute, SetAttribute},
@@ -19,6 +22,7 @@ use crossterm::{
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 use std::{
+    collections::HashMap,
     io::{self, Write},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
@@ -31,6 +35,7 @@ const BSU: &[u8] = b"\x1b[?2026h";
 const ESU: &[u8] = b"\x1b[?2026l";
 
 static KITTY_PUSHED: AtomicBool = AtomicBool::new(false);
+static MOUSE_ENABLED: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STDOUT_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -61,7 +66,6 @@ pub fn query_cell_px() -> Option<(u16, u16)> {
 }
 
 /// Global idempotent restore usable from the panic hook, `SIGTSTP`, and normal teardown.
-/// Acquires the shared stdout lock so it never interleaves with an in-flight BSU..ESU frame.
 pub fn restore_outer_terminal() {
     let _io_guard = stdout_lock().lock().unwrap_or_else(|e| e.into_inner());
     if !TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
@@ -71,6 +75,9 @@ pub fn restore_outer_terminal() {
     let _ = out.write_all(ESU);
     if KITTY_PUSHED.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
+    }
+    if MOUSE_ENABLED.swap(false, Ordering::SeqCst) {
+        let _ = execute!(out, DisableMouseCapture);
     }
     let _ = execute!(
         out,
@@ -84,23 +91,21 @@ pub fn restore_outer_terminal() {
     let _ = out.flush();
 }
 
-/// RAII guard for outer terminal modes. Probes Kitty enhancement support ONCE at startup and
-/// caches it so `SIGCONT` never races `EventStream` for crossterm's stdin reader lock.
+/// RAII guard for outer terminal modes. Probes Kitty enhancement support ONCE at startup.
 pub struct TerminalGuard {
     kitty_supported: bool,
     kitty_enhanced: bool,
+    mouse_capture: bool,
 }
 
 impl TerminalGuard {
-    pub fn enter() -> Result<Self> {
-        // Install panic hook BEFORE entering raw mode / alt screen.
+    pub fn enter(mouse_capture: bool) -> Result<Self> {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             restore_outer_terminal();
             prev(info);
         }));
 
-        // Probe once before EventStream starts reading stdin.
         let kitty_supported = {
             enable_raw_mode()?;
             let supported = supports_keyboard_enhancement().unwrap_or(false);
@@ -108,10 +113,11 @@ impl TerminalGuard {
             supported
         };
 
-        let kitty_enhanced = enter_outer_modes(kitty_supported)?;
+        let kitty_enhanced = enter_outer_modes(kitty_supported, mouse_capture)?;
         Ok(Self {
             kitty_supported,
             kitty_enhanced,
+            mouse_capture,
         })
     }
 
@@ -119,13 +125,12 @@ impl TerminalGuard {
         self.kitty_enhanced
     }
 
-    /// Re-enter outer terminal modes after `SIGCONT`. No-op if `TERMINAL_ACTIVE` is already true
-    /// (prevents stacking Kitty enhancement flags on an external `SIGSTOP` → `SIGCONT`).
+    /// Re-enter outer terminal modes after `SIGCONT`. No-op if already active.
     pub fn resume_after_sigcont(&mut self) -> Result<()> {
         if TERMINAL_ACTIVE.load(Ordering::SeqCst) {
             return Ok(());
         }
-        self.kitty_enhanced = enter_outer_modes(self.kitty_supported)?;
+        self.kitty_enhanced = enter_outer_modes(self.kitty_supported, self.mouse_capture)?;
         Ok(())
     }
 }
@@ -136,16 +141,17 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn enter_outer_modes(kitty_supported: bool) -> Result<bool> {
+fn enter_outer_modes(kitty_supported: bool, mouse_capture: bool) -> Result<bool> {
     let _io_guard = stdout_lock().lock().unwrap_or_else(|e| e.into_inner());
     enable_raw_mode()?;
     let mut out = io::stdout();
     execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
+    if mouse_capture && execute!(out, EnableMouseCapture).is_ok() {
+        MOUSE_ENABLED.store(true, Ordering::SeqCst);
+    }
     TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
 
     if kitty_supported {
-        // Use DISAMBIGUATE | REPORT_EVENT_TYPES | REPORT_ALTERNATE_KEYS (never REPORT_ALL without
-        // alternate keys, which breaks Shift+letter / Shift+symbol text reporting on Kitty/Ghostty).
         let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
             | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
             | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS;
@@ -157,11 +163,10 @@ fn enter_outer_modes(kitty_supported: bool) -> Result<bool> {
     Ok(false)
 }
 
-/// Latest-wins mailbox connecting the host/input threads to the dedicated Render OS thread.
-/// Supports a synchronous pause handshake so `SIGTSTP` never races an in-flight BSU..ESU flush.
 struct MailboxInner {
     snapshot: HostSnapshot,
-    mode: InputMode,
+    mode: UiMode,
+    chrome: ChromeLayoutConfig,
     force_clear: bool,
     paused: bool,
     rendering: bool,
@@ -172,15 +177,17 @@ struct MailboxInner {
 #[derive(Clone)]
 pub struct RenderMailbox {
     inner: Arc<(Mutex<MailboxInner>, Condvar)>,
+    last_layout: Arc<Mutex<ComputedLayout>>,
 }
 
 impl RenderMailbox {
-    pub fn new(initial: HostSnapshot) -> Self {
+    pub fn new(initial: HostSnapshot, chrome: ChromeLayoutConfig) -> Self {
         Self {
             inner: Arc::new((
                 Mutex::new(MailboxInner {
                     snapshot: initial,
-                    mode: InputMode::Terminal,
+                    mode: UiMode::Terminal,
+                    chrome,
                     force_clear: false,
                     paused: false,
                     rendering: false,
@@ -189,7 +196,15 @@ impl RenderMailbox {
                 }),
                 Condvar::new(),
             )),
+            last_layout: Arc::new(Mutex::new(ComputedLayout::default())),
         }
+    }
+
+    pub fn last_layout(&self) -> ComputedLayout {
+        self.last_layout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn push_snapshot(&self, snapshot: HostSnapshot) {
@@ -200,11 +215,21 @@ impl RenderMailbox {
         cv.notify_all();
     }
 
-    pub fn set_mode(&self, mode: InputMode) {
+    pub fn set_mode(&self, mode: UiMode) {
         let (lock, cv) = &*self.inner;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if guard.mode != mode {
             guard.mode = mode;
+            guard.dirty = true;
+            cv.notify_all();
+        }
+    }
+
+    pub fn set_chrome(&self, chrome: ChromeLayoutConfig) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.chrome != chrome {
+            guard.chrome = chrome;
             guard.dirty = true;
             cv.notify_all();
         }
@@ -229,7 +254,6 @@ impl RenderMailbox {
         }
     }
 
-    /// Resume the render thread after `SIGCONT` with a full clear + cursor style reset.
     pub fn resume(&self) {
         let (lock, cv) = &*self.inner;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -256,10 +280,13 @@ pub struct RenderThread {
 impl RenderThread {
     pub fn spawn(
         initial: HostSnapshot,
+        chrome: ChromeLayoutConfig,
+        tab_numbers: bool,
         prefix_label: String,
         truecolor: bool,
+        on_pane_viewports: impl Fn(HashMap<String, (u16, u16)>) + Send + 'static,
     ) -> Result<Self> {
-        let mailbox = RenderMailbox::new(initial);
+        let mailbox = RenderMailbox::new(initial, chrome);
         let worker_box = mailbox.clone();
 
         let join = thread::Builder::new()
@@ -270,10 +297,11 @@ impl RenderThread {
                     return;
                 };
                 let mut last_cursor_style: Option<(CursorShape, bool)> = None;
+                let mut last_pane_rects: HashMap<String, (u16, u16)> = HashMap::new();
                 let (lock, cv) = &*worker_box.inner;
 
                 loop {
-                    let (snap, mode, force_clear) = {
+                    let (snap, mode, chrome_cfg, force_clear) = {
                         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while (!guard.dirty || guard.paused) && !guard.shutdown {
                             guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
@@ -282,13 +310,22 @@ impl RenderThread {
                             break;
                         }
                         let s = guard.snapshot.clone();
-                        let m = guard.mode;
+                        let m = guard.mode.clone();
+                        let c = guard.chrome;
                         let fc = std::mem::take(&mut guard.force_clear);
                         guard.dirty = false;
                         guard.rendering = true;
-                        (s, m, fc)
+                        (s, m, c, fc)
                     };
 
+                    let render_cfg = UiRenderConfig {
+                        chrome: chrome_cfg,
+                        tab_numbers,
+                        prefix_label: prefix_label.clone(),
+                        truecolor,
+                    };
+
+                    let mut computed: Option<ComputedLayout> = None;
                     {
                         let _io_guard = stdout_lock().lock().unwrap_or_else(|e| e.into_inner());
                         if TERMINAL_ACTIVE.load(Ordering::SeqCst) {
@@ -300,8 +337,9 @@ impl RenderThread {
                             let _ = terminal.backend_mut().write_all(BSU);
                             let mut cursor_out: Option<OuterCursor> = None;
                             let _ = terminal.draw(|f| {
-                                cursor_out =
-                                    draw_snapshot(f, &snap, mode, &prefix_label, truecolor);
+                                let (lay, cur) = draw_workspace(f, &snap, &mode, &render_cfg);
+                                computed = Some(lay);
+                                cursor_out = cur;
                             });
 
                             if let Some(c) = cursor_out {
@@ -318,6 +356,22 @@ impl RenderThread {
                             let _ = terminal.backend_mut().write_all(ESU);
                             let _ = terminal.backend_mut().flush();
                         }
+                    }
+
+                    if let Some(lay) = computed {
+                        let pane_rects: HashMap<String, (u16, u16)> = lay
+                            .panes
+                            .iter()
+                            .map(|p| (p.block_id.clone(), (p.content_rect.width, p.content_rect.height)))
+                            .collect();
+                        if pane_rects != last_pane_rects && !pane_rects.is_empty() {
+                            last_pane_rects = pane_rects.clone();
+                            on_pane_viewports(pane_rects);
+                        }
+                        *worker_box
+                            .last_layout
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = lay;
                     }
 
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());

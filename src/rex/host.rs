@@ -256,6 +256,10 @@ impl HostHandle {
         let _ = self.cmd_tx.send(cmd);
     }
 
+    pub fn cmd_sender_clone(&self) -> mpsc::UnboundedSender<HostCommand> {
+        self.cmd_tx.clone()
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<HostSnapshot> {
         self.snapshot_rx.clone()
     }
