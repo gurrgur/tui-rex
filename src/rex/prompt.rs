@@ -10,6 +10,7 @@ pub const MIN_PROMPT_API: u32 = 17;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RexPrompt {
+    pub host_id: String,
     pub call_id: String,
     pub action: Option<String>,
     pub title: String,
@@ -154,11 +155,12 @@ pub fn parse_prompt_requested(payload: &Value, received: Instant) -> Option<RexP
     let rejection = clean_opt(payload["message"].as_str().map(str::to_owned), 120);
 
     Some(RexPrompt {
+        host_id: String::new(),
         call_id: call_id.to_owned(),
         action: clean_opt(payload["action"].as_str().map(str::to_owned), 60),
         title,
         placeholder: clean_opt(fields.placeholder, 80),
-        value: fields.value.map(|s| sanitize_label(&s, 2048)),
+        value: fields.value.map(|s| sanitize_label(&s, 4096)),
         confirm: clean_opt(fields.confirm, 24).filter(|s| !s.eq_ignore_ascii_case("cancel")),
         kind,
         timeout_ms,

@@ -105,6 +105,7 @@ fn main() -> Result<()> {
             endpoint: endpoint.clone(),
             autostart: cfg.connection.autostart,
             discover_hosts: true,
+            passive: false,
             preferred_session,
             preferred_window,
             prefix_spec: cfg.keys.prefix.clone(),
@@ -143,17 +144,24 @@ fn main() -> Result<()> {
         &mut chrome,
     ));
 
-    // Persist last viewed endpoint / host / session / window / sidebar state.
-    let final_snap = manager.latest();
+    // Persist last viewed endpoint / host / session / window / sidebar state without triggering
+    // new host discovery during shutdown (`latest_readonly`). Only persist session/window IDs when
+    // viewing the primary host so a remote host's IDs are never fed into primary bootstrap.
+    let final_snap = manager.latest_readonly();
     let endpoint_changed = persisted.last_endpoint.as_deref() != Some(endpoint.as_str());
     persisted.last_endpoint = Some(endpoint);
     persisted.last_host_id = Some(manager.active_host_id().to_owned());
-    if let Some(target) = final_snap.target.as_ref() {
-        persisted.last_session_id = Some(target.session_id.clone());
-        persisted.last_window_id = Some(target.window_id.clone());
-    } else if let Some(active) = final_snap.sessions.iter().find(|s| s.active) {
-        persisted.last_session_id = Some(active.session_id.clone());
-        persisted.last_window_id = None;
+    if manager.is_primary_active() {
+        if let Some(target) = final_snap.target.as_ref() {
+            persisted.last_session_id = Some(target.session_id.clone());
+            persisted.last_window_id = Some(target.window_id.clone());
+        } else if let Some(active) = final_snap.sessions.iter().find(|s| s.active) {
+            persisted.last_session_id = Some(active.session_id.clone());
+            persisted.last_window_id = None;
+        } else if endpoint_changed {
+            persisted.last_session_id = None;
+            persisted.last_window_id = None;
+        }
     } else if endpoint_changed {
         persisted.last_session_id = None;
         persisted.last_window_id = None;
@@ -208,7 +216,7 @@ async fn run_input_loop(
                 let Some(snap) = snap_opt else {
                     break;
                 };
-                apply_snapshot(&snap, &mut router, manager, &mailbox);
+                apply_snapshot(&snap, &mut router, &mut mouse, manager, &mailbox);
                 current_snap = snap;
             }
             vp_opt = vp_rx.recv() => {
@@ -247,7 +255,7 @@ async fn run_input_loop(
                 let Some(snap) = snap_opt else {
                     break;
                 };
-                apply_snapshot(&snap, &mut router, manager, &mailbox);
+                apply_snapshot(&snap, &mut router, &mut mouse, manager, &mailbox);
                 current_snap = snap;
             }
             vp_opt = vp_rx.recv() => {
@@ -272,14 +280,19 @@ async fn run_input_loop(
 fn apply_snapshot(
     snap: &HostSnapshot,
     router: &mut InputRouter,
+    mouse: &mut MouseController,
     manager: &HostManager,
     mailbox: &RenderMailbox,
 ) {
     if let Some(cmds) = router.check_copy_screen_epoch(snap) {
+        mouse.cancel_drag();
         mailbox.set_mode(router.mode().clone());
         for cmd in cmds {
             manager.send_active(cmd);
         }
+    }
+    if router.sync_copy_search_cursor(snap) {
+        mailbox.set_mode(router.mode().clone());
     }
     if router.sync_rex_prompt(snap) {
         mailbox.set_mode(router.mode().clone());
@@ -332,6 +345,7 @@ fn handle_crossterm_event(
             }
         }
         Event::Resize(_, _) => {
+            mouse.cancel_drag();
             mailbox.request_full_repaint();
         }
         _ => {}
@@ -389,6 +403,11 @@ fn dispatch_action(
             manager.hydrate_all_hosts_for_goto();
         }
         InputAction::Host(cmd) => manager.send_active(cmd),
+        InputAction::HostTo { host_id, cmd } => manager.send_to(&host_id, cmd),
+        InputAction::ReturnToPrimaryHost => {
+            *current_snap = manager.select_primary_host();
+            mailbox.push_snapshot(current_snap.clone());
+        }
         InputAction::Batch(actions) => {
             for act in actions {
                 if dispatch_action(act, router, chrome, manager, mailbox, current_snap) {

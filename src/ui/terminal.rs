@@ -9,7 +9,7 @@ use crate::{
     ui::{
         layout::{
             ChromeLayoutConfig, ComputedLayout, DividerSlot, FloatingLayerSlot, PaneSlot,
-            compute_layout_with_layers, crop_row_start,
+            compute_layout_with_layers, crop_row_start, rect_contains,
         },
         overlays::draw_overlay,
         sidebar::draw_sidebar,
@@ -126,13 +126,29 @@ pub fn draw_workspace(
         fallback_block,
     );
 
-    let navigate_selected = match mode {
+    let nav_rows = if matches!(mode, UiMode::Navigate { .. }) {
+        crate::input::keys::navigate_rows(snap)
+    } else {
+        Vec::new()
+    };
+    let navigate_selected: Option<(&str, Option<&str>)> = match mode {
         UiMode::Navigate {
+            selected_host_id,
             selected_session_id,
         } => {
-            let idx =
-                crate::input::keys::resolve_navigate_selection(snap, selected_session_id.as_deref());
-            snap.sessions.get(idx).map(|s| s.session_id.as_str())
+            let idx = crate::input::keys::resolve_navigate_index(
+                &nav_rows,
+                selected_host_id.as_deref(),
+                selected_session_id.as_deref(),
+            );
+            nav_rows.get(idx).map(|r| match r {
+                crate::input::keys::NavigateRow::HostHeader { host_id } => (host_id.as_str(), None),
+                crate::input::keys::NavigateRow::Session {
+                    host_id,
+                    session_id,
+                    ..
+                } => (host_id.as_str(), Some(session_id.as_str())),
+            })
         }
         _ => None,
     };
@@ -237,7 +253,13 @@ pub fn draw_workspace(
             }
 
             // Render non-minimized Rex floating layers in back-to-front z-order over tiled panes.
+            // If an upper floating layer covers a lower pane's cursor, suppress the covered cursor.
             for layer in &layout.floating_layers {
+                if let Some(c) = pane_cursor
+                    && rect_contains(layer.outer_rect, c.x, c.y)
+                {
+                    pane_cursor = None;
+                }
                 if let Some(c) = draw_floating_layer(
                     f,
                     layer,
@@ -893,6 +915,7 @@ mod tests {
             selection_rows: Vec::new(),
             search_total: 0,
             search_index: None,
+            search_cursor: None,
         });
         let mut snap = HostSnapshot::initial("unix:///tmp/rex.sock".into());
         snap.status = ConnectionStatus::Connected;

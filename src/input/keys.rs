@@ -19,8 +19,13 @@ use std::collections::HashSet;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptKind {
     NewSession,
-    RenameSession { session_id: String },
-    RenameWindow { window_id: String },
+    RenameSession {
+        host_id: String,
+        session_id: String,
+    },
+    RenameWindow {
+        window_id: String,
+    },
 }
 
 impl PromptKind {
@@ -35,9 +40,16 @@ impl PromptKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmAction {
-    CloseBlock { block_id: String },
-    CloseWindow { window_id: String },
-    DestroySession { session_id: String },
+    CloseBlock {
+        block_id: String,
+    },
+    CloseWindow {
+        window_id: String,
+    },
+    DestroySession {
+        host_id: String,
+        session_id: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,9 +81,20 @@ pub enum ContextMenuAction {
         to_session_id: String,
     },
     CloseWindow { window_id: String, label: String },
-    NewWindowInSession { session_id: String },
-    RenameSession { session_id: String, label: String },
-    DestroySession { session_id: String, label: String },
+    NewWindowInSession {
+        host_id: String,
+        session_id: String,
+    },
+    RenameSession {
+        host_id: String,
+        session_id: String,
+        label: String,
+    },
+    DestroySession {
+        host_id: String,
+        session_id: String,
+        label: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,8 +107,9 @@ pub struct ContextMenuItem {
 pub enum UiMode {
     Terminal,
     Prefix,
-    /// Persistent sidebar navigation mode (`prefix+w`).
+    /// Persistent sidebar navigation mode (`prefix+w`) across all hosts and sessions.
     Navigate {
+        selected_host_id: Option<String>,
         selected_session_id: Option<String>,
     },
     /// Keyboard split-border resize mode (`prefix+r`).
@@ -134,12 +158,15 @@ pub enum UiMode {
     },
     /// Interactive `rex.ui` server prompt dialog (`input` or `pick`, API >= 17).
     RexPrompt {
+        host_id: String,
         call_id: String,
         input: String,
         cursor: usize,
         filter: String,
         selected_idx: usize,
         selected_ids: Vec<String>,
+        /// True while awaiting server reply acceptance so rejections preserve user input.
+        pending: bool,
     },
 }
 
@@ -199,14 +226,79 @@ pub fn filtered_rex_prompt_items<'a>(
         .collect()
 }
 
-/// Resolve the highlighted session index in Navigate mode from a stable `selected_session_id`.
-pub fn resolve_navigate_selection(snap: &HostSnapshot, selected_session_id: Option<&str>) -> usize {
-    if snap.sessions.is_empty() {
+/// One selectable row in Navigate mode (`prefix+w`), supporting both multi-host headers and
+/// sessions across every connected host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NavigateRow {
+    HostHeader {
+        host_id: String,
+    },
+    Session {
+        host_id: String,
+        session_id: String,
+        label: String,
+        active: bool,
+    },
+}
+
+/// Build the flat list of visible sidebar rows for Navigate mode (`prefix+w`).
+pub fn navigate_rows(snap: &HostSnapshot) -> Vec<NavigateRow> {
+    let mut rows = Vec::new();
+    if snap.host_groups.len() > 1 {
+        for g in &snap.host_groups {
+            rows.push(NavigateRow::HostHeader {
+                host_id: g.host_id.clone(),
+            });
+            if !g.collapsed {
+                for s in &g.sessions {
+                    rows.push(NavigateRow::Session {
+                        host_id: g.host_id.clone(),
+                        session_id: s.session_id.clone(),
+                        label: s.label.clone(),
+                        active: s.active,
+                    });
+                }
+            }
+        }
+    } else {
+        for s in &snap.sessions {
+            rows.push(NavigateRow::Session {
+                host_id: snap.host_id.clone(),
+                session_id: s.session_id.clone(),
+                label: s.label.clone(),
+                active: s.active,
+            });
+        }
+    }
+    rows
+}
+
+/// Resolve the highlighted row index in `navigate_rows(snap)` from `(selected_host_id, selected_session_id)`.
+pub fn resolve_navigate_index(
+    rows: &[NavigateRow],
+    selected_host_id: Option<&str>,
+    selected_session_id: Option<&str>,
+) -> usize {
+    if rows.is_empty() {
         return 0;
     }
-    selected_session_id
-        .and_then(|sid| snap.sessions.iter().position(|s| s.session_id == sid))
-        .or_else(|| snap.sessions.iter().position(|s| s.active))
+    if let (Some(hid), Some(sid)) = (selected_host_id, selected_session_id)
+        && let Some(pos) = rows.iter().position(|r| {
+            matches!(r, NavigateRow::Session { host_id, session_id, .. } if host_id == hid && session_id == sid)
+        })
+    {
+        return pos;
+    }
+    if let Some(hid) = selected_host_id
+        && selected_session_id.is_none()
+        && let Some(pos) = rows
+            .iter()
+            .position(|r| matches!(r, NavigateRow::HostHeader { host_id } if host_id == hid))
+    {
+        return pos;
+    }
+    rows.iter()
+        .position(|r| matches!(r, NavigateRow::Session { active: true, .. }))
         .unwrap_or(0)
 }
 
@@ -271,8 +363,15 @@ pub enum InputAction {
     JumpNextAttention,
     /// Trigger lazy full hydration across all hosts when Goto picker opens.
     HydrateAllForGoto,
-    /// Execute a host control/layout command.
+    /// Execute a host control/layout command on the active host.
     Host(HostCommand),
+    /// Execute a host control/layout command on a specific host (e.g. foreign session menu, remote prompt).
+    HostTo {
+        host_id: String,
+        cmd: HostCommand,
+    },
+    /// Return to the primary host when Esc is pressed on an offline/unpaired remote host.
+    ReturnToPrimaryHost,
     /// Execute multiple actions in order (e.g. yank + clear selection + return to live bottom).
     Batch(Vec<InputAction>),
     /// Move focus to nearest tiled pane in direction (resolved via ComputedLayout).
@@ -411,15 +510,71 @@ impl InputRouter {
         None
     }
 
+    /// Return cleanup commands if currently in Copy mode (e.g., before a right-click replaces Copy
+    /// mode with a context menu).
+    pub fn copy_exit_actions(&self) -> Vec<InputAction> {
+        let UiMode::Copy { block_id, .. } = &self.mode else {
+            return Vec::new();
+        };
+        let bid = block_id.clone();
+        vec![
+            InputAction::Host(HostCommand::ClearSelection {
+                block_id: bid.clone(),
+            }),
+            InputAction::Host(HostCommand::SearchSet {
+                block_id: bid.clone(),
+                needle: None,
+                backward: false,
+            }),
+            InputAction::Host(HostCommand::ScrollBlock {
+                block_id: bid,
+                action: ScrollAction::Bottom,
+            }),
+        ]
+    }
+
+    /// Move Copy mode's cursor onto the latest `ghostty_vt::search::Search` match viewport cell
+    /// so `y` immediately after `/` / `?` / `n` / `N` operates on the matched line (H8).
+    pub fn sync_copy_search_cursor(&mut self, snap: &HostSnapshot) -> bool {
+        let UiMode::Copy {
+            block_id,
+            cursor_x,
+            cursor_y,
+            ..
+        } = &mut self.mode
+        else {
+            return false;
+        };
+        if let Some(frame) = snap.frames.get(block_id)
+            && let Some((sx, sy)) = frame.search_cursor
+            && (*cursor_x != sx || *cursor_y != sy)
+        {
+            *cursor_x = sx.min(frame.cols.saturating_sub(1));
+            *cursor_y = sy.min(frame.rows.saturating_sub(1));
+            return true;
+        }
+        false
+    }
+
     /// Synchronize `UiMode::RexPrompt` with `snap.active_prompt`: opens automatically when a new
-    /// `rex.ui` prompt arrives and dismisses automatically when the server ends it (answered on
-    /// another device, timed out, or cancelled). Returns `true` if `self.mode` changed.
+    /// `rex.ui` prompt arrives while in Terminal/Prefix mode (deferred during Copy or other modals
+    /// so live selections/inputs are never clobbered), clears `pending` on rejection, and dismisses
+    /// automatically when the server ends the prompt. Returns `true` if `self.mode` changed.
     pub fn sync_rex_prompt(&mut self, snap: &HostSnapshot) -> bool {
-        match (&self.mode, snap.active_prompt.as_ref()) {
-            (UiMode::RexPrompt { call_id, .. }, Some(prompt)) if call_id == &prompt.call_id => {
+        match (&mut self.mode, snap.active_prompt.as_ref()) {
+            (
+                UiMode::RexPrompt {
+                    call_id, pending, ..
+                },
+                Some(prompt),
+            ) if call_id == &prompt.call_id => {
+                if *pending && prompt.rejection.is_some() {
+                    *pending = false;
+                    return true;
+                }
                 false
             }
-            (_, Some(prompt)) => {
+            (UiMode::Terminal | UiMode::Prefix, Some(prompt)) => {
                 let init_input = prompt.value.clone().unwrap_or_default();
                 let cursor = init_input.len();
                 let selected_ids = match &prompt.kind {
@@ -435,12 +590,18 @@ impl InputRouter {
                     _ => Vec::new(),
                 };
                 self.mode = UiMode::RexPrompt {
+                    host_id: if prompt.host_id.is_empty() {
+                        snap.host_id.clone()
+                    } else {
+                        prompt.host_id.clone()
+                    },
                     call_id: prompt.call_id.clone(),
                     input: init_input,
                     cursor,
                     filter: String::new(),
                     selected_idx: 0,
                     selected_ids,
+                    pending: false,
                 };
                 true
             }
@@ -512,20 +673,15 @@ impl InputRouter {
         snap: &HostSnapshot,
     ) -> InputAction {
         match action {
-            ContextMenuAction::SplitRight { block_id } => {
-                // Ensure focused block is the clicked pane before split if needed; for active pane
-                // this is direct, otherwise Rex splits the active block.
-                if snap.target.as_ref().map(|t| t.block_id.as_str()) != Some(block_id.as_str()) {
-                    let _ = block_id;
-                }
-                InputAction::Host(HostCommand::Split {
-                    direction: SplitDirection::Horizontal,
-                    side: Side::After,
-                })
-            }
-            ContextMenuAction::SplitDown { .. } => InputAction::Host(HostCommand::Split {
+            ContextMenuAction::SplitRight { block_id } => InputAction::Host(HostCommand::Split {
+                direction: SplitDirection::Horizontal,
+                side: Side::After,
+                anchor_block_id: Some(block_id),
+            }),
+            ContextMenuAction::SplitDown { block_id } => InputAction::Host(HostCommand::Split {
                 direction: SplitDirection::Vertical,
                 side: Side::After,
+                anchor_block_id: Some(block_id),
             }),
             ContextMenuAction::ToggleZoom { block_id } => {
                 InputAction::Host(HostCommand::ToggleZoom {
@@ -584,22 +740,35 @@ impl InputRouter {
             ContextMenuAction::CloseWindow { window_id, label } => {
                 self.request_close_window(window_id, &label, snap)
             }
-            ContextMenuAction::NewWindowInSession { session_id } => {
-                InputAction::Host(HostCommand::NewWindowInSession { session_id })
-            }
-            ContextMenuAction::RenameSession { session_id, label } => {
+            ContextMenuAction::NewWindowInSession {
+                host_id,
+                session_id,
+            } => InputAction::HostTo {
+                host_id,
+                cmd: HostCommand::NewWindowInSession { session_id },
+            },
+            ContextMenuAction::RenameSession {
+                host_id,
+                session_id,
+                label,
+            } => {
                 let cur = sanitize_label(&label, 128);
                 let len = cur.len();
                 self.mode = UiMode::Prompt {
-                    kind: PromptKind::RenameSession { session_id },
+                    kind: PromptKind::RenameSession {
+                        host_id,
+                        session_id,
+                    },
                     input: cur,
                     cursor: len,
                 };
                 InputAction::ModeChanged
             }
-            ContextMenuAction::DestroySession { session_id, label } => {
-                self.request_destroy_session(session_id, &label)
-            }
+            ContextMenuAction::DestroySession {
+                host_id,
+                session_id,
+                label,
+            } => self.request_destroy_session(host_id, session_id, &label),
         }
     }
 
@@ -640,13 +809,24 @@ impl InputRouter {
         InputAction::ModeChanged
     }
 
-    fn request_destroy_session(&mut self, session_id: String, label: &str) -> InputAction {
+    fn request_destroy_session(
+        &mut self,
+        host_id: String,
+        session_id: String,
+        label: &str,
+    ) -> InputAction {
         if self.close_confirm == "never" {
-            return InputAction::Host(HostCommand::DestroySession { session_id });
+            return InputAction::HostTo {
+                host_id,
+                cmd: HostCommand::DestroySession { session_id },
+            };
         }
         let clean = sanitize_label(label, 48);
         self.mode = UiMode::Confirm {
-            action: ConfirmAction::DestroySession { session_id },
+            action: ConfirmAction::DestroySession {
+                host_id,
+                session_id,
+            },
             message: format!(
                 "Destroy session `{clean}` and all its tabs? (y/Enter to confirm, n/Esc to cancel)"
             ),
@@ -771,9 +951,11 @@ impl InputRouter {
         }
 
         if in_no_server && !self.mode.is_overlay() {
+            let on_remote = snap.host_groups.len() > 1 && snap.host_id != "local";
             match event.code {
                 KeyCode::Char('r') | KeyCode::Char('R') => return InputAction::Retry,
-                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc => {
+                KeyCode::Esc if on_remote => return InputAction::ReturnToPrimaryHost,
+                KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc if !on_remote => {
                     return InputAction::Detach;
                 }
                 _ => {}
@@ -808,9 +990,12 @@ impl InputRouter {
             self.mode = UiMode::Prefix;
             return InputAction::ModeChanged;
         }
-        if event.kind == KeyEventKind::Press
-            && let Some(action) = self.match_direct_chord(&event)
-        {
+        if let Some(action) = self.match_direct_chord(&event) {
+            // Consume Repeat events for matched direct chords so held chords never leak
+            // unmatched `action:"repeat"` keystrokes into the active pane.
+            if event.kind == KeyEventKind::Repeat {
+                return InputAction::None;
+            }
             return match action {
                 DirectAction::FocusLeft => InputAction::FocusDirection(NavDirection::Left),
                 DirectAction::FocusDown => InputAction::FocusDirection(NavDirection::Down),
@@ -896,10 +1081,12 @@ impl InputRouter {
             KeyCode::Char('v') if no_ctrl_alt => InputAction::Host(HostCommand::Split {
                 direction: SplitDirection::Horizontal,
                 side: Side::After,
+                anchor_block_id: None,
             }),
             KeyCode::Char('-') if no_ctrl_alt => InputAction::Host(HostCommand::Split {
                 direction: SplitDirection::Vertical,
                 side: Side::After,
+                anchor_block_id: None,
             }),
             KeyCode::Char('h') | KeyCode::Left if no_ctrl_alt => {
                 InputAction::FocusDirection(NavDirection::Left)
@@ -1024,7 +1211,10 @@ impl InputRouter {
                     );
                     let len = cur.len();
                     self.mode = UiMode::Prompt {
-                        kind: PromptKind::RenameSession { session_id: sid },
+                        kind: PromptKind::RenameSession {
+                            host_id: snap.host_id.clone(),
+                            session_id: sid,
+                        },
                         input: cur,
                         cursor: len,
                     };
@@ -1033,20 +1223,11 @@ impl InputRouter {
             }
             KeyCode::Char('D') if no_ctrl_alt => {
                 if let Some(active) = snap.sessions.iter().find(|s| s.active) {
-                    if self.close_confirm == "never" {
-                        return InputAction::Host(HostCommand::DestroySession {
-                            session_id: active.session_id.clone(),
-                        });
-                    }
-                    let clean = sanitize_label(&active.label, 48);
-                    self.mode = UiMode::Confirm {
-                        action: ConfirmAction::DestroySession {
-                            session_id: active.session_id.clone(),
-                        },
-                        message: format!(
-                            "Destroy session `{clean}` and all its tabs? (y/Enter to confirm, n/Esc to cancel)"
-                        ),
-                    };
+                    return self.request_destroy_session(
+                        snap.host_id.clone(),
+                        active.session_id.clone(),
+                        &active.label,
+                    );
                 }
                 InputAction::ModeChanged
             }
@@ -1072,6 +1253,7 @@ impl InputRouter {
                     .or_else(|| snap.sessions.first())
                     .map(|s| s.session_id.clone());
                 self.mode = UiMode::Navigate {
+                    selected_host_id: Some(snap.host_id.clone()),
                     selected_session_id: active_sid,
                 };
                 InputAction::ModeChanged
@@ -1104,14 +1286,20 @@ impl InputRouter {
 
     fn handle_navigate_key(&mut self, event: KeyEvent, snap: &HostSnapshot) -> InputAction {
         let UiMode::Navigate {
+            selected_host_id,
             selected_session_id,
         } = &mut self.mode
         else {
             return InputAction::None;
         };
 
-        let count = snap.sessions.len();
-        let cur_idx = resolve_navigate_selection(snap, selected_session_id.as_deref());
+        let rows = navigate_rows(snap);
+        let count = rows.len();
+        let cur_idx = resolve_navigate_index(
+            &rows,
+            selected_host_id.as_deref(),
+            selected_session_id.as_deref(),
+        );
         let no_ctrl_alt = !event
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -1124,30 +1312,77 @@ impl InputRouter {
             KeyCode::Char('j') | KeyCode::Down if no_ctrl_alt => {
                 if count > 0 {
                     let next = (cur_idx + 1).min(count - 1);
-                    *selected_session_id = Some(snap.sessions[next].session_id.clone());
+                    match &rows[next] {
+                        NavigateRow::HostHeader { host_id } => {
+                            *selected_host_id = Some(host_id.clone());
+                            *selected_session_id = None;
+                        }
+                        NavigateRow::Session {
+                            host_id,
+                            session_id,
+                            ..
+                        } => {
+                            *selected_host_id = Some(host_id.clone());
+                            *selected_session_id = Some(session_id.clone());
+                        }
+                    }
                 }
                 InputAction::ModeChanged
             }
             KeyCode::Char('k') | KeyCode::Up if no_ctrl_alt => {
                 if count > 0 {
                     let next = cur_idx.saturating_sub(1);
-                    *selected_session_id = Some(snap.sessions[next].session_id.clone());
+                    match &rows[next] {
+                        NavigateRow::HostHeader { host_id } => {
+                            *selected_host_id = Some(host_id.clone());
+                            *selected_session_id = None;
+                        }
+                        NavigateRow::Session {
+                            host_id,
+                            session_id,
+                            ..
+                        } => {
+                            *selected_host_id = Some(host_id.clone());
+                            *selected_session_id = Some(session_id.clone());
+                        }
+                    }
                 }
                 InputAction::ModeChanged
             }
             KeyCode::Tab if no_ctrl_alt => {
-                if snap.host_groups.len() > 1 {
-                    InputAction::ToggleHostCollapse(snap.host_id.clone())
+                if snap.host_groups.len() > 1
+                    && let Some(row) = rows.get(cur_idx)
+                {
+                    let hid = match row {
+                        NavigateRow::HostHeader { host_id }
+                        | NavigateRow::Session { host_id, .. } => host_id.clone(),
+                    };
+                    InputAction::ToggleHostCollapse(hid)
                 } else {
                     InputAction::None
                 }
             }
             KeyCode::Enter => {
-                let chosen = snap.sessions.get(cur_idx).map(|s| s.session_id.clone());
-                self.mode = UiMode::Terminal;
+                let chosen = rows.get(cur_idx).cloned();
                 match chosen {
-                    Some(sid) => InputAction::Host(HostCommand::SelectSession(sid)),
-                    None => InputAction::ModeChanged,
+                    Some(NavigateRow::HostHeader { host_id }) => {
+                        InputAction::ToggleHostCollapse(host_id)
+                    }
+                    Some(NavigateRow::Session {
+                        host_id,
+                        session_id,
+                        ..
+                    }) => {
+                        self.mode = UiMode::Terminal;
+                        InputAction::SelectHostSession {
+                            host_id,
+                            session_id,
+                        }
+                    }
+                    None => {
+                        self.mode = UiMode::Terminal;
+                        InputAction::ModeChanged
+                    }
                 }
             }
             KeyCode::Char('N') if no_ctrl_alt => {
@@ -1159,17 +1394,24 @@ impl InputRouter {
                 InputAction::ModeChanged
             }
             KeyCode::Char('R') if no_ctrl_alt => {
-                if let Some(s) = snap.sessions.get(cur_idx) {
-                    let raw = if s.active {
+                if let Some(NavigateRow::Session {
+                    host_id,
+                    session_id,
+                    label,
+                    active,
+                }) = rows.get(cur_idx).cloned()
+                {
+                    let raw = if active && host_id == snap.host_id {
                         snap.active_session_raw_label.as_deref().unwrap_or("")
                     } else {
-                        &s.label
+                        &label
                     };
                     let cur = sanitize_label(raw, 128);
                     let len = cur.len();
                     self.mode = UiMode::Prompt {
                         kind: PromptKind::RenameSession {
-                            session_id: s.session_id.clone(),
+                            host_id,
+                            session_id,
                         },
                         input: cur,
                         cursor: len,
@@ -1178,10 +1420,14 @@ impl InputRouter {
                 InputAction::ModeChanged
             }
             KeyCode::Char('D') if no_ctrl_alt => {
-                if let Some(s) = snap.sessions.get(cur_idx) {
-                    let sid = s.session_id.clone();
-                    let label = s.label.clone();
-                    self.request_destroy_session(sid, &label)
+                if let Some(NavigateRow::Session {
+                    host_id,
+                    session_id,
+                    label,
+                    ..
+                }) = rows.get(cur_idx).cloned()
+                {
+                    self.request_destroy_session(host_id, session_id, &label)
                 } else {
                     InputAction::ModeChanged
                 }
@@ -1207,6 +1453,10 @@ impl InputRouter {
             KeyCode::Char('j') | KeyCode::Char('J') | KeyCode::Down => NavDirection::Down,
             _ => return InputAction::None,
         };
+        // Never mutate the hidden split tree while a tiled or floating pane is zoomed.
+        if snap.zoomed_block_id.is_some() || snap.floating_zoomed_block_id.is_some() {
+            return InputAction::None;
+        }
         let (Some(root), Some(target)) = (snap.layout_root.as_ref(), snap.target.as_ref()) else {
             return InputAction::None;
         };
@@ -1317,6 +1567,7 @@ impl InputRouter {
         let mut actions: Vec<InputAction> = Vec::new();
         let mut exit_copy = false;
         let mut selection_dirty = false;
+        let mut selection_started = false;
 
         match event.code {
             KeyCode::Esc | KeyCode::Char('q') => {
@@ -1458,16 +1709,20 @@ impl InputRouter {
                 selection_dirty = true;
             }
             KeyCode::Char('[') if !ctrl => {
+                *cursor_y = 0;
                 actions.push(InputAction::Host(HostCommand::ScrollBlock {
                     block_id: bid.clone(),
                     action: ScrollAction::Prompt(-1),
                 }));
+                selection_dirty = true;
             }
             KeyCode::Char(']') if !ctrl => {
+                *cursor_y = 0;
                 actions.push(InputAction::Host(HostCommand::ScrollBlock {
                     block_id: bid.clone(),
                     action: ScrollAction::Prompt(1),
                 }));
+                selection_dirty = true;
             }
             KeyCode::Char('v') if ctrl => {
                 if *visual == Some(CopyVisual::Block) {
@@ -1477,8 +1732,10 @@ impl InputRouter {
                         block_id: bid.clone(),
                     }));
                 } else {
+                    let was_none = visual.is_none();
                     *visual = Some(CopyVisual::Block);
                     anchor.get_or_insert((*cursor_x, *cursor_y));
+                    selection_started = was_none;
                     selection_dirty = true;
                 }
             }
@@ -1490,8 +1747,10 @@ impl InputRouter {
                         block_id: bid.clone(),
                     }));
                 } else {
+                    let was_none = visual.is_none();
                     *visual = Some(CopyVisual::Char);
                     anchor.get_or_insert((*cursor_x, *cursor_y));
+                    selection_started = was_none;
                     selection_dirty = true;
                 }
             }
@@ -1503,8 +1762,10 @@ impl InputRouter {
                         block_id: bid.clone(),
                     }));
                 } else {
+                    let was_none = visual.is_none();
                     *visual = Some(CopyVisual::Line);
                     anchor.get_or_insert((*cursor_x, *cursor_y));
+                    selection_started = was_none;
                     selection_dirty = true;
                 }
             }
@@ -1562,6 +1823,15 @@ impl InputRouter {
                 actions.push(InputAction::Host(HostCommand::ClearSelection {
                     block_id: bid.clone(),
                 }));
+                actions.push(InputAction::Host(HostCommand::SearchSet {
+                    block_id: bid.clone(),
+                    needle: None,
+                    backward: false,
+                }));
+                actions.push(InputAction::Host(HostCommand::ScrollBlock {
+                    block_id: bid.clone(),
+                    action: ScrollAction::Bottom,
+                }));
                 exit_copy = true;
             }
             KeyCode::Char('A') if !ctrl => {
@@ -1572,6 +1842,15 @@ impl InputRouter {
                 actions.push(InputAction::Host(HostCommand::ClearSelection {
                     block_id: bid.clone(),
                 }));
+                actions.push(InputAction::Host(HostCommand::SearchSet {
+                    block_id: bid.clone(),
+                    needle: None,
+                    backward: false,
+                }));
+                actions.push(InputAction::Host(HostCommand::ScrollBlock {
+                    block_id: bid.clone(),
+                    action: ScrollAction::Bottom,
+                }));
                 exit_copy = true;
             }
             _ => return InputAction::None,
@@ -1579,23 +1858,25 @@ impl InputRouter {
 
         if selection_dirty
             && !exit_copy
-            && let (Some(vis), Some((ax, ay))) = (*visual, *anchor)
+            && let Some(vis) = *visual
         {
-            let (start, end, rect) = match vis {
-                CopyVisual::Char => ((ax, ay), (*cursor_x, *cursor_y), false),
-                CopyVisual::Block => ((ax, ay), (*cursor_x, *cursor_y), true),
-                CopyVisual::Line => {
-                    let top = ay.min(*cursor_y);
-                    let bot = ay.max(*cursor_y);
-                    ((0, top), (max_x, bot), false)
-                }
-            };
-            actions.push(InputAction::Host(HostCommand::SetSelection {
-                block_id: bid,
-                start,
-                end,
-                rectangular: rect,
-            }));
+            let linewise = vis == CopyVisual::Line;
+            let rectangular = vis == CopyVisual::Block;
+            if selection_started {
+                actions.push(InputAction::Host(HostCommand::StartSelection {
+                    block_id: bid,
+                    start: (*cursor_x, *cursor_y),
+                    linewise,
+                    rectangular,
+                }));
+            } else {
+                actions.push(InputAction::Host(HostCommand::UpdateSelection {
+                    block_id: bid,
+                    end: (*cursor_x, *cursor_y),
+                    linewise,
+                    rectangular,
+                }));
+            }
         }
 
         if exit_copy {
@@ -1883,20 +2164,27 @@ impl InputRouter {
                 let kind = kind.clone();
                 let value = input.trim().to_owned();
                 self.mode = UiMode::Terminal;
-                let cmd = match kind {
-                    PromptKind::NewSession => HostCommand::CreateSession {
+                return match kind {
+                    PromptKind::NewSession => InputAction::Host(HostCommand::CreateSession {
                         label: (!value.is_empty()).then_some(value),
-                    },
-                    PromptKind::RenameSession { session_id } => HostCommand::RenameSession {
+                    }),
+                    PromptKind::RenameSession {
+                        host_id,
                         session_id,
-                        label: value,
+                    } => InputAction::HostTo {
+                        host_id,
+                        cmd: HostCommand::RenameSession {
+                            session_id,
+                            label: value,
+                        },
                     },
-                    PromptKind::RenameWindow { window_id } => HostCommand::RenameWindow {
-                        window_id: Some(window_id),
-                        label: value,
-                    },
+                    PromptKind::RenameWindow { window_id } => {
+                        InputAction::Host(HostCommand::RenameWindow {
+                            window_id: Some(window_id),
+                            label: value,
+                        })
+                    }
                 };
-                return InputAction::Host(cmd);
             }
             KeyCode::Left => *cursor = prev_grapheme_boundary(input, *cursor),
             KeyCode::Right => *cursor = next_grapheme_boundary(input, *cursor),
@@ -1963,18 +2251,25 @@ impl InputRouter {
         match event.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 self.mode = UiMode::Terminal;
-                let cmd = match action {
-                    ConfirmAction::CloseBlock { block_id } => HostCommand::CloseBlock {
-                        block_id: Some(block_id),
-                    },
-                    ConfirmAction::CloseWindow { window_id } => HostCommand::CloseWindow {
-                        window_id: Some(window_id),
-                    },
-                    ConfirmAction::DestroySession { session_id } => {
-                        HostCommand::DestroySession { session_id }
+                match action {
+                    ConfirmAction::CloseBlock { block_id } => {
+                        InputAction::Host(HostCommand::CloseBlock {
+                            block_id: Some(block_id),
+                        })
                     }
-                };
-                InputAction::Host(cmd)
+                    ConfirmAction::CloseWindow { window_id } => {
+                        InputAction::Host(HostCommand::CloseWindow {
+                            window_id: Some(window_id),
+                        })
+                    }
+                    ConfirmAction::DestroySession {
+                        host_id,
+                        session_id,
+                    } => InputAction::HostTo {
+                        host_id,
+                        cmd: HostCommand::DestroySession { session_id },
+                    },
+                }
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 self.mode = UiMode::Terminal;
@@ -1990,26 +2285,35 @@ impl InputRouter {
             return InputAction::ModeChanged;
         };
         let UiMode::RexPrompt {
+            host_id,
             call_id,
             input,
             cursor,
             filter,
             selected_idx,
             selected_ids,
+            pending,
         } = &mut self.mode
         else {
             return InputAction::None;
         };
+        let hid = host_id.clone();
         let cid = call_id.clone();
         let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
         let alt = event.modifiers.contains(KeyModifiers::ALT);
 
         if event.code == KeyCode::Esc {
-            self.mode = UiMode::Terminal;
-            return InputAction::Host(HostCommand::ReplyPrompt {
-                call_id: cid,
-                answer: RexPromptAnswer::Cancelled,
-            });
+            *pending = true;
+            return InputAction::HostTo {
+                host_id: hid,
+                cmd: HostCommand::ReplyPrompt {
+                    call_id: cid,
+                    answer: RexPromptAnswer::Cancelled,
+                },
+            };
+        }
+        if *pending {
+            return InputAction::None;
         }
 
         match &prompt.kind {
@@ -2017,11 +2321,14 @@ impl InputRouter {
                 match event.code {
                     KeyCode::Enter => {
                         let val = input.clone();
-                        self.mode = UiMode::Terminal;
-                        return InputAction::Host(HostCommand::ReplyPrompt {
-                            call_id: cid,
-                            answer: RexPromptAnswer::Text(val),
-                        });
+                        *pending = true;
+                        return InputAction::HostTo {
+                            host_id: hid,
+                            cmd: HostCommand::ReplyPrompt {
+                                call_id: cid,
+                                answer: RexPromptAnswer::Text(val),
+                            },
+                        };
                     }
                     KeyCode::Left => *cursor = prev_grapheme_boundary(input, *cursor),
                     KeyCode::Right => *cursor = next_grapheme_boundary(input, *cursor),
@@ -2081,25 +2388,34 @@ impl InputRouter {
                                 .filter(|i| selected_ids.contains(&i.id))
                                 .map(|i| i.id.clone())
                                 .collect();
-                            self.mode = UiMode::Terminal;
-                            return InputAction::Host(HostCommand::ReplyPrompt {
-                                call_id: cid,
-                                answer: RexPromptAnswer::Ids(ordered),
-                            });
+                            *pending = true;
+                            return InputAction::HostTo {
+                                host_id: hid,
+                                cmd: HostCommand::ReplyPrompt {
+                                    call_id: cid,
+                                    answer: RexPromptAnswer::Ids(ordered),
+                                },
+                            };
                         } else if let Some((_, chosen)) = matches.get(*selected_idx) {
                             let id = chosen.id.clone();
-                            self.mode = UiMode::Terminal;
-                            return InputAction::Host(HostCommand::ReplyPrompt {
-                                call_id: cid,
-                                answer: RexPromptAnswer::Ids(vec![id]),
-                            });
+                            *pending = true;
+                            return InputAction::HostTo {
+                                host_id: hid,
+                                cmd: HostCommand::ReplyPrompt {
+                                    call_id: cid,
+                                    answer: RexPromptAnswer::Ids(vec![id]),
+                                },
+                            };
                         } else if *allow_other && !filter.trim().is_empty() {
                             let other = filter.trim().to_owned();
-                            self.mode = UiMode::Terminal;
-                            return InputAction::Host(HostCommand::ReplyPrompt {
-                                call_id: cid,
-                                answer: RexPromptAnswer::Text(other),
-                            });
+                            *pending = true;
+                            return InputAction::HostTo {
+                                host_id: hid,
+                                cmd: HostCommand::ReplyPrompt {
+                                    call_id: cid,
+                                    answer: RexPromptAnswer::Text(other),
+                                },
+                            };
                         }
                     }
                     KeyCode::Down => {
@@ -2128,8 +2444,11 @@ impl InputRouter {
                         *selected_idx = 0;
                     }
                     KeyCode::Char(c) if !ctrl && !alt => {
-                        filter.push(c);
-                        *selected_idx = 0;
+                        let clean = sanitize_label(&c.to_string(), 4);
+                        if !clean.is_empty() {
+                            filter.push_str(&clean);
+                            *selected_idx = 0;
+                        }
                     }
                     _ => {}
                 }
@@ -2780,8 +3099,14 @@ mod tests {
         assert!(matches!(router.mode(), UiMode::Navigate { .. }));
         router.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), false, &snap);
         match router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap) {
-            InputAction::Host(HostCommand::SelectSession(sid)) => assert_eq!(sid, "s2"),
-            other => panic!("expected SelectSession(s2), got {other:?}"),
+            InputAction::SelectHostSession {
+                host_id,
+                session_id,
+            } => {
+                assert_eq!(host_id, "local");
+                assert_eq!(session_id, "s2");
+            }
+            other => panic!("expected SelectHostSession(local, s2), got {other:?}"),
         }
         assert_eq!(*router.mode(), UiMode::Terminal);
     }
@@ -2844,5 +3169,128 @@ mod tests {
         }
         router.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), false, &snap);
         assert_eq!(*router.mode(), UiMode::Terminal);
+    }
+
+    #[test]
+    fn copy_mode_uses_tracked_selection_cleans_up_on_yank_and_defers_prompts() {
+        let mut snap = empty_snap();
+        snap.target = Some(crate::rex::state::ActiveTarget {
+            session_id: "s1".into(),
+            session_label: "work".into(),
+            window_id: "w1".into(),
+            window_label: "main".into(),
+            block_id: "b1".into(),
+            block_label: "sh".into(),
+            creator_name: "com.superlogical.terminal".into(),
+            is_terminal: true,
+            owner: None,
+        });
+        let mut router =
+            InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), false);
+        router.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), false, &snap);
+        router.handle_key(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE), false, &snap);
+        assert!(matches!(router.mode(), UiMode::Copy { .. }));
+
+        // Prompt arriving during Copy mode must be deferred so live selection isn't clobbered.
+        snap.active_prompt = Some(crate::rex::prompt::RexPrompt {
+            host_id: "studio".into(),
+            call_id: "c1".into(),
+            action: None,
+            title: "Branch".into(),
+            placeholder: None,
+            value: Some("feat".into()),
+            confirm: None,
+            kind: RexPromptKind::Input,
+            timeout_ms: 10_000,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(10),
+            rejection: None,
+        });
+        assert!(!router.sync_rex_prompt(&snap));
+        assert!(matches!(router.mode(), UiMode::Copy { .. }));
+
+        // `v` starts a tracked selection; `l` extends it via UpdateSelection.
+        assert!(matches!(
+            router.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), false, &snap),
+            InputAction::Host(HostCommand::StartSelection { .. })
+        ));
+        assert!(matches!(
+            router.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), false, &snap),
+            InputAction::Host(HostCommand::UpdateSelection { .. })
+        ));
+
+        // `Y` exits Copy mode with full cleanup batch (Yank + ClearSelection + SearchSet + ScrollBottom).
+        match router.handle_key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT), false, &snap) {
+            InputAction::Batch(acts) => assert_eq!(acts.len(), 4),
+            other => panic!("expected cleanup Batch on Y, got {other:?}"),
+        }
+        assert_eq!(*router.mode(), UiMode::Terminal);
+
+        // Once back in Terminal mode, deferred remote prompt opens and routes ReplyPrompt via HostTo.
+        assert!(router.sync_rex_prompt(&snap));
+        assert!(matches!(router.mode(), UiMode::RexPrompt { pending: false, .. }));
+        match router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap) {
+            InputAction::HostTo {
+                host_id,
+                cmd: HostCommand::ReplyPrompt { call_id, answer },
+            } => {
+                assert_eq!(host_id, "studio");
+                assert_eq!(call_id, "c1");
+                assert_eq!(answer, RexPromptAnswer::Text("feat".into()));
+            }
+            other => panic!("expected HostTo ReplyPrompt, got {other:?}"),
+        }
+        // Prompt stays open in `pending: true` until server confirms or rejects!
+        assert!(matches!(router.mode(), UiMode::RexPrompt { pending: true, .. }));
+    }
+
+    #[test]
+    fn direct_chord_consumes_repeat_and_foreign_session_menu_routes_host_to() {
+        let snap = empty_snap();
+        let chord = DirectChord::parse_optional("ctrl+alt+h").unwrap().unwrap();
+        let mut router = InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), true)
+            .with_direct_chords(vec![(DirectAction::FocusLeft, chord)]);
+
+        let press = KeyEvent::new_with_kind(
+            KeyCode::Char('h'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+            KeyEventKind::Press,
+        );
+        let repeat = KeyEvent::new_with_kind(
+            KeyCode::Char('h'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+            KeyEventKind::Repeat,
+        );
+        assert!(matches!(
+            router.handle_key(press, false, &snap),
+            InputAction::FocusDirection(NavDirection::Left)
+        ));
+        assert!(matches!(
+            router.handle_key(repeat, false, &snap),
+            InputAction::None
+        ));
+
+        router.open_context_menu(
+            "Session".into(),
+            0,
+            0,
+            vec![ContextMenuItem {
+                label: "Destroy".into(),
+                action: ContextMenuAction::DestroySession {
+                    host_id: "studio".into(),
+                    session_id: "s9".into(),
+                    label: "remote".into(),
+                },
+            }],
+        );
+        match router.execute_context_menu_index(0, &snap) {
+            InputAction::HostTo {
+                host_id,
+                cmd: HostCommand::DestroySession { session_id },
+            } => {
+                assert_eq!(host_id, "studio");
+                assert_eq!(session_id, "s9");
+            }
+            other => panic!("expected HostTo DestroySession, got {other:?}"),
+        }
     }
 }

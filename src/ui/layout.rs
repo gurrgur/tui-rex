@@ -701,17 +701,27 @@ fn find_resize_border_rec(
             && let (Some(before), Some(after)) = (split.before.as_deref(), split.after.as_deref())
             && let (Some(before_id), Some(after_id)) = (last_block_id(before), first_block_id(after))
         {
-            let next_ratio = (split.ratio + delta).clamp(0.05, 0.95);
-            *deepest = Some(ResizeStepTarget {
-                direction: if is_vertical {
-                    SplitDirection::Vertical
-                } else {
-                    SplitDirection::Horizontal
-                },
-                before_block_id: before_id,
-                after_block_id: after_id,
-                next_ratio,
-            });
+            let next_ratio = (((split.ratio + delta).clamp(0.05, 0.95)) * 10_000.0).round()
+                / 10_000.0;
+            // Reject steps that would move backwards (e.g. ratio 0.98 + 0.05 clamped to 0.95) or
+            // emit repeated no-op RPCs at the clamp limit.
+            let moved_intended = if delta > 0.0 {
+                next_ratio > split.ratio + 1e-6
+            } else {
+                next_ratio < split.ratio - 1e-6
+            };
+            if moved_intended {
+                *deepest = Some(ResizeStepTarget {
+                    direction: if is_vertical {
+                        SplitDirection::Vertical
+                    } else {
+                        SplitDirection::Horizontal
+                    },
+                    before_block_id: before_id,
+                    after_block_id: after_id,
+                    next_ratio,
+                });
+            }
         }
     }
     true
@@ -949,6 +959,7 @@ mod tests {
             selection_rows: Vec::new(),
             search_total: 0,
             search_index: None,
+            search_cursor: None,
         };
         let rect = Rect::new(10, 5, 8, 4); // Larger than 4x2 server frame.
         // Wide tail at col 12 -> snaps to head x=1.

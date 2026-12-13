@@ -63,6 +63,7 @@ async fn run_roundtrip(endpoint: &str, session_id: &str) -> Result<(), String> {
         endpoint: endpoint.to_owned(),
         autostart: false,
         discover_hosts: false,
+        passive: false,
         preferred_session: Some(session_id.to_owned()),
         preferred_window: None,
         prefix_spec: "ctrl+b".to_owned(),
@@ -202,6 +203,7 @@ async fn run_m2_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         endpoint: endpoint.to_owned(),
         autostart: false,
         discover_hosts: false,
+        passive: false,
         preferred_session: Some(session_id.to_owned()),
         preferred_window: None,
         prefix_spec: "ctrl+b".to_owned(),
@@ -229,6 +231,7 @@ async fn run_m2_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
     host.send(HostCommand::Split {
         direction: SplitDirection::Horizontal,
         side: Side::After,
+        anchor_block_id: None,
     });
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
@@ -394,6 +397,7 @@ async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         endpoint: endpoint.to_owned(),
         autostart: false,
         discover_hosts: false,
+        passive: false,
         preferred_session: Some(session_id.to_owned()),
         preferred_window: None,
         prefix_spec: "ctrl+b".to_owned(),
@@ -557,7 +561,8 @@ async fn run_m4_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         host_label: "local".to_owned(),
         endpoint: endpoint.to_owned(),
         autostart: false,
-        discover_hosts: true,
+        discover_hosts: false,
+        passive: false,
         preferred_session: Some(session_id.to_owned()),
         preferred_window: None,
         prefix_spec: "ctrl+b".to_owned(),
@@ -631,6 +636,7 @@ async fn run_m4_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
     host.send(HostCommand::Split {
         direction: SplitDirection::Horizontal,
         side: Side::After,
+        anchor_block_id: None,
     });
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
@@ -638,6 +644,10 @@ async fn run_m4_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
             break;
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    if host.latest().panes.len() != 2 {
+        host.shutdown();
+        return Err("expected 2 panes after Split in M4 test".into());
     }
     let b2 = host
         .latest()

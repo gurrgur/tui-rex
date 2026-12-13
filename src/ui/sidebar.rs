@@ -29,12 +29,13 @@ pub fn state_badge(state: ProgramState, unseen_bell: bool) -> (&'static str, Col
 
 /// Draw the collapsible left workspace sidebar and vertical border, showing per-session rolled-up
 /// agent status badges and attention counts, and populating `layout.sidebar_rows`.
+/// `navigate_selected` is `Some((host_id, session_id_or_none_for_host_header))` in Navigate mode.
 pub fn draw_sidebar(
     f: &mut RatatuiFrame<'_>,
     snap: &HostSnapshot,
     layout: &mut ComputedLayout,
     prefix_label: &str,
-    navigate_selected: Option<&str>,
+    navigate_selected: Option<(&str, Option<&str>)>,
 ) {
     let Some(area) = layout.sidebar_rect else {
         return;
@@ -88,18 +89,34 @@ pub fn draw_sidebar(
                 ConnectionStatus::NeedsPairing(_) => " [pair]".into(),
                 ConnectionStatus::NoServer(_) => " [off]".into(),
             };
-            let hdr_color = match &group.status {
-                ConnectionStatus::NeedsPairing(_) => Color::Magenta,
-                ConnectionStatus::NoServer(_) => Color::Red,
-                _ if group.active => Color::Cyan,
-                _ => Color::Gray,
+            let is_nav_hdr = navigate_selected == Some((group.host_id.as_str(), None));
+            let hdr_style = if is_nav_hdr {
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                let hdr_color = match &group.status {
+                    ConnectionStatus::NeedsPairing(_) => Color::Magenta,
+                    ConnectionStatus::NoServer(_) => Color::Red,
+                    _ if group.active => Color::Cyan,
+                    _ => Color::Gray,
+                };
+                Style::default().fg(hdr_color).add_modifier(Modifier::BOLD)
             };
+            if is_nav_hdr {
+                for x in host_rect.x..host_rect.x + host_rect.width {
+                    if let Some(cell) = buf.cell_mut((x, row_y)) {
+                        cell.set_symbol(" ").set_style(hdr_style);
+                    }
+                }
+            }
             let hdr = format!(" {arrow} {}{status_tag}", group.label);
             buf.set_string(
                 area.x,
                 row_y,
                 sanitize_label(&hdr, usize::from(area.width)),
-                Style::default().fg(hdr_color).add_modifier(Modifier::BOLD),
+                hdr_style,
             );
             row_y += 1;
 
@@ -164,7 +181,7 @@ fn draw_session_row(
     row_y: u16,
     host_id: &str,
     s: &SessionItem,
-    navigate_selected: Option<&str>,
+    navigate_selected: Option<(&str, Option<&str>)>,
     layout: &mut ComputedLayout,
     indented: bool,
 ) {
@@ -176,7 +193,7 @@ fn draw_session_row(
     });
 
     let (glyph, glyph_color) = state_badge(s.state, s.unseen_bell);
-    let is_nav_sel = navigate_selected == Some(s.session_id.as_str());
+    let is_nav_sel = navigate_selected == Some((host_id, Some(s.session_id.as_str())));
     let row_bg = if is_nav_sel {
         Color::Yellow
     } else if s.active {
