@@ -246,6 +246,7 @@ Rex's `com.superlogical.terminal` natively tracks a **hierarchical tree of statu
   - `program_status_removed`: `{ ids: string[] }`.
   - `progress_report`: `{ state ∈ { set, indeterminate, pause, remove, error }, progress?: 0..=100 }`.
   - `process_changed`, `title_changed`, `desktop_notification`, `bell`.
+- **Coding harnesses:** interactive Pi 1.10.0 reports working, blocked, done, and error through OSC 7501. Run `pi` directly in a Rex pane; no extension is needed. If an intermediate terminal layer prevents capability detection but passes OSC through, try `PI_PROGRAM_STATUS=1 pi`. Other harnesses can report status through the same protocol; no rtui allowlist is required.
 - **Fallback for non-OSC-7501 programs**: surface foreground `process`, `bell`, and `desktop_notification` cues without scraping screen text.
 
 ### Tree Rollup and Per-Client Unseen `Done` Tracking

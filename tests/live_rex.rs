@@ -365,14 +365,14 @@ async fn run_m2_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
 
 /// Live Milestone 3 test: emits OSC 7501 `program_status` (`blocked: permission`) and OSC 9;4
 /// progress on local Rex, switches to another tab, verifies live rollup to `WindowTab`,
-/// `SessionItem`, and `goto_entries`, then verifies `JumpNextAttention` jumps back to it.
+/// `SessionItem`, and `goto_entries`, then verifies attention jump and a Pi working report.
 #[tokio::test]
 async fn live_rex_osc7501_activity_rollup_and_attention_jump() {
     let sock = default_socket_path();
     if !sock.exists() {
         return;
     }
-    let endpoint = default_local_endpoint();
+    let endpoint = format!("unix://{}", sock.display());
     let Ok(mut admin) = connect_control(&endpoint, "rtui-m3-admin", None).await else {
         return;
     };
@@ -436,15 +436,13 @@ async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
 
     // Emit OSC 7501 blocked(permission) + OSC 9;4 progress=70 in the current tab, then switch to
     // the OTHER tab so this tab sits in the background!
-    // Keep the command running with `sleep 5` so fish's next OSC 133 prompt doesn't immediately
-    // auto-clear the OSC 7501 report (`reason: "prompt"`). Use Paste + Enter (80+ chars would
-    // exceed single-burst MAX_IN_FLIGHT=64 keystrokes).
-    let cmd = "printf '\\033]7501;state=blocked:kind=permission:app=claude\\007\\033]9;4;1;70\\007'; sleep 5";
+    // Wait for input instead of returning to the shell prompt, which clears the OSC report.
+    let cmd = r#"sh -c 'printf "\033]7501;state=blocked:kind=permission:app=claude\007\033]9;4;1;70\007"; read -r gate; printf "\033]7501;state=working:app=pi\007"; read -r gate'"#;
     host.send(HostCommand::Paste(cmd.to_owned()));
     let enter =
         key_event_to_rex_payload(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false)
             .unwrap();
-    host.send(HostCommand::Key(enter));
+    host.send(HostCommand::Key(enter.clone()));
 
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut saw_blocked = false;
@@ -525,11 +523,27 @@ async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
-    host.shutdown();
     if !jumped {
+        host.shutdown();
         return Err("JumpNextAttention did not jump back to blocked pane".into());
     }
-    Ok(())
+
+    // Exercise Pi's native status protocol without running an agent or contacting a model.
+    host.send(HostCommand::Key(enter));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let snap = host.latest();
+        if snap.panes.get(&bg_block_id).is_some_and(|p| {
+            p.app_name.as_deref() == Some("pi") && p.state == ProgramState::Working
+        }) && snap.windows.iter().any(|w| w.active && w.state == ProgramState::Working)
+        {
+            host.shutdown();
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    host.shutdown();
+    Err("Pi working report did not reach the pane and tab".into())
 }
 
 /// Live Milestone 4 test: verifies `Yank(Screen)` produces clipboard output, `FloatBlock` moves

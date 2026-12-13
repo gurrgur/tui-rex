@@ -1012,6 +1012,28 @@ mod tests {
     }
 
     #[test]
+    fn native_pi_status_tracks_work_and_unseen_completion() {
+        let now = Instant::now();
+        let mut store = ActivityStore::new(60);
+        for (wire_state, state, visible) in [
+            ("working", ProgramState::Working, true),
+            ("done", ProgramState::Done, false),
+        ] {
+            store.apply_event(
+                "pi-pane",
+                BlockEvent::StatusChanged {
+                    id: String::new(),
+                    record: StatusRecord::parse(&json!({"state": wire_state, "app": "pi"}), true, now),
+                },
+                visible,
+            );
+            let summary = store.summary("pi-pane", now);
+            assert_eq!(summary.app_name.as_deref(), Some("pi"));
+            assert_eq!(summary.state, state);
+        }
+    }
+
+    #[test]
     fn resync_hydrate_preserves_unseen_done_badge() {
         let t0 = Instant::now();
         let mut store = ActivityStore::new(60);
