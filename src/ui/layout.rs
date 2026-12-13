@@ -1,0 +1,667 @@
+use crate::rex::terminal::{CellWidthKind, Frame};
+use ratatui::layout::Rect;
+use rexrs::api::{Direction as SplitDirection, session::ViewLayoutNode};
+
+pub const MIN_SIDEBAR_WIDTH: u16 = 14;
+pub const MAX_SIDEBAR_WIDTH: u16 = 50;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneHeaderMode {
+    Auto,
+    Always,
+    Hidden,
+}
+
+impl PaneHeaderMode {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "always" => Self::Always,
+            "hidden" => Self::Hidden,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChromeLayoutConfig {
+    pub sidebar_visible: bool,
+    pub sidebar_width: u16,
+    pub sidebar_auto_collapse_cols: u16,
+    pub pane_headers: PaneHeaderMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneSlot {
+    pub block_id: String,
+    pub outer_rect: Rect,
+    pub header_rect: Option<Rect>,
+    pub content_rect: Rect,
+    pub zoom_btn: Option<Rect>,
+    pub close_btn: Option<Rect>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DividerSlot {
+    pub direction: SplitDirection,
+    pub before_block_id: String,
+    pub after_block_id: String,
+    pub split_rect: Rect,
+    /// Column x (for Horizontal split) or row y (for Vertical split) of the 1-cell divider line.
+    pub line_pos: u16,
+    pub span_start: u16,
+    pub span_end: u16,
+    pub ratio: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabSlot {
+    pub window_id: String,
+    pub rect: Rect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidebarRowSlot {
+    pub session_id: String,
+    pub rect: Rect,
+}
+
+/// Complete, shared screen geometry consumed by BOTH rendering (`ui/`) and mouse hit-testing
+/// (`input/mouse.rs`), guaranteeing pixel/cell-exact agreement between visuals and clicks.
+#[derive(Clone, Debug, Default)]
+pub struct ComputedLayout {
+    pub total: Rect,
+    pub sidebar_rect: Option<Rect>,
+    pub sidebar_border_x: Option<u16>,
+    pub tab_bar_rect: Rect,
+    pub new_tab_btn: Option<Rect>,
+    pub viewport_rect: Rect,
+    pub status_bar_rect: Rect,
+    pub panes: Vec<PaneSlot>,
+    pub dividers: Vec<DividerSlot>,
+    pub tabs: Vec<TabSlot>,
+    pub sidebar_rows: Vec<SidebarRowSlot>,
+}
+
+impl ComputedLayout {
+    pub fn pane_for_block(&self, block_id: &str) -> Option<&PaneSlot> {
+        self.panes.iter().find(|p| p.block_id == block_id)
+    }
+
+    pub fn pane_at(&self, col: u16, row: u16) -> Option<&PaneSlot> {
+        self.panes
+            .iter()
+            .find(|p| rect_contains(p.outer_rect, col, row))
+    }
+
+    pub fn divider_at(&self, col: u16, row: u16) -> Option<&DividerSlot> {
+        self.dividers.iter().find(|d| match d.direction {
+            SplitDirection::Vertical => {
+                row == d.line_pos && col >= d.span_start && col < d.span_end
+            }
+            _ => col == d.line_pos && row >= d.span_start && row < d.span_end,
+        })
+    }
+}
+
+pub fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
+    r.width > 0
+        && r.height > 0
+        && col >= r.x
+        && col < r.x.saturating_add(r.width)
+        && row >= r.y
+        && row < r.y.saturating_add(r.height)
+}
+
+/// Compute top-level chrome + tiled pane layout + dividers from a Rex window's tiled layout tree.
+pub fn compute_layout(
+    total: Rect,
+    chrome: ChromeLayoutConfig,
+    root: Option<&ViewLayoutNode>,
+    zoomed_block_id: Option<&str>,
+    fallback_block_id: Option<&str>,
+) -> ComputedLayout {
+    let mut out = ComputedLayout {
+        total,
+        ..Default::default()
+    };
+    if total.width == 0 || total.height == 0 {
+        return out;
+    }
+
+    // Reserve 1-row bottom status bar when height >= 3.
+    let (main_area, status_bar_rect) = if total.height >= 3 {
+        (
+            Rect::new(total.x, total.y, total.width, total.height - 1),
+            Rect::new(total.x, total.y + total.height - 1, total.width, 1),
+        )
+    } else {
+        (total, Rect::default())
+    };
+    out.status_bar_rect = status_bar_rect;
+
+    // Optional collapsible left sidebar (auto-collapses below `sidebar_auto_collapse_cols`).
+    let show_sidebar = chrome.sidebar_visible
+        && main_area.width >= chrome.sidebar_auto_collapse_cols
+        && main_area.width >= MIN_SIDEBAR_WIDTH + 20;
+
+    let right_area = if show_sidebar {
+        let max_w = MAX_SIDEBAR_WIDTH.min(main_area.width.saturating_sub(20));
+        let sw = chrome.sidebar_width.clamp(MIN_SIDEBAR_WIDTH, max_w);
+        out.sidebar_rect = Some(Rect::new(main_area.x, main_area.y, sw, main_area.height));
+        let border_x = main_area.x + sw;
+        out.sidebar_border_x = Some(border_x);
+        Rect::new(
+            border_x + 1,
+            main_area.y,
+            main_area.width.saturating_sub(sw + 1),
+            main_area.height,
+        )
+    } else {
+        main_area
+    };
+
+    // Reserve 1-row top tab strip inside right_area when height >= 2.
+    if right_area.height >= 2 {
+        out.tab_bar_rect = Rect::new(right_area.x, right_area.y, right_area.width, 1);
+        out.viewport_rect = Rect::new(
+            right_area.x,
+            right_area.y + 1,
+            right_area.width,
+            right_area.height - 1,
+        );
+    } else {
+        out.viewport_rect = right_area;
+    }
+
+    if out.viewport_rect.width == 0 || out.viewport_rect.height == 0 {
+        return out;
+    }
+
+    // Server-backed zoom overrides the split tree to display only the zoomed block full-viewport.
+    if let Some(zoomed) = zoomed_block_id {
+        let show_header = should_show_header(chrome.pane_headers, 1, true);
+        out.panes.push(build_pane_slot(
+            zoomed.to_owned(),
+            out.viewport_rect,
+            show_header,
+        ));
+        return out;
+    }
+
+    let mut raw_panes: Vec<(String, Rect)> = Vec::new();
+    if let Some(tree) = root {
+        layout_node(tree, out.viewport_rect, &mut raw_panes, &mut out.dividers);
+    } else if let Some(bid) = fallback_block_id {
+        raw_panes.push((bid.to_owned(), out.viewport_rect));
+    }
+
+    let pane_count = raw_panes.len();
+    let show_header = should_show_header(chrome.pane_headers, pane_count, false);
+    for (block_id, rect) in raw_panes {
+        out.panes.push(build_pane_slot(block_id, rect, show_header));
+    }
+    out
+}
+
+fn should_show_header(mode: PaneHeaderMode, pane_count: usize, zoomed: bool) -> bool {
+    match mode {
+        PaneHeaderMode::Always => true,
+        PaneHeaderMode::Hidden => false,
+        PaneHeaderMode::Auto => pane_count > 1 || zoomed,
+    }
+}
+
+fn build_pane_slot(block_id: String, outer_rect: Rect, show_header: bool) -> PaneSlot {
+    if show_header && outer_rect.height >= 2 {
+        let header_rect = Rect::new(outer_rect.x, outer_rect.y, outer_rect.width, 1);
+        let content_rect = Rect::new(
+            outer_rect.x,
+            outer_rect.y + 1,
+            outer_rect.width,
+            outer_rect.height - 1,
+        );
+        // Right-aligned `[z] [x]` compact buttons when header is wide enough (>= 12 cols).
+        let (zoom_btn, close_btn) = if header_rect.width >= 12 {
+            let close_x = header_rect.x + header_rect.width - 3;
+            let zoom_x = close_x.saturating_sub(4);
+            (
+                Some(Rect::new(zoom_x, header_rect.y, 3, 1)),
+                Some(Rect::new(close_x, header_rect.y, 3, 1)),
+            )
+        } else {
+            (None, None)
+        };
+        PaneSlot {
+            block_id,
+            outer_rect,
+            header_rect: Some(header_rect),
+            content_rect,
+            zoom_btn,
+            close_btn,
+        }
+    } else {
+        PaneSlot {
+            block_id,
+            outer_rect,
+            header_rect: None,
+            content_rect: outer_rect,
+            zoom_btn: None,
+            close_btn: None,
+        }
+    }
+}
+
+fn layout_node(
+    node: &ViewLayoutNode,
+    area: Rect,
+    panes: &mut Vec<(String, Rect)>,
+    dividers: &mut Vec<DividerSlot>,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    if let Some(ref bid) = node.block_id {
+        panes.push((bid.clone(), area));
+        return;
+    }
+    let Some(ref split) = node.split else {
+        return;
+    };
+    let (Some(before), Some(after)) = (split.before.as_deref(), split.after.as_deref()) else {
+        if let Some(b) = split.before.as_deref() {
+            layout_node(b, area, panes, dividers);
+        }
+        if let Some(a) = split.after.as_deref() {
+            layout_node(a, area, panes, dividers);
+        }
+        return;
+    };
+
+    let ratio = split.ratio.clamp(0.05, 0.95);
+    match split.direction {
+        SplitDirection::Vertical => {
+            if area.height < 3 {
+                // Too tight for a divider row; give space to `before`.
+                layout_node(before, area, panes, dividers);
+                return;
+            }
+            let usable = area.height - 1;
+            let top_h = ((f64::from(usable) * ratio).round() as u16)
+                .clamp(1, usable.saturating_sub(1).max(1));
+            let bot_h = usable.saturating_sub(top_h);
+            let div_y = area.y + top_h;
+            let before_rect = Rect::new(area.x, area.y, area.width, top_h);
+            let after_rect = Rect::new(area.x, div_y + 1, area.width, bot_h);
+
+            if let (Some(b_id), Some(a_id)) = (last_block_id(before), first_block_id(after)) {
+                dividers.push(DividerSlot {
+                    direction: SplitDirection::Vertical,
+                    before_block_id: b_id,
+                    after_block_id: a_id,
+                    split_rect: area,
+                    line_pos: div_y,
+                    span_start: area.x,
+                    span_end: area.x + area.width,
+                    ratio,
+                });
+            }
+            layout_node(before, before_rect, panes, dividers);
+            layout_node(after, after_rect, panes, dividers);
+        }
+        // Horizontal (and any unknown direction per Rex spec: "Draw a direction you don't know as 'horizontal'").
+        _ => {
+            if area.width < 3 {
+                layout_node(before, area, panes, dividers);
+                return;
+            }
+            let usable = area.width - 1;
+            let left_w = ((f64::from(usable) * ratio).round() as u16)
+                .clamp(1, usable.saturating_sub(1).max(1));
+            let right_w = usable.saturating_sub(left_w);
+            let div_x = area.x + left_w;
+            let before_rect = Rect::new(area.x, area.y, left_w, area.height);
+            let after_rect = Rect::new(div_x + 1, area.y, right_w, area.height);
+
+            if let (Some(b_id), Some(a_id)) = (last_block_id(before), first_block_id(after)) {
+                dividers.push(DividerSlot {
+                    direction: SplitDirection::Horizontal,
+                    before_block_id: b_id,
+                    after_block_id: a_id,
+                    split_rect: area,
+                    line_pos: div_x,
+                    span_start: area.y,
+                    span_end: area.y + area.height,
+                    ratio,
+                });
+            }
+            layout_node(before, before_rect, panes, dividers);
+            layout_node(after, after_rect, panes, dividers);
+        }
+    }
+}
+
+fn first_block_id(node: &ViewLayoutNode) -> Option<String> {
+    if let Some(ref bid) = node.block_id {
+        return Some(bid.clone());
+    }
+    let split = node.split.as_ref()?;
+    split
+        .before
+        .as_deref()
+        .and_then(first_block_id)
+        .or_else(|| split.after.as_deref().and_then(first_block_id))
+}
+
+fn last_block_id(node: &ViewLayoutNode) -> Option<String> {
+    if let Some(ref bid) = node.block_id {
+        return Some(bid.clone());
+    }
+    let split = node.split.as_ref()?;
+    split
+        .after
+        .as_deref()
+        .and_then(last_block_id)
+        .or_else(|| split.before.as_deref().and_then(last_block_id))
+}
+
+/// Convert a dragged mouse position on a split divider into a clamped Rex `session.resize_pane`
+/// ratio in `(0.05, 0.95)`, accounting for the 1-cell divider column/row.
+pub fn ratio_from_drag(divider: &DividerSlot, col: u16, row: u16) -> f64 {
+    match divider.direction {
+        SplitDirection::Vertical => {
+            let usable = divider.split_rect.height.saturating_sub(1).max(2);
+            let rel = row
+                .saturating_sub(divider.split_rect.y)
+                .clamp(1, usable.saturating_sub(1));
+            (f64::from(rel) / f64::from(usable)).clamp(0.05, 0.95)
+        }
+        _ => {
+            let usable = divider.split_rect.width.saturating_sub(1).max(2);
+            let rel = col
+                .saturating_sub(divider.split_rect.x)
+                .clamp(1, usable.saturating_sub(1));
+            (f64::from(rel) / f64::from(usable)).clamp(0.05, 0.95)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Find the nearest neighboring pane in `dir` from `focused_id` (used for `prefix+H/J/K/L` swaps).
+pub fn find_neighbor_block(
+    panes: &[PaneSlot],
+    focused_id: &str,
+    dir: NavDirection,
+) -> Option<String> {
+    let cur = panes.iter().find(|p| p.block_id == focused_id)?;
+    let r = cur.outer_rect;
+    let cx = f64::from(r.x) + f64::from(r.width) / 2.0;
+    let cy = f64::from(r.y) + f64::from(r.height) / 2.0;
+
+    let mut best: Option<(i64, String)> = None;
+    for p in panes {
+        if p.block_id == focused_id {
+            continue;
+        }
+        let o = p.outer_rect;
+        let ox = f64::from(o.x) + f64::from(o.width) / 2.0;
+        let oy = f64::from(o.y) + f64::from(o.height) / 2.0;
+
+        let valid = match dir {
+            NavDirection::Left => o.x + o.width <= r.x + 1,
+            NavDirection::Right => o.x + 1 >= r.x + r.width,
+            NavDirection::Up => o.y + o.height <= r.y + 1,
+            NavDirection::Down => o.y + 1 >= r.y + r.height,
+        };
+        if !valid {
+            continue;
+        }
+
+        // Strongly prefer panes that overlap along the perpendicular axis.
+        let (primary, perp_overlap) = match dir {
+            NavDirection::Left => (
+                (r.x.saturating_sub(o.x + o.width)) as i64,
+                ranges_overlap(r.y, r.y + r.height, o.y, o.y + o.height),
+            ),
+            NavDirection::Right => (
+                (o.x.saturating_sub(r.x + r.width)) as i64,
+                ranges_overlap(r.y, r.y + r.height, o.y, o.y + o.height),
+            ),
+            NavDirection::Up => (
+                (r.y.saturating_sub(o.y + o.height)) as i64,
+                ranges_overlap(r.x, r.x + r.width, o.x, o.x + o.width),
+            ),
+            NavDirection::Down => (
+                (o.y.saturating_sub(r.y + r.height)) as i64,
+                ranges_overlap(r.x, r.x + r.width, o.x, o.x + o.width),
+            ),
+        };
+        let dist2 = ((ox - cx).powi(2) + (oy - cy).powi(2)) as i64;
+        let penalty = if perp_overlap { 0 } else { 1_000_000 };
+        let score = penalty + primary * 10_000 + dist2;
+        if best.as_ref().is_none_or(|(s, _)| score < *s) {
+            best = Some((score, p.block_id.clone()));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+fn ranges_overlap(a0: u16, a1: u16, b0: u16, b1: u16) -> bool {
+    a0 < b1 && b0 < a1
+}
+
+/// Choose the top source row of a cropped pane viewport so the visible cursor stays inside the
+/// viewport near the bottom rather than pinned to row 0.
+pub fn crop_row_start(frame: &Frame, vis_rows: usize) -> usize {
+    let vis = vis_rows.max(1);
+    let bottom = usize::from(frame.rows).saturating_sub(vis);
+    match frame.cursor {
+        Some(c) if c.visible => usize::from(c.y)
+            .saturating_sub(vis.saturating_sub(1))
+            .min(bottom),
+        _ => bottom,
+    }
+}
+
+/// Shared `Rect → block-cell` coordinate transform used by BOTH rendering and mouse forwarding.
+///
+/// - When `clamp` is `false` (new hits: clicks, wheels, hovers), coordinates outside the visible
+///   cropped pane region or beyond the server frame's dimensions return `None` (dropped, never
+///   clamped).
+/// - When `clamp` is `true` (active drags), coordinates clamp cleanly to the visible frame bounds.
+/// - Snaps `SpacerTail` cells to the wide-character head cell (`x - 1`).
+pub fn pane_cell_at(
+    content_rect: Rect,
+    frame: &Frame,
+    col: u16,
+    row: u16,
+    clamp: bool,
+) -> Option<(u16, u16)> {
+    if content_rect.width == 0
+        || content_rect.height == 0
+        || frame.cols == 0
+        || frame.rows == 0
+    {
+        return None;
+    }
+    let vis_cols = usize::from(content_rect.width).min(usize::from(frame.cols));
+    let vis_rows = usize::from(content_rect.height).min(usize::from(frame.rows));
+    let row_start = crop_row_start(frame, usize::from(content_rect.height));
+
+    let (rel_x, rel_y) = if clamp {
+        let rx = col
+            .saturating_sub(content_rect.x)
+            .min((vis_cols.saturating_sub(1)) as u16) as usize;
+        let ry = row
+            .saturating_sub(content_rect.y)
+            .min((vis_rows.saturating_sub(1)) as u16) as usize;
+        (rx, ry)
+    } else {
+        if col < content_rect.x || row < content_rect.y {
+            return None;
+        }
+        let rx = usize::from(col - content_rect.x);
+        let ry = usize::from(row - content_rect.y);
+        if rx >= vis_cols || ry >= vis_rows {
+            return None;
+        }
+        (rx, ry)
+    };
+
+    let src_y = (row_start + rel_y).min(usize::from(frame.rows - 1));
+    let mut src_x = rel_x.min(usize::from(frame.cols - 1));
+    if let Some(cell_row) = frame.cells.get(src_y)
+        && let Some(cell) = cell_row.get(src_x)
+        && cell.wide == CellWidthKind::SpacerTail
+    {
+        src_x = src_x.saturating_sub(1);
+    }
+    Some((src_x as u16, src_y as u16))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rex::terminal::Cell;
+    use rexrs::api::session::Split;
+
+    fn leaf(id: &str) -> ViewLayoutNode {
+        ViewLayoutNode {
+            block_id: Some(id.into()),
+            ..Default::default()
+        }
+    }
+
+    fn split_node(
+        direction: SplitDirection,
+        ratio: f64,
+        before: ViewLayoutNode,
+        after: ViewLayoutNode,
+    ) -> ViewLayoutNode {
+        ViewLayoutNode {
+            split: Some(Split {
+                split_id: None,
+                direction,
+                ratio,
+                before: Some(Box::new(before)),
+                after: Some(Box::new(after)),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn computes_nested_split_geometry_dividers_and_neighbors() {
+        let tree = split_node(
+            SplitDirection::Horizontal,
+            0.5,
+            leaf("b1"),
+            split_node(SplitDirection::Vertical, 0.5, leaf("b2"), leaf("b3")),
+        );
+        let chrome = ChromeLayoutConfig {
+            sidebar_visible: true,
+            sidebar_width: 20,
+            sidebar_auto_collapse_cols: 90,
+            pane_headers: PaneHeaderMode::Auto,
+        };
+        let layout = compute_layout(Rect::new(0, 0, 100, 30), chrome, Some(&tree), None, None);
+        assert!(layout.sidebar_rect.is_some());
+        assert_eq!(layout.panes.len(), 3);
+        assert_eq!(layout.dividers.len(), 2);
+        // Pane headers shown in Auto mode because pane_count > 1.
+        assert!(layout.panes.iter().all(|p| p.header_rect.is_some()));
+
+        assert_eq!(
+            find_neighbor_block(&layout.panes, "b1", NavDirection::Right).as_deref(),
+            Some("b2")
+        );
+        assert_eq!(
+            find_neighbor_block(&layout.panes, "b2", NavDirection::Down).as_deref(),
+            Some("b3")
+        );
+        assert_eq!(
+            find_neighbor_block(&layout.panes, "b3", NavDirection::Left).as_deref(),
+            Some("b1")
+        );
+    }
+
+    #[test]
+    fn auto_collapses_sidebar_on_narrow_terminal_and_handles_zoom() {
+        let tree = split_node(SplitDirection::Horizontal, 0.5, leaf("b1"), leaf("b2"));
+        let chrome = ChromeLayoutConfig {
+            sidebar_visible: true,
+            sidebar_width: 24,
+            sidebar_auto_collapse_cols: 90,
+            pane_headers: PaneHeaderMode::Auto,
+        };
+        let narrow = compute_layout(Rect::new(0, 0, 80, 24), chrome, Some(&tree), None, None);
+        assert!(narrow.sidebar_rect.is_none());
+
+        let zoomed = compute_layout(
+            Rect::new(0, 0, 100, 24),
+            chrome,
+            Some(&tree),
+            Some("b2"),
+            None,
+        );
+        assert_eq!(zoomed.panes.len(), 1);
+        assert_eq!(zoomed.panes[0].block_id, "b2");
+        assert!(zoomed.dividers.is_empty());
+        assert!(zoomed.panes[0].header_rect.is_some());
+    }
+
+    #[test]
+    fn pane_cell_at_drops_outside_crop_clamps_drag_and_snaps_wide_tail() {
+        let mk = |w: CellWidthKind| Cell {
+            text: String::new(),
+            wide: w,
+            explicit_fg: false,
+            explicit_bg: false,
+            fg: 0,
+            bg: 0,
+            underline_color: None,
+            bold: false,
+            italic: false,
+            faint: false,
+            strikethrough: false,
+            underline: false,
+            overline: false,
+        };
+        let frame = Frame {
+            cols: 4,
+            rows: 2,
+            cell_width_px: 0,
+            cell_height_px: 0,
+            cells: vec![
+                vec![
+                    mk(CellWidthKind::Narrow),
+                    mk(CellWidthKind::Wide),
+                    mk(CellWidthKind::SpacerTail),
+                    mk(CellWidthKind::Narrow),
+                ],
+                vec![mk(CellWidthKind::Narrow); 4],
+            ],
+            fg: 0,
+            bg: 0,
+            bg_from_program: false,
+            reverse_colors: false,
+            cursor: None,
+            mouse_tracking: false,
+            alt_screen: false,
+            alternate_scroll: false,
+            exit_code: None,
+        };
+        let rect = Rect::new(10, 5, 8, 4); // Larger than 4x2 server frame.
+        // Wide tail at col 12 -> snaps to head x=1.
+        assert_eq!(pane_cell_at(rect, &frame, 12, 5, false), Some((1, 0)));
+        // Outside 4x2 frame -> dropped when clamp=false, clamped when clamp=true.
+        assert_eq!(pane_cell_at(rect, &frame, 15, 5, false), None);
+        assert_eq!(pane_cell_at(rect, &frame, 15, 8, true), Some((3, 1)));
+    }
+}
