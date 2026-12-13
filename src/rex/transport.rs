@@ -277,7 +277,7 @@ impl DetachedTransport {
         payload: impl serde::Serialize,
     ) -> rexrs::Result<oneshot::Receiver<String>> {
         self.next_detached += 1;
-        let id = format!("rtui-detached:{}", self.next_detached);
+        let id = format!("tui-rex-detached:{}", self.next_detached);
         let text = serde_json::to_string(&serde_json::json!({
             "type": "request",
             "id": id,
@@ -368,7 +368,7 @@ pub async fn connect_control(
     let socket = open_socket(endpoint, "/api/control", CONTROL_PROTOCOL, None).await?;
     let mut builder = AsyncRexClient::builder()
         .label(label)
-        .name("rtui")
+        .name("tui-rex")
         .version(env!("CARGO_PKG_VERSION"))
         .api_revisions(MIN_API_REVISION..=MAX_API_REVISION)
         .kind(ClientKind::App);

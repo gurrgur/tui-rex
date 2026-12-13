@@ -958,7 +958,7 @@ fn draw_status_bar(
     } else if !snap.shadowed_bindings.is_empty() && *mode == UiMode::Terminal {
         spans.push(Span::styled(
             format!(
-                " ! rtui shortcuts shadow {} rex binding(s): see Commands ",
+                " ! tui-rex shortcuts shadow {} rex binding(s): see Commands ",
                 snap.shadowed_bindings.len()
             ),
             Style::default().fg(Color::Yellow),
@@ -1065,20 +1065,20 @@ mod tests {
             status_msg: Some("Verbose agent message".into()),
             process_name: None,
             title: None,
-            cwd: Some("/home/user/Workspace/rtui/src/".into()),
+            cwd: Some("/home/user/Workspace/tui-rex/src/".into()),
             progress: None,
             unseen_bell: false,
             shell_idle: false,
             exited: false,
             floating_layer_id: None,
         };
-        assert_eq!(pane_title(&info.label, Some(&info), 48), " Claude Code · rtui/src");
+        assert_eq!(pane_title(&info.label, Some(&info), 48), " Claude Code · tui-rex/src");
         assert_eq!(pane_title(&info.label, Some(&info), 14), " Claude Code");
         info.state = ProgramState::Done;
-        assert_eq!(pane_title(&info.label, Some(&info), 48), " Claude Code · rtui/src");
+        assert_eq!(pane_title(&info.label, Some(&info), 48), " Claude Code · tui-rex/src");
         info.state = ProgramState::Blocked;
         info.blocked_kind = Some(crate::rex::activity::BlockedKind::Permission);
-        assert_eq!(pane_title(&info.label, Some(&info), 48), " Claude Code · rtui/src · permission needed");
+        assert_eq!(pane_title(&info.label, Some(&info), 48), " Claude Code · tui-rex/src · permission needed");
         assert_eq!(pane_title(&info.label, Some(&info), 14), " Claude Code !");
     }
 
@@ -1284,10 +1284,10 @@ mod pointer_tests {
     fn status_bar_omits_breadcrumbs_and_shows_session_only_when_sidebar_hidden() {
         let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
         snap.status = ConnectionStatus::Connected;
-        snap.active_session_label = Some("rtui".into());
+        snap.active_session_label = Some("tui-rex".into());
         snap.target = Some(crate::rex::state::ActiveTarget {
             session_id: "s1".into(),
-            session_label: "rtui".into(),
+            session_label: "tui-rex".into(),
             window_id: "w1".into(),
             window_label: "editor".into(),
             block_id: "b1".into(),
@@ -1360,7 +1360,7 @@ mod pointer_tests {
         // Sidebar visible: no breadcrumbs, shows focused agent message.
         let bar = render_bar(&snap, true, PointerUi::default());
         assert!(bar.contains("waiting for permission"), "{bar}");
-        assert!(!bar.contains("rtui"), "{bar}");
+        assert!(!bar.contains("tui-rex"), "{bar}");
         assert!(!bar.contains("editor"), "{bar}");
         assert!(!bar.contains("pane-one"), "{bar}");
 
@@ -1374,7 +1374,7 @@ mod pointer_tests {
         snap.notice = None;
         snap.panes.get_mut("b1").unwrap().status_msg = None;
         let bar = render_bar(&snap, false, PointerUi::default());
-        assert!(bar.contains(" rtui "), "{bar}");
+        assert!(bar.contains(" tui-rex "), "{bar}");
         assert!(!bar.contains("local /"), "{bar}");
         assert!(!bar.contains("editor"), "{bar}");
 
@@ -1383,7 +1383,7 @@ mod pointer_tests {
         snap.host_label = "devbox".into();
         snap.endpoint = "tcp://devbox:7000".into();
         let bar = render_bar(&snap, false, PointerUi::default());
-        assert!(bar.contains(" devbox / rtui "), "{bar}");
+        assert!(bar.contains(" devbox / tui-rex "), "{bar}");
     }
 
     /// Peeking draws the other tab's layout (and its hit-test slots); previews and hover never

@@ -1,4 +1,4 @@
-# rtui Input Redesign: Prefix-Free, Mouse-First, Discoverable
+# tui-rex Input Redesign: Prefix-Free, Mouse-First, Discoverable
 
 Status: proposal, rev 2 (incorporates the GPT-6.3 Astra review). This supersedes `DESIGN.md` §5 "Keyboard State Machine" and the prefix-related parts of §4 and §8.
 
@@ -80,31 +80,31 @@ Notes:
 - **Reserved:** `ctrl+shift+c` and `ctrl+shift+v` are never bound by default. They belong to the emulator's copy and paste.
 - **`alt+shift+p`** is the fallback palette chord. It survives legacy encoding as `ESC P`, so the palette is always reachable from the keyboard, including with `ui.mouse_capture = false`.
 - **Opt-in only:** `tab.select_{1..9}` (`alt+digit` clashes with readline's numeric argument) and `F1` (htop and mc use it).
-- **`pane.send_next_key`** (palette only) forwards the next key to the pane unchanged. It is the escape hatch for a chord rtui has taken.
+- **`pane.send_next_key`** (palette only) forwards the next key to the pane unchanged. It is the escape hatch for a chord tui-rex has taken.
 
 ### 3.3 Emulator conflicts
 
-Many terminal emulators bind `ctrl+shift+t/n/w/p/…` themselves: kitty's default `kitty_mod`, Windows Terminal, GNOME Terminal, Konsole and Ghostty on Linux. A key the emulator intercepts never reaches rtui, and the kitty protocol cannot change that. Mitigations:
+Many terminal emulators bind `ctrl+shift+t/n/w/p/…` themselves: kitty's default `kitty_mod`, Windows Terminal, GNOME Terminal, Konsole and Ghostty on Linux. A key the emulator intercepts never reaches tui-rex, and the kitty protocol cannot change that. Mitigations:
 - The README documents how to unbind these in common emulators.
 - Every chord can be remapped (§3.5).
 - The palette is always reachable via `alt+shift+p` and the `⌘` buttons.
 
 ### 3.4 Decoding: kitty, legacy, tmux
 
-- **Shift recovery (fixes a real bug):** rtui requests `REPORT_ALTERNATE_KEYS` (`ui/thread.rs:181`). With it, crossterm 0.29 replaces the key with the shifted character and **clears SHIFT** (`crossterm/src/event/sys/unix/parse.rs:594-605`). So `ctrl+shift+p` arrives as `Char('P') + CONTROL`.
+- **Shift recovery (fixes a real bug):** tui-rex requests `REPORT_ALTERNATE_KEYS` (`ui/thread.rs:181`). With it, crossterm 0.29 replaces the key with the shifted character and **clears SHIFT** (`crossterm/src/event/sys/unix/parse.rs:594-605`). So `ctrl+shift+p` arrives as `Char('P') + CONTROL`.
   - The matcher must treat an uppercase ASCII letter with modifiers as having SHIFT, before it normalizes case.
   - The same applies to shifted symbols, which arrive as their shifted character.
   - The same loss affected forwarding: panes received `ctrl+shift+p` as `ctrl+p`. Fixed in step 0 by `restore_shift` at the `InputRouter::handle_key` entry, so the matcher and the pane both see SHIFT.
 - **Legacy ctrl+letter:** a plain `ctrl+letter` byte carries no shift information. Without kitty, `ctrl+shift+<letter>` chords are disabled so they cannot steal `ctrl+<letter>` from pane programs. Shift is never inferred from plain control bytes.
 - **Legacy, modifiers kept:** xterm-style modified arrows and pgup/pgdn (`CSI 1;6A`) do carry modifiers. Those chords stay enabled.
-- **tmux:** rtui inside tmux needs `extended-keys on` with `extended-keys-format csi-u`. Otherwise it behaves as legacy. This is documented.
+- **tmux:** tui-rex inside tmux needs `extended-keys on` with `extended-keys-format csi-u`. Otherwise it behaves as legacy. This is documented.
 - **One-time notice when the protocol is missing:** `ctrl+shift letter shortcuts off (no kitty keyboard protocol); alt+shift+p for commands`.
 - **Test matrix** (done in step 0, `tests/key_decoding.rs`): recorded byte sequences go through crossterm's real parser, by way of a child process reading from a raw pty. The test asserts both the decoded event and the matcher result. Covered:
   - kitty CSI-u, with and without alternate keys, plus repeat, caps lock and super
   - tmux `csi-u` (no alternate-key field)
   - legacy ctrl, alt and alt+shift
   - xterm modified arrows and pgup
-- **Nested rtui** is not covered: the inner rtui receives whatever rex's terminal encodes, so it is tested against rex rather than crossterm.
+- **Nested tui-rex** is not covered: the inner tui-rex receives whatever rex's terminal encodes, so it is tested against rex rather than crossterm.
 - **Shifted symbols are layout-dependent.** `ctrl+shift+1` arrives as `ctrl+!` on a US layout, so chords on shifted symbols must name the shifted character.
 - **Caps Lock on legacy terminals:** `ESC P` (alt+shift+p) can also come from caps lock plus alt+p. This is accepted.
 
@@ -265,7 +265,7 @@ press on draggable ──► Pending{source IDs, origin, hit}
 - **Floating layers:** dragging a floating layer's header moves the layer (the current title-bar move, `mouse.rs:267-312`). Floating layers cannot be dropped into the tiling. "Dock Pane" in the menu does that via `move_block`, anchored to the tab's focused tiled block.
 - **Full windows are invalid targets.** As implemented, they are marked when hovered (red preview), not dimmed in advance. A tab, or a pane inside it, whose window can't take another block shows as an invalid target, with the hint `can't drop here: tab is full`.
   - The rex API doesn't expose the blocks-per-window limit; the docs only mention it, at `session.rs:2150` and `2426`.
-  - Until rex exposes it, rtui learns it: when `move_block` or `split` returns `conflict` for window W, it records W's current block count as that host's limit. Windows at or above the limit are then greyed out.
+  - Until rex exposes it, tui-rex learns it: when `move_block` or `split` returns `conflict` for window W, it records W's current block count as that host's limit. Windows at or above the limit are then greyed out.
   - The learned limit is discarded on reconnect.
   - Upstream request: report the block and window limits in the server or session info.
 - **Server behaviour:** `move_block` closes a window it empties, removes a floating layer it empties, and moves focus with the block (`session.rs:2133`). The UI just follows the next snapshot.
@@ -289,20 +289,20 @@ press on draggable ──► Pending{source IDs, origin, hit}
 | session row | between sessions, same host | reorder | `session.move{before_session_id}` changes the order **for every client**, requires attachment and rejects self-targets. An insertion marker is shown and the source row is excluded |
 | sidebar border | n/a | sidebar width | existing |
 
-If any of these calls is rejected (conflict or not found), the result is a notice. The next snapshot shows the true state, and rtui keeps no optimistic local state.
+If any of these calls is rejected (conflict or not found), the result is a notice. The next snapshot shows the true state, and tui-rex keeps no optimistic local state.
 
 ## 6. Buttons and Chrome
 
 ```
 ┌─ Sessions ───────── + ┬─ [1:agents ●] [2:logs] [3:server] +  ───────────────── ┐
 │ ▾ local             + │ claude · working  ◫ ⊟ □ ≡ × │ bash           ◫ ⊟ □ ≡ × │
-│   ! rtui    blocked   │                             │                          │
+│   ! tui-rex    blocked   │                             │                          │
 │   ◐ rex-rune working  │   ghostty_vt cell grid      ├──────────────────────────┤
 │   ✓ dotfiles done     │                             │ cargo test     ◫ ⊟ □ ≡ × │
 │ ▸ devbox (tailnet)  + │                             │                          │
 │                       │                             │                          │
 └───────────────────────┴─────────────────────────────┴──────────────────────────┘
- rtui · agents · claude                      Split Right · ctrl+shift+d  ⌘ Commands
+ tui-rex · agents · claude                      Split Right · ctrl+shift+d  ⌘ Commands
 ```
 
 - **Sidebar:**

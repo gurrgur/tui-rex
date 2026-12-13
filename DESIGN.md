@@ -1,14 +1,14 @@
-# rtui: Herdr-like TUI Client for Rex
+# tui-rex: Herdr-like TUI Client for Rex
 
 ## 1. Purpose and Core Thesis
 
-`rtui` is a terminal user interface client for the [Rex](https://www.superlogical.com/rex) terminal multiplexer that brings [Herdr](https://herdr.dev/tui/)'s agent-centric workspace workflow to any terminal emulator.
+`tui-rex` is a terminal user interface client for the [Rex](https://www.superlogical.com/rex) terminal multiplexer that brings [Herdr](https://herdr.dev/tui/)'s agent-centric workspace workflow to any terminal emulator.
 
-Unlike Herdr—which runs its own background daemon, PTY manager, and `session.json` layout store—`rtui` is a **thin client with zero custom server**. Process persistence, PTY ownership, split layouts, multi-host routing, undo-close, and program/agent status tracking remain entirely in the Rex server. Detaching `rtui` cleanly exits the TUI while every session, window, and block keeps running on Rex.
+Unlike Herdr—which runs its own background daemon, PTY manager, and `session.json` layout store—`tui-rex` is a **thin client with zero custom server**. Process persistence, PTY ownership, split layouts, multi-host routing, undo-close, and program/agent status tracking remain entirely in the Rex server. Detaching `tui-rex` cleanly exits the TUI while every session, window, and block keeps running on Rex.
 
 ### Concept Mapping
 
-`rtui` adopts the 1:1 mapping established by `herdr2rex`:
+`tui-rex` adopts the 1:1 mapping established by `herdr2rex`:
 
 | Herdr Concept | Rex Primitive | Notes |
 | --- | --- | --- |
@@ -26,13 +26,13 @@ Unlike Herdr—which runs its own background daemon, PTY manager, and `session.j
 Implemented in **Rust** to match Rex's ecosystem (`rexrs`, `ghostty-vt`) and guarantee low-latency cell diffing:
 
 - **`rexrs` (`tokio`)**: Pinned/vendored at the same revision as `rex-rune` (API revision 37), configured with `ClientBuilder::api_revisions(0..=37)`. Capabilities are gated on the negotiated server API revision (`data_tickets` ≥ 8, floating layers ≥ 13, `client_prompt_requested` ≥ 17, `focus_history` ≥ 19, `undoable` removal ≥ 33, `format` area ≥ 37).
-- **`ghostty-vt` (`=0.8.0`, vendored with `rex-rune` patches)**: Client-side VT state machine ingesting Rex's `GHOSTSNP\x01\x00` snapshot envelope and live VT bytes. Upstream crates.io `0.8.0` rejects image-bearing snapshots; `rtui` vendors the `rex-rune` patchset (history + Kitty image record consumption, PNG normalization, 64 MiB/terminal image cap, `DeltaPrompt` for optional OSC 133 prompt navigation). **All `ghostty-vt` handles are `!Send` and `!Sync`** and are confined to per-host single-threaded runtimes (see §7).
+- **`ghostty-vt` (`=0.8.0`, vendored with `rex-rune` patches)**: Client-side VT state machine ingesting Rex's `GHOSTSNP\x01\x00` snapshot envelope and live VT bytes. Upstream crates.io `0.8.0` rejects image-bearing snapshots; `tui-rex` vendors the `rex-rune` patchset (history + Kitty image record consumption, PNG normalization, 64 MiB/terminal image cap, `DeltaPrompt` for optional OSC 133 prompt navigation). **All `ghostty-vt` handles are `!Send` and `!Sync`** and are confined to per-host single-threaded runtimes (see §7).
 - **`tokio-tungstenite` + `rustls`**: Per-block binary WebSocket connections for `rex.data.terminal.v1` data streams.
 - **`ratatui` + `crossterm`**: Alternate-screen cell buffer renderer, SGR 1006 mouse tracking, bracketed paste, and Kitty keyboard protocol (`PushKeyboardEnhancementFlags` when probed as supported).
 - **`arboard`** (optional clipboard fallback, enabled with target-appropriate backends: both `wayland-data-control` and X11 on Linux).
-- **`serde` / `toml` / `clap`**: Configuration (`~/.config/rtui/config.toml`), ephemeral UI state (`${XDG_STATE_HOME:-~/.local/state}/rtui/state.json`), and CLI flags (`--server`, `--session`, `--config`, `--print-config`, `--check`).
+- **`serde` / `toml` / `clap`**: Configuration (`~/.config/tui-rex/config.toml`), ephemeral UI state (`${XDG_STATE_HOME:-~/.local/state}/tui-rex/state.json`), and CLI flags (`--server`, `--session`, `--config`, `--print-config`, `--check`).
 
-> **Reuse path:** Wire, transport, snapshot, and activity modules mirror `rex-rune`'s headless core (`--no-default-features`). `rtui` starts as a standalone crate decoupled from GUI dependencies, with clean boundaries so shared Rex protocol crates can be factored out later.
+> **Reuse path:** Wire, transport, snapshot, and activity modules mirror `rex-rune`'s headless core (`--no-default-features`). `tui-rex` starts as a standalone crate decoupled from GUI dependencies, with clean boundaries so shared Rex protocol crates can be factored out later.
 
 ---
 
@@ -72,12 +72,12 @@ Rex Server (1+ hosts)
 
 1. **Session attachment, `event_scope: "all"`, and event pruning:**
    - `data.connect`, `session.own_block`, `session.disown_block`, and `client.key` require explicit session attachment via `session.attach` or `session.bootstrap`. (`session.attach_all` may be combined with `session.attach`, but does not itself attach sessions.)
-   - `event_scope: "all"` is required to receive `block_event` (`program_status_changed`, `bell`, `progress_report`, etc.) and client prompt events. Because `event_scope: "all"` delivers events for every session on the host, `rtui` processes lightweight sidebar/activity metadata across all sessions, attaches lazily when a session is opened/rendered (plus the initial restored session in `bootstrap`), and immediately drops irrelevant detail for unattached sessions so ingestion stays well below Rex's **8 MiB server-side lag disconnect threshold**.
+   - `event_scope: "all"` is required to receive `block_event` (`program_status_changed`, `bell`, `progress_report`, etc.) and client prompt events. Because `event_scope: "all"` delivers events for every session on the host, `tui-rex` processes lightweight sidebar/activity metadata across all sessions, attaches lazily when a session is opened/rendered (plus the initial restored session in `bootstrap`), and immediately drops irrelevant detail for unattached sessions so ingestion stays well below Rex's **8 MiB server-side lag disconnect threshold**.
    - Note that `session.bootstrap` ignores `preferred_session_id` when `attach_session_ids` is set, and `data_tickets` is capped at 8 entries (issuing tickets only for visible blocks in attached sessions).
 
 2. **Per-value `seq` floors and `event_dropped` recovery:**
    Server events arrive strictly in order without sequence gaps (if a client falls >8 MiB behind, the server closes the connection). Drops are signaled explicitly by `event_dropped` carrying `{ event_type, session_id, block_id, block_event_name, drop_seq }`.
-   - **Per-value floors (no blanket drop):** `session.view` and `session.attach` carry layout only—never `title`, `process`, or `program_status`. Dropping all events with `seq <= reply.seq` would discard live agent updates. Instead, `rtui` maintains separate sequence floors:
+   - **Per-value floors (no blanket drop):** `session.view` and `session.attach` carry layout only—never `title`, `process`, or `program_status`. Dropping all events with `seq <= reply.seq` would discard live agent updates. Instead, `tui-rex` maintains separate sequence floors:
      - **Layout floor** per session, advanced by `session.view` / `session.attach` `reply.seq` (applied only to layout events).
      - **Per-block value floors** for `title`, `process`, and `program_status`, updated independently by their own read-back replies and live events (`>=` accepts read-back replies; `>` accepts live reports).
    - **Targeted `event_dropped` recovery:**
@@ -90,7 +90,7 @@ Rex Server (1+ hosts)
    - Tickets are base64url-encoded 16-byte single-use tokens bounded by `expires_in_ms` (~60 s), user identity, and subprotocol. Handshakes enforce an 8 s timeout, and consumed tickets are never re-sent.
    - `RESUME` is attempted only within `WELCOME.retention_ms` after a transport drop and verifies `resumed.nonce == previous.nonce` while preserving `ApcParser` state across the boundary. Any expired window, nonce mismatch, or retryable `REJECT` (including `0x01` unknown/used/expired/revoked ticket) falls back **once** to a fresh `data.connect` ticket + snapshot rather than looping. Subprotocol mismatch (`0x07`), post-handshake WebSocket close `1008` (block lacks `terminal` ref), or a failed retry surfaces an inline pane error with manual Retry.
    - `ApcParser` matches the per-channel `\x1b_rex1;<nonce>;` prefix (a framing discriminator against inner PTY output, not cryptographic authentication).
-   - **Active-window streams only (v1):** Rex already retains terminal state on the server, and snapshots can be up to 256 MiB. To keep memory bounded and avoid background decode jank, `rtui` opens `rex.data.terminal.v1` streams only for visible terminal blocks in the active window. Switching tabs closes prior window streams and shows a lightweight `"Restoring..."` placeholder while the new window's snapshots decode off the render thread.
+   - **Active-window streams only (v1):** Rex already retains terminal state on the server, and snapshots can be up to 256 MiB. To keep memory bounded and avoid background decode jank, `tui-rex` opens `rex.data.terminal.v1` streams only for visible terminal blocks in the active window. Switching tabs closes prior window streams and shows a lightweight `"Restoring..."` placeholder while the new window's snapshots decode off the render thread.
 
 4. **Snapshot decode ordering and preconditions:**
    - **Before the first snapshot on any VT thread**, install the thread-local Kitty graphics decoder (`ghostty-vt`'s `snapshot::Decoder` aborts on image records otherwise) and configure its per-terminal 64 MiB storage limit.
@@ -102,19 +102,19 @@ Rex Server (1+ hosts)
      4. Apply default cursor style only when non-`Block`.
 
 5. **Multi-client focus, ownership, and pane sizing (no ping-pong):**
-   `session.focus_block` and `active_window_changed` are server-global state shared across all attached clients (e.g., Rex desktop + `rtui`).
-   - `rtui` maintains a **client-local active session and window** for rendering, decoupled from other clients' navigation.
-   - On viewing a window, `rtui` queries `com.superlogical.terminal.size` (`owner`, `desired[]`) and calls `session.own_block(session_id, block_ids, mode="request")` so it claims unowned blocks without stealing blocks owned by another client.
+   `session.focus_block` and `active_window_changed` are server-global state shared across all attached clients (e.g., Rex desktop + `tui-rex`).
+   - `tui-rex` maintains a **client-local active session and window** for rendering, decoupled from other clients' navigation.
+   - On viewing a window, `tui-rex` queries `com.superlogical.terminal.size` (`owner`, `desired[]`) and calls `session.own_block(session_id, block_ids, mode="request")` so it claims unowned blocks without stealing blocks owned by another client.
    - `session.focus_block` and `session.own_block(..., mode="take")` are sent **only on explicit user intent** (clicking a pane, typing into it, or committing a Goto/navigation jump). Self-initiated `active_window_changed` and `block_owner_changed` events are echo-suppressed.
-   - For owned blocks, `rtui` sends `com.superlogical.terminal.resize` with `{ columns, rows }` and optional `{ cell_width_px, cell_height_px }`. **Pixel dimensions must be sent together in `1..=65535` or both omitted** (many SSH/tmux/screen environments report `ws_xpixel = 0`, which triggers `bad_request` if sent); when available, prefer the server's `cell_*_px` from `terminal.size`/`resize` APC over `TIOCGWINSZ` for consistency. Resize requests are debounced 16–33 ms during drags, and the server's `resize` APC (`{type:"resize", cols, rows, cell_width_px, cell_height_px}`) is **authoritative** for local viewport dimensions.
-   - For blocks owned by another client, `rtui` renders the server's dimensions clipped/cropped to the pane viewport with a subtle size badge in the header. On reattach after a prior detach (which hands ownership to the next client in line), `rtui` always reads `terminal.size` before sending resizes.
-   - `rtui` does **not** call `session.disown_block` on every tab switch (which invites another client's `mode="request"` to steal and reflow hidden panes).
+   - For owned blocks, `tui-rex` sends `com.superlogical.terminal.resize` with `{ columns, rows }` and optional `{ cell_width_px, cell_height_px }`. **Pixel dimensions must be sent together in `1..=65535` or both omitted** (many SSH/tmux/screen environments report `ws_xpixel = 0`, which triggers `bad_request` if sent); when available, prefer the server's `cell_*_px` from `terminal.size`/`resize` APC over `TIOCGWINSZ` for consistency. Resize requests are debounced 16–33 ms during drags, and the server's `resize` APC (`{type:"resize", cols, rows, cell_width_px, cell_height_px}`) is **authoritative** for local viewport dimensions.
+   - For blocks owned by another client, `tui-rex` renders the server's dimensions clipped/cropped to the pane viewport with a subtle size badge in the header. On reattach after a prior detach (which hands ownership to the next client in line), `tui-rex` always reads `terminal.size` before sending resizes.
+   - `tui-rex` does **not** call `session.disown_block` on every tab switch (which invites another client's `mode="request"` to steal and reflow hidden panes).
 
 6. **Inner/outer sync output, theming, sanitization, and `rex.ui` prompts:**
-   - **Inner synchronized output (mode 2026):** when a pane has `Mode::SYNC_OUTPUT` set in `ghostty_vt`, `rtui` holds frame publication for that pane until the program clears mode 2026, capped at **1 second** (prevents blank flashes during full-screen app redraws/resizes). Outer flushes remain wrapped in `\x1b[?2026h` ... `\x1b[?2026l`.
+   - **Inner synchronized output (mode 2026):** when a pane has `Mode::SYNC_OUTPUT` set in `ghostty_vt`, `tui-rex` holds frame publication for that pane until the program clears mode 2026, capped at **1 second** (prevents blank flashes during full-screen app redraws/resizes). Outer flushes remain wrapped in `\x1b[?2026h` ... `\x1b[?2026l`.
    - **Grapheme & wide-cell fidelity:** map `ghostty_vt` cells using `graphemes_utf8()`, `CellWide::{Narrow, Wide, SpacerTail, SpacerHead}`, and `ghostty_vt::unicode::grapheme_width` (mode 2027 aware, never `unicode-width`). Write each wide symbol once at its head cell, leave `SpacerTail`/`SpacerHead` blank, and never push pane output through `ratatui`'s `set_stringn`.
    - **Sanitization (security boundary):** before emitting outer OSC 9/777 notifications or drawing server-supplied labels/titles/paths in chrome, strip all C0/C1 control bytes (`\x07`, `\x1b`, `\x9c`), remove bidi override codepoints, cap length, and truncate with `grapheme_width`.
-   - **Theming & color degradation:** `rtui` themes its own chrome locally, maps default terminal background to `Color::Reset` (or configured card fill), and respects each block's `theme` APC. `com.superlogical.terminal.set_theme` (which replaces a block's default colors once owned) stays off by default for consistent local theming (`[ui] push_theme_to_server = false`). Detect truecolor (`COLORTERM=truecolor|24bit` / terminfo `Tc`) and quantize RGB to the 256-color cube otherwise.
+   - **Theming & color degradation:** `tui-rex` themes its own chrome locally, maps default terminal background to `Color::Reset` (or configured card fill), and respects each block's `theme` APC. `com.superlogical.terminal.set_theme` (which replaces a block's default colors once owned) stays off by default for consistent local theming (`[ui] push_theme_to_server = false`). Detect truecolor (`COLORTERM=truecolor|24bit` / terminfo `Tc`) and quantize RGB to the 256-color cube otherwise.
    - **Mandatory `rex.ui` prompt handling (API ≥ 17):** handle `client_prompt_requested` (`call_id`, `kind: input|pick`, `timeout_ms`) and `client_prompt_ended` from Phase 1. Until interactive prompt dialogs land, immediately reply via `client.reply` with `error: { code: "not_supported", message: "..." }` (never `{ "cancelled": true }`, which would cancel the prompt on the user's other Rex devices); once interactive dialogs land, show the `Prompt` chip, support re-offers with rejection messages, and clear the chip on `client_prompt_ended`.
 
 ---
@@ -124,7 +124,7 @@ Rex Server (1+ hosts)
 ```
 ┌─ Sessions ─────────────┬─ [1:agents ●] [2:logs] [3:server] [+] ────── [LOCAL] [RESIZE] ┐
 │ ▾ local                │ ┌─ claude · working ──────────┬─ bash ──────────────────────┐ │
-│   ! rtui     blocked   │ │                             │                             │ │
+│   ! tui-rex     blocked   │ │                             │                             │ │
 │   ◐ rex-rune working   │ │   ghostty_vt cell grid      │   ghostty_vt cell grid      │ │
 │   ✓ dotfiles done      │ │                             │                             │ │
 │   · scratch            │ │                             ├─────────────────────────────┤ │
@@ -158,7 +158,7 @@ Rex Server (1+ hosts)
    - **Command Palette (`ctrl+shift+p` / `alt+shift+p`)**: `>` lists every registry command with its chord; deleting `>` (or `ctrl+shift+g`) switches to the goto view of every pane across hosts and sessions (fuzzy search, `Tab` cycles the state filter, location footer). Destination pickers back "Move Pane to…" / "Move Tab to Session…". See `REDESIGN.md` §4.
    - **Context Menu**: right-click popup tailored to target (Pane: Split right/down, Zoom, Rename, Float, Disown, Yank/Copy, Close, Undo close; Tab: Rename, Move, Transfer to session, Close; Session: New tab, Rename, Destroy).
    - **Shadowed server bindings**: on connect, `client.keymap` is compared against every bound chord; shadowed Lua bindings are flagged in the status bar and listed in the palette footer.
-   - **Inline Prompt / Confirm Dialog**: single-line cursor-editable field (Emacs/readline shortcuts, grapheme-aware) for renames, new sessions, and close confirmation. Note that `block.close` replies return `{ block_id, revision }` (not undo metadata), and servers ≥ API 33 ignore the legacy `undoable` flag; `rtui` tracks undo eligibility client-side, coalesces close against in-flight focus/layout RPCs, handles `keep_last` `bad_request` cleanly on the last pane, and surfaces a brief undo hint naming the `pane.undo_close` chord.
+   - **Inline Prompt / Confirm Dialog**: single-line cursor-editable field (Emacs/readline shortcuts, grapheme-aware) for renames, new sessions, and close confirmation. Note that `block.close` replies return `{ block_id, revision }` (not undo metadata), and servers ≥ API 33 ignore the legacy `undoable` flag; `tui-rex` tracks undo eligibility client-side, coalesces close against in-flight focus/layout RPCs, handles `keep_last` `bad_request` cleanly on the last pane, and surfaces a brief undo hint naming the `pane.undo_close` chord.
 
 ---
 
@@ -200,7 +200,7 @@ There is no prefix key. Superseded design: see `REDESIGN.md` §3.
 1. **Terminal Mode (default):**
    - Matches the keymap (`src/input/keymap.rs`): registry defaults overridden by `[keys]`. Kitty's alternate-key reporting drops SHIFT from shifted letters, so `restore_shift` re-adds it before matching and forwarding. Without the kitty protocol, `ctrl+shift+<char>` chords are disabled (they are the same byte as `ctrl+<char>`); `alt+shift+p` and modified arrows/pgup/pgdn still work. `pane.send_next_key` forwards one bound chord to the pane.
    - **Pipelined logical `client.key` forwarding:** Normal keys are sent through `client.key` (requiring active session attachment) via a **bounded fire-and-forward queue (`MAX_IN_FLIGHT = 64`)**—never awaiting each keystroke synchronously, because Rex Lua handlers can run up to 5 s before timing out. An 8 s staleness timer aborts wedged in-flight input and surfaces an `"input stalled"` chip without replaying keys. Reserve `block.event(type="key")` strictly for explicit `send_key` bypasses.
-   - **Logical payload & `crossterm` reality:** Send `{ key, mods, consumed_mods, text, unshifted_codepoint, composing: false, action: "press|repeat|release" }`, letting **Rex's server-side libghostty** encode Kitty keyboard, application cursor, and application keypad bytes. Because `crossterm` exposes logical `KeyCode` rather than physical scancodes or IME composition events, `rtui` sends `composing: false`, uses `key: "unidentified"` for unmapped keys, and populates `text` + `unshifted_codepoint` for accurate layout-dependent typing (noting that Rex Lua bindings keyed on physical W3C codes are best-effort under non-US layouts).
+   - **Logical payload & `crossterm` reality:** Send `{ key, mods, consumed_mods, text, unshifted_codepoint, composing: false, action: "press|repeat|release" }`, letting **Rex's server-side libghostty** encode Kitty keyboard, application cursor, and application keypad bytes. Because `crossterm` exposes logical `KeyCode` rather than physical scancodes or IME composition events, `tui-rex` sends `composing: false`, uses `key: "unidentified"` for unmapped keys, and populates `text` + `unshifted_codepoint` for accurate layout-dependent typing (noting that Rex Lua bindings keyed on physical W3C codes are best-effort under non-US layouts).
    - **Outer Kitty protocol negotiation:** Probe `crossterm::terminal::supports_keyboard_enhancement()` at startup; push enhancement flags only when supported, forward `release` events only when the outer terminal reports them, and pop flags on every exit/suspend path.
    - Bracketed pastes forward via `block.event(type="paste")`.
 
@@ -222,7 +222,7 @@ There is no prefix key. Superseded design: see `REDESIGN.md` §3.
    | `ctrl+shift+u` | Undo close |
    | `ctrl+shift+q` | Detach |
 
-   **Terminal setup.** Many emulators bind `ctrl+shift+t/n/w/p/…` themselves (kitty's `kitty_mod`, Windows Terminal, GNOME Terminal, Konsole, Ghostty on Linux); an intercepted chord never reaches rtui, so unbind it in the emulator or remap it in `[keys]`. Inside tmux, set `extended-keys on` and `extended-keys-format csi-u`, otherwise rtui sees legacy input. `alt+shift+p` and the palette always work.
+   **Terminal setup.** Many emulators bind `ctrl+shift+t/n/w/p/…` themselves (kitty's `kitty_mod`, Windows Terminal, GNOME Terminal, Konsole, Ghostty on Linux); an intercepted chord never reaches tui-rex, so unbind it in the emulator or remap it in `[keys]`. Inside tmux, set `extended-keys on` and `extended-keys-format csi-u`, otherwise tui-rex sees legacy input. `alt+shift+p` and the palette always work.
 
 3. **Resize Mode ("Resize Pane…"):**
    Resolves the adjacent `(direction, before_block_id, after_block_id)` border for the focused pane from the layout tree and steps `ratio` (`5%` per press, `1%` with Shift, clamped `(0.05, 0.95)`) via serialized `session.resize_pane` calls. `Esc`/`Enter` exits.
@@ -246,7 +246,7 @@ Rex's `com.superlogical.terminal` natively tracks a **hierarchical tree of statu
   - `program_status_removed`: `{ ids: string[] }`.
   - `progress_report`: `{ state ∈ { set, indeterminate, pause, remove, error }, progress?: 0..=100 }`.
   - `process_changed`, `title_changed`, `desktop_notification`, `bell`.
-- **Coding harnesses:** interactive Pi 1.10.0 reports working, blocked, done, and error through OSC 7501. Run `pi` directly in a Rex pane; no extension is needed. If an intermediate terminal layer prevents capability detection but passes OSC through, try `PI_PROGRAM_STATUS=1 pi`. Other harnesses can report status through the same protocol; no rtui allowlist is required.
+- **Coding harnesses:** interactive Pi 1.10.0 reports working, blocked, done, and error through OSC 7501. Run `pi` directly in a Rex pane; no extension is needed. If an intermediate terminal layer prevents capability detection but passes OSC through, try `PI_PROGRAM_STATUS=1 pi`. Other harnesses can report status through the same protocol; no tui-rex allowlist is required.
 - **Fallback for non-OSC-7501 programs**: surface foreground `process`, `bell`, and `desktop_notification` cues without scraping screen text.
 
 ### Tree Rollup and Per-Client Unseen `Done` Tracking
@@ -308,7 +308,7 @@ A single RAII `TerminalGuard` owns outer-terminal state (raw mode, alt screen, m
 
 ## 8. Configuration, Autostart, State Persistence, and Multi-Host
 
-Config at `${XDG_CONFIG_HOME:-~/.config}/rtui/config.toml` (`--print-config` prints effective config, `--check` validates syntax/keybindings); ephemeral last-location state at `${XDG_STATE_HOME:-~/.local/state}/rtui/state.json` (remembers last `host`, `session_id`, and `window_id` so startup reopens where the user left off).
+Config at `${XDG_CONFIG_HOME:-~/.config}/tui-rex/config.toml` (`--print-config` prints effective config, `--check` validates syntax/keybindings); ephemeral last-location state at `${XDG_STATE_HOME:-~/.local/state}/tui-rex/state.json` (remembers last `host`, `session_id`, and `window_id` so startup reopens where the user left off).
 
 ```toml
 [connection]
@@ -375,7 +375,7 @@ forward_notifications = true
 
 ## 10. Explicit Non-Goals (v1)
 
-- **Custom background server or local session persistence**: Rex owns sessions, PTYs, and restore; `rtui` persists only config and last-viewed `host/session/window` in `state.json`.
+- **Custom background server or local session persistence**: Rex owns sessions, PTYs, and restore; `tui-rex` persists only config and last-viewed `host/session/window` in `state.json`.
 - **Warm background LRU of inactive-window terminal streams**: Rex retains terminal state server-side; active-window streaming with a brief `"Restoring..."` placeholder avoids 256 MiB snapshot memory bloat and background decode jank.
 - **Screen-scraping agent detectors**: rely on Rex's native OSC 7501 `program_status` record trees and process/bell events; add heuristic adapters only if a critical agent lacks OSC 7501 support.
 - **Inline Kitty/Sixel image passthrough inside tiled splits**: incompatible with cell-diff TUI composition (the vendored Kitty decoder is still installed per VT thread so snapshots decode cleanly); defer passthrough until single/zoomed pane support is warranted.

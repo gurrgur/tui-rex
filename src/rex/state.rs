@@ -1320,7 +1320,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        for (block, pwd) in [("b1", "/home/me/work/rtui/src"), ("b2", "/home/me/work/rtui/tests"), ("b3", "/home/me/scratch/rtui"), ("b4", "/home/me/work/ignored")] {
+        for (block, pwd) in [("b1", "/home/me/work/tui-rex/src"), ("b2", "/home/me/work/tui-rex/tests"), ("b3", "/home/me/scratch/tui-rex"), ("b4", "/home/me/work/ignored")] {
             state.activity.hydrate_pwd(block, Some(pwd.into()));
         }
         state.activity.hydrate_status("b5", &[(String::new(), StatusRecord::parse(&json!({"app":"pi", "state":"working"}), true, now))]);
@@ -1328,10 +1328,10 @@ mod tests {
         state.active_session_id = Some("s1".into());
         let tabs = state.window_tabs(now);
         assert_eq!(tabs.iter().map(|w| (w.label.as_str(), w.named)).collect::<Vec<_>>(), [
-            ("work/rtui", false), ("scratch/rtui", false), ("Review", true), ("pi", false), ("Tab", false),
+            ("work/tui-rex", false), ("scratch/tui-rex", false), ("Review", true), ("pi", false), ("Tab", false),
         ]);
         let entries = state.goto_entries(now);
-        assert!(entries.iter().any(|e| e.block_id == "b2" && e.window_label == "work/rtui"));
+        assert!(entries.iter().any(|e| e.block_id == "b2" && e.window_label == "work/tui-rex"));
         assert_eq!(tab_directory(["/home/me/one", "/home/me/two"].into_iter()), Some("/home/me/one"));
     }
 

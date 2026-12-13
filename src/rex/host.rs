@@ -424,7 +424,7 @@ pub struct HostConfig {
     pub passive: bool,
     pub preferred_session: Option<String>,
     pub preferred_window: Option<String>,
-    /// Every chord rtui intercepts (checked against the server keymap for shadowed bindings).
+    /// Every chord tui-rex intercepts (checked against the server keymap for shadowed bindings).
     pub shortcut_specs: Vec<String>,
     /// One-time status notice shown on start (config warnings, legacy-terminal limits).
     pub startup_notice: Option<String>,
@@ -457,7 +457,7 @@ impl HostHandle {
             config.endpoint.clone(),
         ));
 
-        let thread_name = format!("rtui-host-{}", config.host_label.chars().take(12).collect::<String>());
+        let thread_name = format!("tui-rex-host-{}", config.host_label.chars().take(12).collect::<String>());
         let join = thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
@@ -490,7 +490,7 @@ impl HostHandle {
                 let local = LocalSet::new();
                 rt.block_on(local.run_until(run_host_loop(config, cmd_rx, snapshot_tx, wake_tx)));
             })
-            .expect("failed to spawn rtui-host thread");
+            .expect("failed to spawn tui-rex-host thread");
 
         Self {
             cmd_tx,
@@ -989,7 +989,7 @@ async fn run_connected_session(
 
     // Fetch server keymap, server.status (for local host_id deduplication), hosts.list (when
     // multi-host discovery is enabled), and queue background `SessionView` fetches (NEVER `Attach`
-    // background sessions, keeping rtui out of their ownership handoff queue per DESIGN §3).
+    // background sessions, keeping tui-rex out of their ownership handoff queue per DESIGN §3).
     refresh_shadowed_bindings(&mut client, &config.shortcut_specs, &mut shadowed_bindings).await;
     if let Ok(st) = call_timed(&mut client, ServerStatus::new()).await {
         channels.server_host_id = st.host_id.clone();
@@ -4226,7 +4226,7 @@ fn undo_hint() -> String {
         .unwrap_or_else(|| "Undo Close (palette)".to_owned())
 }
 
-/// Normalize a Rex or rtui key chord (e.g. `ctrl+b`, `Control+[KeyB]`, `alt+ctrl+a`) into a
+/// Normalize a Rex or tui-rex key chord (e.g. `ctrl+b`, `Control+[KeyB]`, `alt+ctrl+a`) into a
 /// canonical `(sorted_mods, key_token)` pair so shadow matching handles physical-key syntax and
 /// modifier aliases/reordering.
 fn normalize_chord(spec: &str) -> Option<(Vec<&'static str>, String)> {

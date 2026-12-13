@@ -425,7 +425,7 @@ fn draw_palette_overlay(
             }
         }
         _ if !goto_view && dest.is_none() && !snap.shadowed_bindings.is_empty() => format!(
-            "⚠ rtui shortcuts shadow rex bindings: {}",
+            "⚠ tui-rex shortcuts shadow rex bindings: {}",
             snap.shadowed_bindings.join(" · ")
         ),
         _ => "Enter run · ↑↓ select · Esc close".to_owned(),

@@ -80,12 +80,12 @@ impl Config {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
             && !xdg.trim().is_empty()
         {
-            return Some(PathBuf::from(xdg).join("rtui/config.toml"));
+            return Some(PathBuf::from(xdg).join("tui-rex/config.toml"));
         }
         std::env::var("HOME")
             .ok()
             .filter(|h| !h.trim().is_empty())
-            .map(|h| PathBuf::from(h).join(".config/rtui/config.toml"))
+            .map(|h| PathBuf::from(h).join(".config/tui-rex/config.toml"))
     }
 
     pub fn load(explicit: Option<&Path>) -> Result<Self> {

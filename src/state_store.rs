@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Ephemeral UI state persisted at `${XDG_STATE_HOME:-~/.local/state}/rtui/state.json`
-/// so restarting `rtui` reopens the user's last viewed host/session/window.
+/// Ephemeral UI state persisted at `${XDG_STATE_HOME:-~/.local/state}/tui-rex/state.json`
+/// so restarting `tui-rex` reopens the user's last viewed host/session/window.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct UiStateStore {
@@ -19,12 +19,12 @@ impl UiStateStore {
         if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
             && !xdg.trim().is_empty()
         {
-            return Some(PathBuf::from(xdg).join("rtui/state.json"));
+            return Some(PathBuf::from(xdg).join("tui-rex/state.json"));
         }
         std::env::var("HOME")
             .ok()
             .filter(|h| !h.trim().is_empty())
-            .map(|h| PathBuf::from(h).join(".local/state/rtui/state.json"))
+            .map(|h| PathBuf::from(h).join(".local/state/tui-rex/state.json"))
     }
 
     pub fn load_default() -> Self {
@@ -65,7 +65,7 @@ mod tests {
 
     #[test]
     fn roundtrips_state_store_and_handles_missing_file() {
-        let dir = std::env::temp_dir().join(format!("rtui-state-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tui-rex-state-test-{}", std::process::id()));
         let path = dir.join("state.json");
         let _ = std::fs::remove_dir_all(&dir);
 

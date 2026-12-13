@@ -110,7 +110,7 @@ pub fn spawn_native_clipboard(text: String) -> bool {
         };
         let bin_name = bin.to_owned();
         let _ = std::thread::Builder::new()
-            .name("rtui-clip".to_owned())
+            .name("tui-rex-clip".to_owned())
             .spawn(move || {
                 if let Some(mut stdin) = child.stdin.take() {
                     let _ = stdin.write_all(text.as_bytes());

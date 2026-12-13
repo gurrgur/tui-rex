@@ -1,11 +1,11 @@
 //! Step 0 of REDESIGN.md §3.4: feed recorded terminal byte sequences through crossterm's real
-//! parser (via a child process reading from a pty) and pin down how rtui's chord matcher sees
+//! parser (via a child process reading from a pty) and pin down how tui-rex's chord matcher sees
 //! them. Covers kitty CSI-u with/without alternate keys, tmux `extended-keys-format csi-u`, and
 //! legacy xterm encodings.
 #![cfg(unix)]
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
-use rtui::input::{
+use tui_rex::input::{
     keymap::Chord,
     keys::{key_event_to_rex_payload, restore_shift},
 };
@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-const PROBE_ENV: &str = "RTUI_KEYPROBE";
+const PROBE_ENV: &str = "TUI_REX_KEYPROBE";
 const C: KeyModifiers = KeyModifiers::CONTROL;
 const A: KeyModifiers = KeyModifiers::ALT;
 const S: KeyModifiers = KeyModifiers::SHIFT;
@@ -40,7 +40,7 @@ fn fixtures() -> Vec<Fixture> {
     let p = KeyCode::Char('p');
     let up_p = KeyCode::Char('P');
     vec![
-        // rtui pushes DISAMBIGUATE | REPORT_EVENT_TYPES | REPORT_ALTERNATE_KEYS.
+        // tui-rex pushes DISAMBIGUATE | REPORT_EVENT_TYPES | REPORT_ALTERNATE_KEYS.
         Fixture {
             name: "kitty alt-keys ctrl+shift+p",
             bytes: b"\x1b[112:80;6u",

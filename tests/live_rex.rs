@@ -3,7 +3,7 @@ use rexrs::api::{
     Direction as SplitDirection, Layout, Side,
     session::{Attach, Create, CreateInitialWindow, Destroy},
 };
-use rtui::{
+use tui_rex::{
     input::keys::key_event_to_rex_payload,
     rex::{
         activity::{BlockedKind, ProgramState, TerminalProgress},
@@ -36,7 +36,7 @@ async fn live_rex_vertical_slice_roundtrip() {
         return;
     }
     let endpoint = default_local_endpoint();
-    let mut admin = match connect_control(&endpoint, "rtui-test-admin", None).await {
+    let mut admin = match connect_control(&endpoint, "tui-rex-test-admin", None).await {
         Ok(c) => c,
         Err(err) => {
             eprintln!("skipping live_rex test: cannot connect to local rex: {err:#}");
@@ -45,7 +45,7 @@ async fn live_rex_vertical_slice_roundtrip() {
     };
 
     let mut create = Create::new();
-    create.label = Some("rtui-m1-test".to_owned());
+    create.label = Some("tui-rex-m1-test".to_owned());
     create.initial_windows = vec![CreateInitialWindow::new().layout(Layout::shell())];
     let created = admin.call(create).await.expect("create temp rex session");
     let session_id = created.session_id;
@@ -71,7 +71,7 @@ async fn run_roundtrip(endpoint: &str, session_id: &str) -> Result<(), String> {
         done_badge_ttl_secs: 3600,
         osc52_clipboard: true,
         osc52_max_bytes: 65_536,
-        client_label: "rtui-m1-test".to_owned(),
+        client_label: "tui-rex-m1-test".to_owned(),
     });
 
     // Wait for connected + initial snapshot frame.
@@ -107,9 +107,9 @@ async fn run_roundtrip(endpoint: &str, session_id: &str) -> Result<(), String> {
         cell_px: None,
     });
 
-    // Type a shell-agnostic printf so `RTUI_42` only appears after Enter executes it
-    // (works in sh/bash/zsh/fish; echoed input alone never contains `RTUI_42`).
-    for ch in "printf '%s_%s\\n' RTUI 42".chars() {
+    // Type a shell-agnostic printf so `TUI_REX_42` only appears after Enter executes it
+    // (works in sh/bash/zsh/fish; echoed input alone never contains `TUI_REX_42`).
+    for ch in "printf '%s_%s\\n' TUI_REX 42".chars() {
         let ev = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
         let payload = key_event_to_rex_payload(&ev, false).unwrap();
         host.send(HostCommand::Key(payload));
@@ -133,7 +133,7 @@ async fn run_roundtrip(endpoint: &str, session_id: &str) -> Result<(), String> {
                 .map(|row| row.iter().map(|c| c.text.as_str()).collect::<String>())
                 .collect::<Vec<_>>()
                 .join("\n");
-            if text.contains("RTUI_42") {
+            if text.contains("TUI_REX_42") {
                 saw_output = true;
             }
             if saw_output && saw_resize {
@@ -159,7 +159,7 @@ async fn run_roundtrip(endpoint: &str, session_id: &str) -> Result<(), String> {
             })
             .unwrap_or_default();
         return Err(format!(
-            "expected RTUI_42 (evaluated shell output) in rendered Frame (status={:?}, stream_error={:?})\nscreen:\n{screen}",
+            "expected TUI_REX_42 (evaluated shell output) in rendered Frame (status={:?}, stream_error={:?})\nscreen:\n{screen}",
             final_snap.status, final_snap.stream_error
         ));
     }
@@ -181,12 +181,12 @@ async fn live_rex_multipane_split_zoom_and_tabs() {
         return;
     }
     let endpoint = default_local_endpoint();
-    let Ok(mut admin) = connect_control(&endpoint, "rtui-m2-admin", None).await else {
+    let Ok(mut admin) = connect_control(&endpoint, "tui-rex-m2-admin", None).await else {
         return;
     };
 
     let mut create = Create::new();
-    create.label = Some("rtui-m2-test".to_owned());
+    create.label = Some("tui-rex-m2-test".to_owned());
     create.initial_windows = vec![CreateInitialWindow::new().layout(Layout::shell())];
     let created = admin.call(create).await.expect("create m2 test session");
     let session_id = created.session_id;
@@ -212,7 +212,7 @@ async fn run_m2_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         done_badge_ttl_secs: 3600,
         osc52_clipboard: true,
         osc52_max_bytes: 65_536,
-        client_label: "rtui-m2-test".to_owned(),
+        client_label: "tui-rex-m2-test".to_owned(),
     });
 
     // Wait for initial single-pane snapshot.
@@ -373,12 +373,12 @@ async fn live_rex_osc7501_activity_rollup_and_attention_jump() {
         return;
     }
     let endpoint = format!("unix://{}", sock.display());
-    let Ok(mut admin) = connect_control(&endpoint, "rtui-m3-admin", None).await else {
+    let Ok(mut admin) = connect_control(&endpoint, "tui-rex-m3-admin", None).await else {
         return;
     };
 
     let mut create = Create::new();
-    create.label = Some("rtui-m3-test".to_owned());
+    create.label = Some("tui-rex-m3-test".to_owned());
     create.initial_windows = vec![
         CreateInitialWindow::new().layout(Layout::shell()),
         CreateInitialWindow::new().layout(Layout::shell()),
@@ -407,7 +407,7 @@ async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         done_badge_ttl_secs: 3600,
         osc52_clipboard: true,
         osc52_max_bytes: 65_536,
-        client_label: "rtui-m3-test".to_owned(),
+        client_label: "tui-rex-m3-test".to_owned(),
     });
 
     // Wait for connected + 2 windows hydrated.
@@ -557,12 +557,12 @@ async fn live_rex_m4_yank_floating_layers_and_focus_history() {
         return;
     }
     let endpoint = default_local_endpoint();
-    let Ok(mut admin) = connect_control(&endpoint, "rtui-m4-admin", None).await else {
+    let Ok(mut admin) = connect_control(&endpoint, "tui-rex-m4-admin", None).await else {
         return;
     };
 
     let mut create = Create::new();
-    create.label = Some("rtui-m4-test".to_owned());
+    create.label = Some("tui-rex-m4-test".to_owned());
     create.initial_windows = vec![CreateInitialWindow::new().layout(Layout::shell())];
     let created = admin.call(create).await.expect("create m4 test session");
     let session_id = created.session_id;
@@ -588,7 +588,7 @@ async fn run_m4_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         done_badge_ttl_secs: 3600,
         osc52_clipboard: true,
         osc52_max_bytes: 65_536,
-        client_label: "rtui-m4-test".to_owned(),
+        client_label: "tui-rex-m4-test".to_owned(),
     });
 
     // Wait for initial pane.

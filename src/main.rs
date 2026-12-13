@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::Parser;
 use crossterm::event::{Event, EventStream};
 use futures_util::StreamExt;
-use rtui::{
+use tui_rex::{
     commands::set_chord_labels,
     config::{Config, detect_truecolor},
     input::keymap::Keymap,
@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 type ViewportUpdate = (HashMap<String, (u16, u16)>, Option<(u16, u16)>);
 
 #[derive(Debug, Parser)]
-#[command(name = "rtui", version, about = "Herdr-like TUI client for Rex")]
+#[command(name = "tui-rex", version, about = "Herdr-like TUI client for Rex")]
 struct Cli {
     /// Rex server endpoint (unix://..., ws://..., wss://...) or "local"
     #[arg(short = 'S', long)]
@@ -72,7 +72,7 @@ fn main() -> Result<()> {
     let (mut keymap, mut warnings) = cfg.keymap()?;
     let truecolor = detect_truecolor();
     let host_name = hostname_label();
-    let client_label = format!("rtui@{host_name}");
+    let client_label = format!("tui-rex@{host_name}");
 
     // Restore last session/window from state.json when targeting the same endpoint and no --session was passed.
     let same_endpoint = persisted.last_endpoint.as_deref() == Some(endpoint.as_str());

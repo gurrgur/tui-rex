@@ -179,7 +179,7 @@ impl Keymap {
         let mut user_owner: HashMap<Chord, Command> = HashMap::new();
         for (name, binding) in keys {
             if name == "prefix" {
-                warnings.push("[keys] prefix is no longer used: rtui has no prefix key".into());
+                warnings.push("[keys] prefix is no longer used: tui-rex has no prefix key".into());
                 continue;
             }
             let id = match LEGACY_NAMES.iter().find(|(old, _)| old == name) {
@@ -198,7 +198,7 @@ impl Keymap {
             let mut skipped_prefix = false;
             for spec in binding.specs() {
                 if spec.trim().to_ascii_lowercase().starts_with("prefix+") {
-                    warnings.push(format!("[keys] `{spec}` ignored: rtui has no prefix key"));
+                    warnings.push(format!("[keys] `{spec}` ignored: tui-rex has no prefix key"));
                     skipped_prefix = true;
                     continue;
                 }
@@ -270,7 +270,7 @@ impl Keymap {
         out
     }
 
-    /// Every bound chord, for checking which rex server bindings rtui shadows.
+    /// Every bound chord, for checking which rex server bindings tui-rex shadows.
     pub fn chord_specs(&self) -> Vec<String> {
         self.bindings.iter().map(|(c, _)| c.label()).collect()
     }

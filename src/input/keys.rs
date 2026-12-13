@@ -243,7 +243,7 @@ pub enum InputAction {
         block_id: Option<String>,
         dir: NavDirection,
     },
-    /// Detach and exit `rtui` cleanly.
+    /// Detach and exit `tui-rex` cleanly.
     Detach,
     /// Retry connecting or restarting errored streams.
     Retry,

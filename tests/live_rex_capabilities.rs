@@ -11,7 +11,7 @@ use rexrs::api::{
         TransferWindow, View, ViewLayoutNode, ViewResponse,
     },
 };
-use rtui::rex::transport::{ControlClient, connect_control, default_socket_path};
+use tui_rex::rex::transport::{ControlClient, connect_control, default_socket_path};
 use std::{
     future::Future,
     sync::{Arc, Mutex},
@@ -170,8 +170,8 @@ fn api_code<T>(res: rexrs::Result<T>) -> String {
 /// window alone (drag peeking relies on this); emptying a window closes it.
 #[tokio::test]
 async fn move_unfocused_block_across_windows() {
-    live("rtui-cap-move", |mut c, created| async move {
-        let sid = two_pane_session(&mut c, &created, "rtui-cap-move").await;
+    live("tui-rex-cap-move", |mut c, created| async move {
+        let sid = two_pane_session(&mut c, &created, "tui-rex-cap-move").await;
         let target_win = new_window(&mut c, &sid).await;
         let v = view(&mut c, &sid).await;
         let active_before = v.active_window_id.clone();
@@ -200,8 +200,8 @@ async fn move_unfocused_block_across_windows() {
 /// when the source window survives.
 #[tokio::test]
 async fn move_focused_block_activates_destination() {
-    live("rtui-cap-move-focused", |mut c, created| async move {
-        let sid = two_pane_session(&mut c, &created, "rtui-cap-move-focused").await;
+    live("tui-rex-cap-move-focused", |mut c, created| async move {
+        let sid = two_pane_session(&mut c, &created, "tui-rex-cap-move-focused").await;
         let target_win = new_window(&mut c, &sid).await;
         let v = view(&mut c, &sid).await;
         let src_win = windows(&v)[0].0.clone();
@@ -223,9 +223,9 @@ async fn move_focused_block_activates_destination() {
 /// §5.4: cross-session pane moves are not possible (blocked on `session.transfer_block`).
 #[tokio::test]
 async fn move_block_rejects_cross_session_anchor() {
-    live("rtui-cap-xsession", |mut c, created| async move {
-        let a = two_pane_session(&mut c, &created, "rtui-cap-xs-a").await;
-        let b = two_pane_session(&mut c, &created, "rtui-cap-xs-b").await;
+    live("tui-rex-cap-xsession", |mut c, created| async move {
+        let a = two_pane_session(&mut c, &created, "tui-rex-cap-xs-a").await;
+        let b = two_pane_session(&mut c, &created, "tui-rex-cap-xs-b").await;
         let block = windows(&view(&mut c, &a).await)[0].1[0].clone();
         let anchor = windows(&view(&mut c, &b).await)[0].1[0].clone();
         for sid in [&a, &b] {
@@ -239,9 +239,9 @@ async fn move_block_rejects_cross_session_anchor() {
 /// §5.4: the active window is shared session state, so drag peeking must stay client-local.
 #[tokio::test]
 async fn focus_window_is_shared_between_clients() {
-    live("rtui-cap-focus", |mut c, created| async move {
-        let mut other = connect("rtui-cap-focus-b").await.unwrap().expect("second client");
-        let sid = two_pane_session(&mut c, &created, "rtui-cap-focus").await;
+    live("tui-rex-cap-focus", |mut c, created| async move {
+        let mut other = connect("tui-rex-cap-focus-b").await.unwrap().expect("second client");
+        let sid = two_pane_session(&mut c, &created, "tui-rex-cap-focus").await;
         other.call(Attach::new(&sid)).await.expect("attach other");
         let win = new_window(&mut c, &sid).await;
         c.call(FocusWindow::new(&sid, &win)).await.expect("focus_window");
@@ -254,9 +254,9 @@ async fn focus_window_is_shared_between_clients() {
 /// §5.6: transferring a session's last window leaves the source session alive and empty.
 #[tokio::test]
 async fn transfer_last_window_keeps_source_session() {
-    live("rtui-cap-transfer", |mut c, created| async move {
-        let a = two_pane_session(&mut c, &created, "rtui-cap-tr-a").await;
-        let b = two_pane_session(&mut c, &created, "rtui-cap-tr-b").await;
+    live("tui-rex-cap-transfer", |mut c, created| async move {
+        let a = two_pane_session(&mut c, &created, "tui-rex-cap-tr-a").await;
+        let b = two_pane_session(&mut c, &created, "tui-rex-cap-tr-b").await;
         let win = windows(&view(&mut c, &a).await)[0].0.clone();
         c.call(TransferWindow::new(&a, &win, &b)).await.expect("transfer_window");
         assert!(windows(&view(&mut c, &b).await).iter().any(|(w, _)| *w == win), "window arrives");
@@ -270,13 +270,13 @@ async fn transfer_last_window_keeps_source_session() {
 /// the mover must be attached (`conflict` otherwise), and self-targets are `bad_request`.
 #[tokio::test]
 async fn session_move_semantics() {
-    live("rtui-cap-order", |mut c, created| async move {
-        let a = two_pane_session(&mut c, &created, "rtui-cap-ord-a").await;
-        let _b = two_pane_session(&mut c, &created, "rtui-cap-ord-b").await;
-        let z = two_pane_session(&mut c, &created, "rtui-cap-ord-c").await;
+    live("tui-rex-cap-order", |mut c, created| async move {
+        let a = two_pane_session(&mut c, &created, "tui-rex-cap-ord-a").await;
+        let _b = two_pane_session(&mut c, &created, "tui-rex-cap-ord-b").await;
+        let z = two_pane_session(&mut c, &created, "tui-rex-cap-ord-c").await;
         c.call(Move::new(&z).before_session_id(&a)).await.expect("session.move");
 
-        let mut other = connect("rtui-cap-order-b").await.unwrap().expect("second client");
+        let mut other = connect("tui-rex-cap-order-b").await.unwrap().expect("second client");
         let order = session_order(&mut other).await;
         let (iz, ia) = (order.iter().position(|s| *s == z), order.iter().position(|s| *s == a));
         assert_eq!(iz.map(|i| i + 1), ia, "moved session sits directly before target, for all clients");

@@ -1317,29 +1317,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rtui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "clap",
- "crossterm 0.29.0",
- "futures-util",
- "ghostty-vt",
- "libc",
- "ratatui",
- "rexrs",
- "rustls",
- "serde",
- "serde_json",
- "socket2",
- "tokio",
- "tokio-tungstenite",
- "toml",
- "url",
-]
-
-[[package]]
 name = "rustc_version"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1841,6 +1818,29 @@ name = "toml_write"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
+
+[[package]]
+name = "tui-rex"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "clap",
+ "crossterm 0.29.0",
+ "futures-util",
+ "ghostty-vt",
+ "libc",
+ "ratatui",
+ "rexrs",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "tokio-tungstenite",
+ "toml",
+ "url",
+]
 
 [[package]]
 name = "tungstenite"

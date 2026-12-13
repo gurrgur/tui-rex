@@ -339,7 +339,7 @@ impl RenderThread {
         let worker_box = mailbox.clone();
 
         let join = thread::Builder::new()
-            .name("rtui-render".to_owned())
+            .name("tui-rex-render".to_owned())
             .spawn(move || {
                 let backend = CrosstermBackend::new(io::stdout());
                 let Ok(mut terminal) = Terminal::new(backend) else {
@@ -513,7 +513,7 @@ fn format_osc9_payload(raw: &str) -> String {
         return safe;
     }
     if safe.as_bytes()[0].is_ascii_digit() {
-        format!("rtui: {safe}")
+        format!("tui-rex: {safe}")
     } else {
         safe
     }
