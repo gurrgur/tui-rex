@@ -1,8 +1,12 @@
 use crate::{
-    input::keys::{ContextMenuItem, UiMode, filtered_goto_entries, resolve_goto_selection},
+    input::keys::{
+        ContextMenuItem, UiMode, filtered_goto_entries, filtered_rex_prompt_items,
+        resolve_goto_selection,
+    },
     rex::{
         activity::{GotoFilter, ProgramState},
         host::HostSnapshot,
+        prompt::{RexPrompt, RexPromptKind},
         terminal::CursorShape,
     },
     ui::{
@@ -31,6 +35,7 @@ const HELP_ENTRIES: &[(&str, &str)] = &[
     ("h / j / k / l", "Focus pane left / down / up / right"),
     ("H / J / K / L", "Swap pane left / down / up / right"),
     ("z", "Toggle zoom on focused pane"),
+    ("f", "Float focused pane / minimize floating layer"),
     ("x / X", "Close focused pane / active tab"),
     ("u", "Undo last close (pane, tab, or session)"),
     ("n / p / 1..9 / Tab", "Next / prev / numbered / last tab"),
@@ -118,6 +123,29 @@ pub fn draw_overlay(
         UiMode::Confirm { message, .. } => {
             draw_confirm_overlay(f, total, message);
             None
+        }
+        UiMode::RexPrompt {
+            input,
+            cursor,
+            filter,
+            selected_idx,
+            selected_ids,
+            ..
+        } => {
+            if let Some(prompt) = snap.active_prompt.as_ref() {
+                draw_rex_prompt_overlay(
+                    f,
+                    total,
+                    prompt,
+                    input,
+                    *cursor,
+                    filter,
+                    *selected_idx,
+                    selected_ids,
+                )
+            } else {
+                None
+            }
         }
         UiMode::Terminal
         | UiMode::Prefix
@@ -620,5 +648,204 @@ fn draw_context_menu(
         }
         let text = sanitize_label(&format!(" {}", item.label), iw);
         buf.set_string(inner.x, y, text, style);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_rex_prompt_overlay(
+    f: &mut RatatuiFrame<'_>,
+    total: Rect,
+    prompt: &RexPrompt,
+    input: &str,
+    cursor: usize,
+    filter: &str,
+    selected_idx: usize,
+    selected_ids: &[String],
+) -> Option<OuterCursor> {
+    let title = match prompt.action.as_deref() {
+        Some(act) => format!(" {} ({}) ", sanitize_label(&prompt.title, 44), sanitize_label(act, 20)),
+        None => format!(" {} ", sanitize_label(&prompt.title, 56)),
+    };
+
+    match &prompt.kind {
+        RexPromptKind::Input => {
+            let h = if prompt.rejection.is_some() { 6 } else { 5 };
+            let area = centered_rect(total, 64, h);
+            f.render_widget(Clear, area);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .title(title)
+                .border_style(Style::default().fg(Color::Magenta));
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            if inner.width == 0 || inner.height == 0 {
+                return None;
+            }
+            let iw = usize::from(inner.width);
+            let buf = f.buffer_mut();
+
+            if input.is_empty()
+                && let Some(ph) = prompt.placeholder.as_deref()
+            {
+                buf.set_string(
+                    inner.x,
+                    inner.y,
+                    sanitize_label(ph, iw),
+                    Style::default().fg(Color::DarkGray),
+                );
+            } else {
+                buf.set_string(
+                    inner.x,
+                    inner.y,
+                    sanitize_label(input, iw),
+                    Style::default().fg(Color::White),
+                );
+            }
+            if let Some(rej) = prompt.rejection.as_deref()
+                && inner.height >= 2
+            {
+                buf.set_string(
+                    inner.x,
+                    inner.y + 1,
+                    sanitize_label(rej, iw),
+                    Style::default().fg(Color::Red),
+                );
+            }
+            let hint_y = inner.y + inner.height.saturating_sub(1);
+            if hint_y > inner.y {
+                let confirm_lbl = prompt.confirm.as_deref().unwrap_or("submit");
+                buf.set_string(
+                    inner.x,
+                    hint_y,
+                    sanitize_label(&format!("Enter: {confirm_lbl} · Esc: cancel"), iw),
+                    Style::default().fg(Color::DarkGray),
+                );
+            }
+            let clamped = cursor.min(input.len());
+            let prefix_cols = sanitize_label(&input[..clamped], iw).chars().count();
+            Some(OuterCursor {
+                x: inner.x + prefix_cols.min(iw.saturating_sub(1)) as u16,
+                y: inner.y,
+                blinking: true,
+                shape: CursorShape::Bar,
+            })
+        }
+        RexPromptKind::Pick {
+            multiple,
+            allow_other,
+            items,
+        } => {
+            let area = centered_rect(total, 68, 18);
+            f.render_widget(Clear, area);
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .title(title)
+                .border_style(Style::default().fg(Color::Magenta));
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            if inner.width < 8 || inner.height < 4 {
+                return None;
+            }
+            let iw = usize::from(inner.width);
+            let buf = f.buffer_mut();
+
+            let filter_bar = if filter.is_empty() {
+                prompt
+                    .placeholder
+                    .clone()
+                    .unwrap_or_else(|| "Type to filter...".to_owned())
+            } else {
+                format!("Filter: {filter}_")
+            };
+            buf.set_string(
+                inner.x,
+                inner.y,
+                sanitize_label(&filter_bar, iw),
+                Style::default().fg(if filter.is_empty() {
+                    Color::DarkGray
+                } else {
+                    Color::Yellow
+                }),
+            );
+
+            let matches = filtered_rex_prompt_items(items, filter);
+            let list_y = inner.y + 1;
+            let list_h = usize::from(inner.height.saturating_sub(2));
+            let sel = selected_idx.min(matches.len().saturating_sub(1));
+            let scroll = if sel >= list_h && list_h > 0 {
+                sel + 1 - list_h
+            } else {
+                0
+            };
+
+            if matches.is_empty() {
+                let msg = if *allow_other && !filter.trim().is_empty() {
+                    format!("Press Enter to submit `{}`", sanitize_label(filter, 32))
+                } else {
+                    "No matching items.".to_owned()
+                };
+                buf.set_string(
+                    inner.x,
+                    list_y,
+                    sanitize_label(&msg, iw),
+                    Style::default().fg(Color::DarkGray),
+                );
+            } else {
+                for (row_off, (_, item)) in matches.iter().skip(scroll).take(list_h).enumerate() {
+                    let y = list_y + row_off as u16;
+                    let is_sel = scroll + row_off == sel;
+                    let style = if is_sel {
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::Magenta)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::White)
+                    };
+                    for x in inner.x..inner.x + inner.width {
+                        if let Some(cell) = buf.cell_mut((x, y)) {
+                            cell.set_symbol(" ").set_style(style);
+                        }
+                    }
+                    let check = if *multiple {
+                        if selected_ids.contains(&item.id) {
+                            "[x] "
+                        } else {
+                            "[ ] "
+                        }
+                    } else {
+                        "  "
+                    };
+                    let mut line = format!("{check}{}", item.title);
+                    if let Some(sub) = item.subtitle.as_deref() {
+                        line.push_str(&format!(" — {sub}"));
+                    }
+                    if let Some(det) = item.detail.as_deref() {
+                        line.push_str(&format!(" [{det}]"));
+                    }
+                    buf.set_string(inner.x, y, sanitize_label(&line, iw), style);
+                }
+            }
+
+            let footer_y = inner.y + inner.height - 1;
+            let footer = if let Some(rej) = prompt.rejection.as_deref() {
+                rej.to_owned()
+            } else if *multiple {
+                "↑/↓: move · Space: toggle · Enter: submit · Esc: cancel".to_owned()
+            } else {
+                "↑/↓: move · Enter: select · Esc: cancel".to_owned()
+            };
+            buf.set_string(
+                inner.x,
+                footer_y,
+                sanitize_label(&footer, iw),
+                Style::default().fg(if prompt.rejection.is_some() {
+                    Color::Red
+                } else {
+                    Color::DarkGray
+                }),
+            );
+            None
+        }
     }
 }

@@ -31,6 +31,18 @@ enum ActiveDrag {
         last_cell: (u16, u16),
         moved: bool,
     },
+    FloatingMove {
+        layer_id: String,
+        start_bounds: [f64; 4],
+        anchor_col: u16,
+        anchor_row: u16,
+    },
+    FloatingResize {
+        layer_id: String,
+        start_bounds: [f64; 4],
+        anchor_col: u16,
+        anchor_row: u16,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -226,6 +238,64 @@ impl MouseController {
                     tab.window_id.clone(),
                 ))]);
             }
+            if let Some(chip) = layout
+                .minimized_layer_chips
+                .iter()
+                .find(|c| rect_contains(c.rect, col, row))
+            {
+                return MouseOutcome::Actions(vec![InputAction::Host(
+                    HostCommand::SetLayerState {
+                        layer_id: chip.layer_id.clone(),
+                        minimized: false,
+                        focus: true,
+                    },
+                )]);
+            }
+
+            // 3b. Floating layer title bar / minimize / corner resize handle (top-to-bottom).
+            if let Some(layer) = layout.floating_layer_at(col, row) {
+                if layer
+                    .minimize_btn
+                    .is_some_and(|r| rect_contains(r, col, row))
+                {
+                    return MouseOutcome::Actions(vec![InputAction::Host(
+                        HostCommand::SetLayerState {
+                            layer_id: layer.layer_id.clone(),
+                            minimized: true,
+                            focus: false,
+                        },
+                    )]);
+                }
+                if layer
+                    .resize_handle
+                    .is_some_and(|r| rect_contains(r, col, row))
+                {
+                    self.drag = Some(ActiveDrag::FloatingResize {
+                        layer_id: layer.layer_id.clone(),
+                        start_bounds: layer.bounds,
+                        anchor_col: col,
+                        anchor_row: row,
+                    });
+                    return MouseOutcome::Actions(vec![InputAction::Host(
+                        HostCommand::RaiseLayer {
+                            layer_id: layer.layer_id.clone(),
+                        },
+                    )]);
+                }
+                if rect_contains(layer.title_bar_rect, col, row) {
+                    self.drag = Some(ActiveDrag::FloatingMove {
+                        layer_id: layer.layer_id.clone(),
+                        start_bounds: layer.bounds,
+                        anchor_col: col,
+                        anchor_row: row,
+                    });
+                    return MouseOutcome::Actions(vec![InputAction::Host(
+                        HostCommand::RaiseLayer {
+                            layer_id: layer.layer_id.clone(),
+                        },
+                    )]);
+                }
+            }
 
             // 4. Split divider drag.
             if let Some(div) = layout.divider_at(col, row) {
@@ -394,8 +464,10 @@ impl MouseController {
             let label = pane_info
                 .map(|p| p.label.clone())
                 .unwrap_or_else(|| "pane".into());
-            let is_zoomed = snap.zoomed_block_id.as_deref() == Some(pane.block_id.as_str());
-            let items = vec![
+            let is_zoomed = snap.zoomed_block_id.as_deref() == Some(pane.block_id.as_str())
+                || snap.floating_zoomed_block_id.as_deref() == Some(pane.block_id.as_str());
+            let floating_lid = pane_info.and_then(|p| p.floating_layer_id.clone());
+            let mut items = vec![
                 ContextMenuItem {
                     label: "Split right".into(),
                     action: ContextMenuAction::SplitRight {
@@ -414,6 +486,21 @@ impl MouseController {
                         block_id: pane.block_id.clone(),
                     },
                 },
+            ];
+            if let Some(lid) = floating_lid {
+                items.push(ContextMenuItem {
+                    label: "Minimize layer".into(),
+                    action: ContextMenuAction::MinimizeLayer { layer_id: lid },
+                });
+            } else {
+                items.push(ContextMenuItem {
+                    label: "Float pane".into(),
+                    action: ContextMenuAction::FloatBlock {
+                        block_id: pane.block_id.clone(),
+                    },
+                });
+            }
+            items.extend([
                 ContextMenuItem {
                     label: "Copy / Yank mode".into(),
                     action: ContextMenuAction::EnterCopyMode {
@@ -443,7 +530,7 @@ impl MouseController {
                     label: "Undo close".into(),
                     action: ContextMenuAction::UndoClose,
                 },
-            ];
+            ]);
             router.open_context_menu("Pane".into(), col, row, items);
             return MouseOutcome::Actions(vec![
                 InputAction::Host(HostCommand::FocusBlock {
@@ -466,15 +553,21 @@ impl MouseController {
                     moved: false,
                 });
             }
-            return MouseOutcome::Actions(vec![
-                InputAction::Host(HostCommand::ClearSelection {
-                    block_id: pane.block_id.clone(),
-                }),
-                InputAction::Host(HostCommand::FocusBlock {
-                    block_id: pane.block_id.clone(),
-                    take_ownership: true,
-                }),
-            ]);
+            let mut acts = vec![InputAction::Host(HostCommand::ClearSelection {
+                block_id: pane.block_id.clone(),
+            })];
+            if let Some(lid) = snap
+                .panes
+                .get(&pane.block_id)
+                .and_then(|p| p.floating_layer_id.clone())
+            {
+                acts.push(InputAction::Host(HostCommand::RaiseLayer { layer_id: lid }));
+            }
+            acts.push(InputAction::Host(HostCommand::FocusBlock {
+                block_id: pane.block_id.clone(),
+                take_ownership: true,
+            }));
+            return MouseOutcome::Actions(acts);
         }
 
         MouseOutcome::None
@@ -573,6 +666,48 @@ impl MouseController {
                     rectangular: mods.contains(KeyModifiers::ALT),
                 })])
             }
+            Some(ActiveDrag::FloatingMove {
+                layer_id,
+                start_bounds,
+                anchor_col,
+                anchor_row,
+            }) => {
+                let vp = layout.viewport_rect;
+                if vp.width == 0 || vp.height == 0 {
+                    return MouseOutcome::None;
+                }
+                let dx = (f64::from(col) - f64::from(*anchor_col)) / f64::from(vp.width);
+                let dy = (f64::from(row) - f64::from(*anchor_row)) / f64::from(vp.height);
+                let w = start_bounds[2];
+                let h = start_bounds[3];
+                let nx = (start_bounds[0] + dx).clamp(0.0, (1.0 - w).max(0.0));
+                let ny = (start_bounds[1] + dy).clamp(0.0, (1.0 - h).max(0.0));
+                MouseOutcome::Actions(vec![InputAction::Host(HostCommand::ResizeLayer {
+                    layer_id: layer_id.clone(),
+                    bounds: [nx, ny, w, h],
+                })])
+            }
+            Some(ActiveDrag::FloatingResize {
+                layer_id,
+                start_bounds,
+                anchor_col,
+                anchor_row,
+            }) => {
+                let vp = layout.viewport_rect;
+                if vp.width == 0 || vp.height == 0 {
+                    return MouseOutcome::None;
+                }
+                let dx = (f64::from(col) - f64::from(*anchor_col)) / f64::from(vp.width);
+                let dy = (f64::from(row) - f64::from(*anchor_row)) / f64::from(vp.height);
+                let x = start_bounds[0];
+                let y = start_bounds[1];
+                let nw = (start_bounds[2] + dx).clamp(0.15, (1.0 - x).max(0.15));
+                let nh = (start_bounds[3] + dy).clamp(0.15, (1.0 - y).max(0.15));
+                MouseOutcome::Actions(vec![InputAction::Host(HostCommand::ResizeLayer {
+                    layer_id: layer_id.clone(),
+                    bounds: [x, y, nw, nh],
+                })])
+            }
             None => MouseOutcome::None,
         }
     }
@@ -587,7 +722,10 @@ impl MouseController {
         snap: &HostSnapshot,
     ) -> MouseOutcome {
         match self.drag.take() {
-            Some(ActiveDrag::Sidebar) | Some(ActiveDrag::Divider(_)) => MouseOutcome::None,
+            Some(ActiveDrag::Sidebar)
+            | Some(ActiveDrag::Divider(_))
+            | Some(ActiveDrag::FloatingMove { .. })
+            | Some(ActiveDrag::FloatingResize { .. }) => MouseOutcome::None,
             Some(ActiveDrag::PaneMouse {
                 block_id,
                 button: pressed_btn,

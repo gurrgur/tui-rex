@@ -193,6 +193,9 @@ async fn run_input_loop(
                         host.send(cmd);
                     }
                 }
+                if router.sync_rex_prompt(&snap) {
+                    mailbox.set_mode(router.mode().clone());
+                }
                 mailbox.push_snapshot(snap);
             }
             ev = events.next() => {
@@ -232,6 +235,9 @@ async fn run_input_loop(
                     for cmd in cmds {
                         host.send(cmd);
                     }
+                }
+                if router.sync_rex_prompt(&snap) {
+                    mailbox.set_mode(router.mode().clone());
                 }
                 mailbox.push_snapshot(snap);
             }

@@ -3,6 +3,7 @@ use crate::{
     rex::{
         activity::{GotoEntry, GotoFilter},
         host::{HostCommand, HostSnapshot, ScrollAction, YankScope},
+        prompt::{RexPromptAnswer, RexPromptItem, RexPromptKind},
     },
     ui::{
         layout::{NavDirection, find_resize_border},
@@ -51,6 +52,8 @@ pub enum ContextMenuAction {
     SplitRight { block_id: String },
     SplitDown { block_id: String },
     ToggleZoom { block_id: String },
+    FloatBlock { block_id: String },
+    MinimizeLayer { layer_id: String },
     EnterCopyMode { block_id: String },
     YankScreen { block_id: String },
     DisownBlock { block_id: String },
@@ -129,6 +132,15 @@ pub enum UiMode {
         action: ConfirmAction,
         message: String,
     },
+    /// Interactive `rex.ui` server prompt dialog (`input` or `pick`, API >= 17).
+    RexPrompt {
+        call_id: String,
+        input: String,
+        cursor: usize,
+        filter: String,
+        selected_idx: usize,
+        selected_ids: Vec<String>,
+    },
 }
 
 impl UiMode {
@@ -140,6 +152,7 @@ impl UiMode {
                 | Self::Goto { .. }
                 | Self::Prompt { .. }
                 | Self::Confirm { .. }
+                | Self::RexPrompt { .. }
         )
     }
 
@@ -154,9 +167,36 @@ impl UiMode {
             Self::Goto { .. } => Some("GOTO"),
             Self::Prompt { .. } => Some("PROMPT"),
             Self::Confirm { .. } => Some("CONFIRM"),
+            Self::RexPrompt { .. } => Some("REX PROMPT"),
             Self::Terminal => None,
         }
     }
+}
+
+/// Filter `pick` items of an interactive `rex.ui` prompt by `filter` (case-insensitive substring).
+pub fn filtered_rex_prompt_items<'a>(
+    items: &'a [RexPromptItem],
+    filter: &str,
+) -> Vec<(usize, &'a RexPromptItem)> {
+    let q = filter.trim().to_lowercase();
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            if q.is_empty() {
+                return true;
+            }
+            item.title.to_lowercase().contains(&q)
+                || item
+                    .subtitle
+                    .as_deref()
+                    .is_some_and(|s| s.to_lowercase().contains(&q))
+                || item
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.to_lowercase().contains(&q))
+        })
+        .collect()
 }
 
 /// Resolve the highlighted session index in Navigate mode from a stable `selected_session_id`.
@@ -346,6 +386,47 @@ impl InputRouter {
         None
     }
 
+    /// Synchronize `UiMode::RexPrompt` with `snap.active_prompt`: opens automatically when a new
+    /// `rex.ui` prompt arrives and dismisses automatically when the server ends it (answered on
+    /// another device, timed out, or cancelled). Returns `true` if `self.mode` changed.
+    pub fn sync_rex_prompt(&mut self, snap: &HostSnapshot) -> bool {
+        match (&self.mode, snap.active_prompt.as_ref()) {
+            (UiMode::RexPrompt { call_id, .. }, Some(prompt)) if call_id == &prompt.call_id => {
+                false
+            }
+            (_, Some(prompt)) => {
+                let init_input = prompt.value.clone().unwrap_or_default();
+                let cursor = init_input.len();
+                let selected_ids = match &prompt.kind {
+                    RexPromptKind::Pick {
+                        multiple: true,
+                        items,
+                        ..
+                    } => items
+                        .iter()
+                        .filter(|i| i.selected)
+                        .map(|i| i.id.clone())
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                self.mode = UiMode::RexPrompt {
+                    call_id: prompt.call_id.clone(),
+                    input: init_input,
+                    cursor,
+                    filter: String::new(),
+                    selected_idx: 0,
+                    selected_ids,
+                };
+                true
+            }
+            (UiMode::RexPrompt { .. }, None) => {
+                self.mode = UiMode::Terminal;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn close_overlay(&mut self) {
         if self.mode.is_overlay() {
             self.mode = UiMode::Terminal;
@@ -424,6 +505,16 @@ impl InputRouter {
             ContextMenuAction::ToggleZoom { block_id } => {
                 InputAction::Host(HostCommand::ToggleZoom {
                     block_id: Some(block_id),
+                })
+            }
+            ContextMenuAction::FloatBlock { block_id } => {
+                InputAction::Host(HostCommand::FloatBlock { block_id })
+            }
+            ContextMenuAction::MinimizeLayer { layer_id } => {
+                InputAction::Host(HostCommand::SetLayerState {
+                    layer_id,
+                    minimized: true,
+                    focus: false,
                 })
             }
             ContextMenuAction::EnterCopyMode { block_id } => {
@@ -592,6 +683,16 @@ impl InputRouter {
                 search_query.push_str(&clean);
                 InputAction::ModeChanged
             }
+            UiMode::RexPrompt { input, cursor, .. } => {
+                let clean = sanitize_label(text, 256);
+                if clean.is_empty() {
+                    return InputAction::None;
+                }
+                let at = (*cursor).min(input.len());
+                input.insert_str(at, &clean);
+                *cursor = at + clean.len();
+                InputAction::ModeChanged
+            }
             _ => InputAction::None,
         }
     }
@@ -665,6 +766,7 @@ impl InputRouter {
             UiMode::Goto { .. } => self.handle_goto_key(event, snap),
             UiMode::Prompt { .. } => self.handle_prompt_key(event),
             UiMode::Confirm { .. } => self.handle_confirm_key(event),
+            UiMode::RexPrompt { .. } => self.handle_rex_prompt_key(event, snap),
         }
     }
 
@@ -745,6 +847,27 @@ impl InputRouter {
             KeyCode::Char('L') if no_ctrl_alt => InputAction::SwapDirection(NavDirection::Right),
             KeyCode::Char('z') if no_ctrl_alt => {
                 InputAction::Host(HostCommand::ToggleZoom { block_id: None })
+            }
+            KeyCode::Char('f') if no_ctrl_alt => {
+                if let Some(target) = snap.target.as_ref() {
+                    let floating_lid = snap
+                        .panes
+                        .get(&target.block_id)
+                        .and_then(|p| p.floating_layer_id.clone());
+                    if let Some(layer_id) = floating_lid {
+                        InputAction::Host(HostCommand::SetLayerState {
+                            layer_id,
+                            minimized: true,
+                            focus: false,
+                        })
+                    } else {
+                        InputAction::Host(HostCommand::FloatBlock {
+                            block_id: target.block_id.clone(),
+                        })
+                    }
+                } else {
+                    InputAction::ModeChanged
+                }
             }
             KeyCode::Char('u') if no_ctrl_alt => InputAction::Host(HostCommand::UndoClose),
             KeyCode::Char('n') if no_ctrl_alt => InputAction::Host(HostCommand::NextWindow),
@@ -1777,6 +1900,160 @@ impl InputRouter {
                 InputAction::ModeChanged
             }
             _ => InputAction::None,
+        }
+    }
+
+    fn handle_rex_prompt_key(&mut self, event: KeyEvent, snap: &HostSnapshot) -> InputAction {
+        let Some(prompt) = snap.active_prompt.as_ref() else {
+            self.mode = UiMode::Terminal;
+            return InputAction::ModeChanged;
+        };
+        let UiMode::RexPrompt {
+            call_id,
+            input,
+            cursor,
+            filter,
+            selected_idx,
+            selected_ids,
+        } = &mut self.mode
+        else {
+            return InputAction::None;
+        };
+        let cid = call_id.clone();
+        let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = event.modifiers.contains(KeyModifiers::ALT);
+
+        if event.code == KeyCode::Esc {
+            self.mode = UiMode::Terminal;
+            return InputAction::Host(HostCommand::ReplyPrompt {
+                call_id: cid,
+                answer: RexPromptAnswer::Cancelled,
+            });
+        }
+
+        match &prompt.kind {
+            RexPromptKind::Input => {
+                match event.code {
+                    KeyCode::Enter => {
+                        let val = input.clone();
+                        self.mode = UiMode::Terminal;
+                        return InputAction::Host(HostCommand::ReplyPrompt {
+                            call_id: cid,
+                            answer: RexPromptAnswer::Text(val),
+                        });
+                    }
+                    KeyCode::Left => *cursor = prev_grapheme_boundary(input, *cursor),
+                    KeyCode::Right => *cursor = next_grapheme_boundary(input, *cursor),
+                    KeyCode::Home => *cursor = 0,
+                    KeyCode::End => *cursor = input.len(),
+                    KeyCode::Char('a') if ctrl => *cursor = 0,
+                    KeyCode::Char('e') if ctrl => *cursor = input.len(),
+                    KeyCode::Char('u') if ctrl => {
+                        input.drain(..*cursor);
+                        *cursor = 0;
+                    }
+                    KeyCode::Char('w') if ctrl => {
+                        let start = prev_word_boundary(input, *cursor);
+                        input.drain(start..*cursor);
+                        *cursor = start;
+                    }
+                    KeyCode::Backspace => {
+                        if *cursor > 0 {
+                            let prev = prev_grapheme_boundary(input, *cursor);
+                            input.drain(prev..*cursor);
+                            *cursor = prev;
+                        }
+                    }
+                    KeyCode::Delete => {
+                        if *cursor < input.len() {
+                            let next = next_grapheme_boundary(input, *cursor);
+                            input.drain(*cursor..next);
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt => {
+                        let clean = sanitize_label(&c.to_string(), 4);
+                        if !clean.is_empty() {
+                            input.insert_str(*cursor, &clean);
+                            *cursor += clean.len();
+                        }
+                    }
+                    _ => {}
+                }
+                InputAction::ModeChanged
+            }
+            RexPromptKind::Pick {
+                multiple,
+                allow_other,
+                items,
+            } => {
+                let matches = filtered_rex_prompt_items(items, filter);
+                let count = matches.len();
+                if count > 0 && *selected_idx >= count {
+                    *selected_idx = count - 1;
+                }
+                match event.code {
+                    KeyCode::Enter => {
+                        if *multiple {
+                            // Preserve original offer order for multi-select IDs.
+                            let ordered: Vec<String> = items
+                                .iter()
+                                .filter(|i| selected_ids.contains(&i.id))
+                                .map(|i| i.id.clone())
+                                .collect();
+                            self.mode = UiMode::Terminal;
+                            return InputAction::Host(HostCommand::ReplyPrompt {
+                                call_id: cid,
+                                answer: RexPromptAnswer::Ids(ordered),
+                            });
+                        } else if let Some((_, chosen)) = matches.get(*selected_idx) {
+                            let id = chosen.id.clone();
+                            self.mode = UiMode::Terminal;
+                            return InputAction::Host(HostCommand::ReplyPrompt {
+                                call_id: cid,
+                                answer: RexPromptAnswer::Ids(vec![id]),
+                            });
+                        } else if *allow_other && !filter.trim().is_empty() {
+                            let other = filter.trim().to_owned();
+                            self.mode = UiMode::Terminal;
+                            return InputAction::Host(HostCommand::ReplyPrompt {
+                                call_id: cid,
+                                answer: RexPromptAnswer::Text(other),
+                            });
+                        }
+                    }
+                    KeyCode::Down => {
+                        if count > 0 {
+                            *selected_idx = (*selected_idx + 1).min(count - 1);
+                        }
+                    }
+                    KeyCode::Up => {
+                        *selected_idx = selected_idx.saturating_sub(1);
+                    }
+                    KeyCode::Char(' ') if *multiple => {
+                        if let Some((_, item)) = matches.get(*selected_idx) {
+                            if let Some(pos) = selected_ids.iter().position(|id| id == &item.id) {
+                                selected_ids.remove(pos);
+                            } else {
+                                selected_ids.push(item.id.clone());
+                            }
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        filter.pop();
+                        *selected_idx = 0;
+                    }
+                    KeyCode::Char('u') if ctrl => {
+                        filter.clear();
+                        *selected_idx = 0;
+                    }
+                    KeyCode::Char(c) if !ctrl && !alt => {
+                        filter.push(c);
+                        *selected_idx = 0;
+                    }
+                    _ => {}
+                }
+                InputAction::ModeChanged
+            }
         }
     }
 

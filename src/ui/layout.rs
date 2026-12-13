@@ -1,6 +1,10 @@
-use crate::rex::terminal::{CellWidthKind, Frame};
+use crate::rex::{
+    state::FloatingLayerInfo,
+    terminal::{CellWidthKind, Frame},
+};
 use ratatui::layout::Rect;
 use rexrs::api::{Direction as SplitDirection, session::ViewLayoutNode};
+use std::collections::HashMap;
 
 pub const MIN_SIDEBAR_WIDTH: u16 = 14;
 pub const MAX_SIDEBAR_WIDTH: u16 = 50;
@@ -79,6 +83,28 @@ pub struct ContextMenuRowSlot {
     pub rect: Rect,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MinimizedLayerChipSlot {
+    pub layer_id: String,
+    pub rect: Rect,
+}
+
+/// Geometry of one visible Rex floating layer (API >= 13), rendered as a bordered overlay above
+/// tiled panes in back-to-front z-order.
+#[derive(Clone, Debug)]
+pub struct FloatingLayerSlot {
+    pub layer_id: String,
+    pub title: String,
+    pub outer_rect: Rect,
+    pub inner_rect: Rect,
+    pub title_bar_rect: Rect,
+    pub minimize_btn: Option<Rect>,
+    pub resize_handle: Option<Rect>,
+    pub bounds: [f64; 4],
+    pub panes: Vec<PaneSlot>,
+    pub dividers: Vec<DividerSlot>,
+}
+
 /// Complete, shared screen geometry consumed by BOTH rendering (`ui/`) and mouse hit-testing
 /// (`input/mouse.rs`), guaranteeing pixel/cell-exact agreement between visuals and clicks.
 #[derive(Clone, Debug, Default)]
@@ -92,6 +118,10 @@ pub struct ComputedLayout {
     pub status_bar_rect: Rect,
     pub panes: Vec<PaneSlot>,
     pub dividers: Vec<DividerSlot>,
+    /// Visible floating layers in back-to-front z-order.
+    pub floating_layers: Vec<FloatingLayerSlot>,
+    /// Clickable tab-bar chips for minimized floating layers.
+    pub minimized_layer_chips: Vec<MinimizedLayerChipSlot>,
     pub tabs: Vec<TabSlot>,
     pub sidebar_rows: Vec<SidebarRowSlot>,
     pub goto_rows: Vec<GotoRowSlot>,
@@ -101,22 +131,73 @@ pub struct ComputedLayout {
 
 impl ComputedLayout {
     pub fn pane_for_block(&self, block_id: &str) -> Option<&PaneSlot> {
+        for layer in self.floating_layers.iter().rev() {
+            if let Some(p) = layer.panes.iter().find(|p| p.block_id == block_id) {
+                return Some(p);
+            }
+        }
         self.panes.iter().find(|p| p.block_id == block_id)
     }
 
     pub fn pane_at(&self, col: u16, row: u16) -> Option<&PaneSlot> {
+        // Check floating layers top-to-bottom first; a floating layer occludes tiled panes behind it.
+        for layer in self.floating_layers.iter().rev() {
+            if rect_contains(layer.outer_rect, col, row) {
+                return layer
+                    .panes
+                    .iter()
+                    .find(|p| rect_contains(p.outer_rect, col, row));
+            }
+        }
         self.panes
             .iter()
             .find(|p| rect_contains(p.outer_rect, col, row))
     }
 
+    pub fn floating_layer_at(&self, col: u16, row: u16) -> Option<&FloatingLayerSlot> {
+        self.floating_layers
+            .iter()
+            .rev()
+            .find(|l| rect_contains(l.outer_rect, col, row))
+    }
+
     pub fn divider_at(&self, col: u16, row: u16) -> Option<&DividerSlot> {
+        for layer in self.floating_layers.iter().rev() {
+            if rect_contains(layer.outer_rect, col, row) {
+                return layer.dividers.iter().find(|d| match d.direction {
+                    SplitDirection::Vertical => {
+                        row == d.line_pos && col >= d.span_start && col < d.span_end
+                    }
+                    _ => col == d.line_pos && row >= d.span_start && row < d.span_end,
+                });
+            }
+        }
         self.dividers.iter().find(|d| match d.direction {
             SplitDirection::Vertical => {
                 row == d.line_pos && col >= d.span_start && col < d.span_end
             }
             _ => col == d.line_pos && row >= d.span_start && row < d.span_end,
         })
+    }
+
+    /// Collect computed `(cols, rows)` content dimensions for every visible pane (tiled + floating).
+    pub fn all_pane_viewports(&self) -> HashMap<String, (u16, u16)> {
+        let mut rects = HashMap::new();
+        for p in &self.panes {
+            rects.insert(
+                p.block_id.clone(),
+                (p.content_rect.width, p.content_rect.height),
+            );
+        }
+        for layer in &self.floating_layers {
+            for p in &layer.panes {
+                rects.insert(
+                    p.block_id.clone(),
+                    (p.content_rect.width, p.content_rect.height),
+                );
+            }
+        }
+        rects
     }
 }
 
@@ -135,6 +216,19 @@ pub fn compute_layout(
     chrome: ChromeLayoutConfig,
     root: Option<&ViewLayoutNode>,
     zoomed_block_id: Option<&str>,
+    fallback_block_id: Option<&str>,
+) -> ComputedLayout {
+    compute_layout_with_layers(total, chrome, root, zoomed_block_id, None, &[], fallback_block_id)
+}
+
+/// Full workspace layout including Rex floating layers (API >= 13) and floating-layer zoom.
+pub fn compute_layout_with_layers(
+    total: Rect,
+    chrome: ChromeLayoutConfig,
+    root: Option<&ViewLayoutNode>,
+    tiled_zoomed_block_id: Option<&str>,
+    floating_zoomed_block_id: Option<&str>,
+    floating_layers: &[FloatingLayerInfo],
     fallback_block_id: Option<&str>,
 ) -> ComputedLayout {
     let mut out = ComputedLayout {
@@ -194,29 +288,95 @@ pub fn compute_layout(
         return out;
     }
 
-    // Server-backed zoom overrides the split tree to display only the zoomed block full-viewport.
-    if let Some(zoomed) = zoomed_block_id {
+    // A zoomed floating block covers the entire viewport in front of every layer.
+    if let Some(fzoom) = floating_zoomed_block_id {
         let show_header = should_show_header(chrome.pane_headers, 1, true);
         out.panes.push(build_pane_slot(
-            zoomed.to_owned(),
+            fzoom.to_owned(),
             out.viewport_rect,
             show_header,
         ));
         return out;
     }
 
-    let mut raw_panes: Vec<(String, Rect)> = Vec::new();
-    if let Some(tree) = root {
-        layout_node(tree, out.viewport_rect, &mut raw_panes, &mut out.dividers);
-    } else if let Some(bid) = fallback_block_id {
-        raw_panes.push((bid.to_owned(), out.viewport_rect));
+    // Tiled layer (full-viewport if zoomed, otherwise split tree).
+    if let Some(zoomed) = tiled_zoomed_block_id {
+        let show_header = should_show_header(chrome.pane_headers, 1, true);
+        out.panes.push(build_pane_slot(
+            zoomed.to_owned(),
+            out.viewport_rect,
+            show_header,
+        ));
+    } else {
+        let mut raw_panes: Vec<(String, Rect)> = Vec::new();
+        if let Some(tree) = root {
+            layout_node(tree, out.viewport_rect, &mut raw_panes, &mut out.dividers);
+        } else if floating_layers.iter().all(|l| l.minimized)
+            && let Some(bid) = fallback_block_id
+        {
+            raw_panes.push((bid.to_owned(), out.viewport_rect));
+        }
+
+        let pane_count = raw_panes.len();
+        let show_header = should_show_header(chrome.pane_headers, pane_count, false);
+        for (block_id, rect) in raw_panes {
+            out.panes.push(build_pane_slot(block_id, rect, show_header));
+        }
     }
 
-    let pane_count = raw_panes.len();
-    let show_header = should_show_header(chrome.pane_headers, pane_count, false);
-    for (block_id, rect) in raw_panes {
-        out.panes.push(build_pane_slot(block_id, rect, show_header));
+    // Non-minimized floating layers in back-to-front z-order above the tiled layer.
+    let vp = out.viewport_rect;
+    for layer in floating_layers {
+        if layer.minimized || vp.width < 12 || vp.height < 6 {
+            continue;
+        }
+        let [bx, by, bw, bh] = layer.bounds;
+        let w = ((f64::from(vp.width) * bw).round() as u16).clamp(10, vp.width);
+        let h = ((f64::from(vp.height) * bh).round() as u16).clamp(5, vp.height);
+        let x = vp.x
+            + ((f64::from(vp.width) * bx).round() as u16)
+                .min(vp.width.saturating_sub(w));
+        let y = vp.y
+            + ((f64::from(vp.height) * by).round() as u16)
+                .min(vp.height.saturating_sub(h));
+        let outer_rect = Rect::new(x, y, w, h);
+        let inner_rect = Rect::new(
+            x + 1,
+            y + 1,
+            w.saturating_sub(2),
+            h.saturating_sub(2),
+        );
+        let title_bar_rect = Rect::new(x, y, w, 1);
+        let minimize_btn = (w >= 14).then(|| Rect::new(x + w - 5, y, 3, 1));
+        let resize_handle = Some(Rect::new(x + w - 1, y + h - 1, 1, 1));
+
+        let mut raw_panes = Vec::new();
+        let mut dividers = Vec::new();
+        if let Some(ref tree) = layer.layout_root {
+            layout_node(tree, inner_rect, &mut raw_panes, &mut dividers);
+        } else if let Some(first_bid) = layer.block_ids.first() {
+            raw_panes.push((first_bid.clone(), inner_rect));
+        }
+        let show_hdr = raw_panes.len() > 1 || chrome.pane_headers == PaneHeaderMode::Always;
+        let panes = raw_panes
+            .into_iter()
+            .map(|(bid, rect)| build_pane_slot(bid, rect, show_hdr))
+            .collect();
+
+        out.floating_layers.push(FloatingLayerSlot {
+            layer_id: layer.layer_id.clone(),
+            title: layer.title.clone(),
+            outer_rect,
+            inner_rect,
+            title_bar_rect,
+            minimize_btn,
+            resize_handle,
+            bounds: layer.bounds,
+            panes,
+            dividers,
+        });
     }
+
     out
 }
 

@@ -5,9 +5,10 @@ use crate::{
             BlockEvent, GotoEntry, StatusRecord, parse_block_event, parse_process_body,
         },
         input_queue::InputQueue,
+        prompt::{MIN_PROMPT_API, RexPrompt, RexPromptAnswer, parse_prompt_requested},
         state::{
-            ActiveTarget, DropRecovery, HostState, PaneInfo, SessionItem, TERMINAL_CREATOR,
-            WindowTab, classify_event_dropped,
+            ActiveTarget, DropRecovery, FloatingLayerInfo, HostState, PaneInfo, SessionItem,
+            TERMINAL_CREATOR, WindowTab, classify_event_dropped,
         },
         terminal::{Frame, FrameExtractor, TerminalStream, install_thread_local_kitty_decoder},
         transport::{self, ControlClient},
@@ -23,9 +24,10 @@ use rexrs::api::{
     data::Connect as DataConnect,
     focus_history::Reverse as FocusHistoryReverseReq,
     session::{
-        Attach, Bootstrap, BootstrapDataTicket, CloseWindow, Create, CreateInitialWindow,
-        DescribeBlock, Destroy, DisownBlock, FocusBlock, List as SessionList, MoveWindow, NewSplit,
-        NewWindow, OwnBlock, ResizePane, SetLabel, SetWindowLabel, SwapBlocks, TransferWindow,
+        Attach, Bootstrap, BootstrapDataTicket, Bounds, CloseWindow, Create, CreateInitialWindow,
+        DescribeBlock, Destroy, DisownBlock, FloatBlock, FocusBlock, List as SessionList,
+        MoveWindow, NewSplit, NewWindow, OwnBlock, RaiseLayer, ResizeLayer, ResizePane,
+        SetLabel, SetLayerState, SetWindowLabel, SwapBlocks, TransferWindow,
         View as SessionView, ViewLayoutNode, ZoomBlock,
     },
     terminal::{
@@ -97,6 +99,8 @@ pub struct HostSnapshot {
     pub windows: Vec<WindowTab>,
     pub layout_root: Option<ViewLayoutNode>,
     pub zoomed_block_id: Option<String>,
+    pub floating_zoomed_block_id: Option<String>,
+    pub floating_layers: Vec<FloatingLayerInfo>,
     pub panes: HashMap<String, PaneInfo>,
     pub frames: HashMap<String, Arc<Frame>>,
     pub target: Option<ActiveTarget>,
@@ -115,6 +119,8 @@ pub struct HostSnapshot {
     /// Bounded queue of `(seq, text, created_at)` OSC 52 clipboard writes to emit from the Render
     /// thread so concurrent yanks are never lost and stale entries after SIGCONT are skipped.
     pub recent_clipboard: VecDeque<(u64, String, Instant)>,
+    /// Active interactive `rex.ui` server prompt offer (API >= 17), if any.
+    pub active_prompt: Option<RexPrompt>,
     pub notice: Option<String>,
     pub view_revision: u64,
     pub frame_seq: u64,
@@ -129,6 +135,8 @@ impl HostSnapshot {
             windows: Vec::new(),
             layout_root: None,
             zoomed_block_id: None,
+            floating_zoomed_block_id: None,
+            floating_layers: Vec::new(),
             panes: HashMap::new(),
             frames: HashMap::new(),
             target: None,
@@ -143,6 +151,7 @@ impl HostSnapshot {
             goto_entries: Vec::new(),
             recent_notifications: VecDeque::new(),
             recent_clipboard: VecDeque::new(),
+            active_prompt: None,
             notice: None,
             view_revision: 0,
             frame_seq: 0,
@@ -267,6 +276,27 @@ pub enum HostCommand {
     },
     DisownBlock {
         block_id: String,
+    },
+    /// Floating layer manipulation (Rex API >= 13).
+    FloatBlock {
+        block_id: String,
+    },
+    RaiseLayer {
+        layer_id: String,
+    },
+    ResizeLayer {
+        layer_id: String,
+        bounds: [f64; 4],
+    },
+    SetLayerState {
+        layer_id: String,
+        minimized: bool,
+        focus: bool,
+    },
+    /// Reply to an active `rex.ui` server prompt (`client.reply`, API >= 17).
+    ReplyPrompt {
+        call_id: String,
+        answer: RexPromptAnswer,
     },
     CloseBlock {
         block_id: Option<String>,
@@ -620,6 +650,7 @@ async fn call_with_seq_timed<M: rexrs::api::Method>(
 struct SideChannels {
     notifications: VecDeque<(u64, String, Instant)>,
     clipboard: VecDeque<(u64, String, Instant)>,
+    active_prompt: Option<RexPrompt>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -826,6 +857,12 @@ async fn run_connected_session(
                 None => std::future::pending::<()>().await,
             }
         };
+        let prompt_sleep = async {
+            match channels.active_prompt.as_ref() {
+                Some(p) => tokio::time::sleep_until(tokio::time::Instant::from_std(p.deadline)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
 
         tokio::select! {
             event_res = client.next_event() => {
@@ -842,12 +879,14 @@ async fn run_connected_session(
 
                         handle_control_event(
                             &mut client,
+                            api_revision,
                             &mut state,
                             &mut is_stale,
                             &config.prefix_spec,
                             &mut shadowed_bindings,
                             notification_seq,
-                            &mut channels.notifications,
+                            &mut channels,
+                            &mut notice,
                             &mut bg_view_queue,
                             ev,
                         ).await;
@@ -1634,6 +1673,145 @@ async fn run_connected_session(
                             }
                         }
                     }
+                    HostCommand::FloatBlock { block_id } => {
+                        if api_revision < 13 {
+                            set_notice(&mut notice, "Floating layers require Rex API >= 13");
+                        } else if let Some(sid) = state.active_session_id.clone() {
+                            let req = FloatBlock::new(
+                                &sid,
+                                &block_id,
+                                Bounds::new(0.12, 0.10, 0.76, 0.78),
+                            );
+                            match call_timed(&mut client, req).await {
+                                Ok(_) => {
+                                    if let Ok(reply) = call_with_seq_timed(&mut client, SessionView::new(&sid)).await {
+                                        state.apply_view(&sid, reply.value, reply.seq);
+                                        state.active_block_id = Some(block_id);
+                                        state.reconcile_selection();
+                                    }
+                                    last_sent_resize.clear();
+                                    sync_active_window_resources(
+                                        config,
+                                        &mut client,
+                                        &mut state,
+                                        &mut bootstrap_tickets,
+                                        &mut active_streams,
+                                        &mut stream_errors,
+                                        &stream_sig_tx,
+                                    )
+                                    .await;
+                                    pending_resize_at = Some(Instant::now());
+                                }
+                                Err(err) => {
+                                    set_notice(&mut notice, format!("Float failed: {err:#}"));
+                                }
+                            }
+                        }
+                    }
+                    HostCommand::RaiseLayer { layer_id } => {
+                        if api_revision >= 13
+                            && let Some(sid) = state.active_session_id.clone()
+                        {
+                            let req = RaiseLayer::new(&sid, &layer_id);
+                            if call_timed(&mut client, req).await.is_ok()
+                                && let Ok(reply) = call_with_seq_timed(&mut client, SessionView::new(&sid)).await
+                            {
+                                state.apply_view(&sid, reply.value, reply.seq);
+                            }
+                        }
+                    }
+                    HostCommand::ResizeLayer { layer_id, bounds } => {
+                        if api_revision >= 13
+                            && let Some(sid) = state.active_session_id.clone()
+                        {
+                            let w = bounds[2].clamp(0.15, 1.0);
+                            let h = bounds[3].clamp(0.15, 1.0);
+                            let x = bounds[0].clamp(0.0, (1.0 - w).max(0.0));
+                            let y = bounds[1].clamp(0.0, (1.0 - h).max(0.0));
+                            let req = ResizeLayer::new(&sid, &layer_id, Bounds::new(x, y, w, h));
+                            if call_timed(&mut client, req).await.is_ok()
+                                && let Ok(reply) = call_with_seq_timed(&mut client, SessionView::new(&sid)).await
+                            {
+                                state.apply_view(&sid, reply.value, reply.seq);
+                                pending_resize_at = Some(Instant::now() + RESIZE_DEBOUNCE);
+                            }
+                        }
+                    }
+                    HostCommand::SetLayerState {
+                        layer_id,
+                        minimized,
+                        focus,
+                    } => {
+                        if api_revision >= 13
+                            && let Some(sid) = state.active_session_id.clone()
+                        {
+                            let mut req = SetLayerState::new(
+                                &sid,
+                                &layer_id,
+                                if minimized { "minimized" } else { "normal" },
+                            );
+                            if !minimized && focus {
+                                req = req.focus(true);
+                            }
+                            match call_timed(&mut client, req).await {
+                                Ok(_) => {
+                                    if let Ok(reply) = call_with_seq_timed(&mut client, SessionView::new(&sid)).await {
+                                        state.apply_view(&sid, reply.value, reply.seq);
+                                        state.reconcile_selection();
+                                    }
+                                    last_sent_resize.clear();
+                                    sync_active_window_resources(
+                                        config,
+                                        &mut client,
+                                        &mut state,
+                                        &mut bootstrap_tickets,
+                                        &mut active_streams,
+                                        &mut stream_errors,
+                                        &stream_sig_tx,
+                                    )
+                                    .await;
+                                    pending_resize_at = Some(Instant::now());
+                                }
+                                Err(err) => {
+                                    set_notice(&mut notice, format!("Layer state failed: {err:#}"));
+                                }
+                            }
+                        }
+                    }
+                    HostCommand::ReplyPrompt { call_id, answer } => {
+                        let mut reply = Reply::new(&call_id);
+                        reply.result = Some(answer.to_reply_result());
+                        match call_timed(&mut client, reply).await {
+                            Ok(_) => {
+                                if channels
+                                    .active_prompt
+                                    .as_ref()
+                                    .is_some_and(|p| p.call_id == call_id)
+                                {
+                                    channels.active_prompt = None;
+                                }
+                            }
+                            Err(err) => {
+                                let msg = format!("{err:#}");
+                                if msg.contains("not_found") {
+                                    if channels
+                                        .active_prompt
+                                        .as_ref()
+                                        .is_some_and(|p| p.call_id == call_id)
+                                    {
+                                        channels.active_prompt = None;
+                                    }
+                                } else {
+                                    if let Some(p) = channels.active_prompt.as_mut()
+                                        && p.call_id == call_id
+                                    {
+                                        p.rejection = Some(msg.clone());
+                                    }
+                                    set_notice(&mut notice, format!("Prompt reply rejected: {msg}"));
+                                }
+                            }
+                        }
+                    }
                     HostCommand::CloseWindow { window_id } => {
                         if let Some(sid) = state.active_session_id.clone() {
                             let wid = window_id.or_else(|| state.active_window_id.clone());
@@ -2160,6 +2338,24 @@ async fn run_connected_session(
                 );
             }
 
+            _ = prompt_sleep => {
+                channels.active_prompt = None;
+                set_notice(&mut notice, "Server prompt timed out");
+                publish_snapshot(
+                    snapshot_tx,
+                    &config.endpoint,
+                    if is_stale { ConnectionStatus::Stale } else { ConnectionStatus::Connected },
+                    &state,
+                    &active_streams,
+                    &stream_errors,
+                    input_queue.is_stalled(),
+                    &shadowed_bindings,
+                    &channels,
+                    current_notice(&mut notice, Instant::now()),
+                    frame_seq,
+                );
+            }
+
             _ = bg_hydrate_sleep => {
                 bg_hydrate_at = None;
                 let mut progressed = false;
@@ -2508,8 +2704,20 @@ async fn jump_to_target(
         return Err("Target tab no longer exists".to_owned());
     }
 
+    // If the target block lives in a minimized floating layer, restore & focus that layer first.
+    if let Some(layer_id) = state.minimized_layer_for_block(session_id, block_id) {
+        let req = SetLayerState::new(session_id, &layer_id, "normal").focus(true);
+        if call_timed(client, req).await.is_ok()
+            && let Ok(reply) = call_with_seq_timed(client, SessionView::new(session_id)).await
+        {
+            state.apply_view(session_id, reply.value, reply.seq);
+        }
+    }
+
     // If the target window is zoomed on a different block, unzoom so the jumped-to pane is visible.
-    if let Some(zoomed) = state.active_zoomed_block_id()
+    if let Some(zoomed) = state
+        .active_floating_zoomed_block_id()
+        .or_else(|| state.active_zoomed_block_id())
         && zoomed != block_id
     {
         let mut unzoom = ZoomBlock::new(session_id);
@@ -2643,12 +2851,14 @@ async fn hydrate_one_block(
 #[allow(clippy::too_many_arguments)]
 async fn handle_control_event(
     client: &mut ControlClient,
+    api_revision: u32,
     state: &mut HostState,
     is_stale: &mut bool,
     prefix_spec: &str,
     shadowed_bindings: &mut Vec<String>,
     notification_seq: &mut u64,
-    recent_notifications: &mut VecDeque<(u64, String, Instant)>,
+    channels: &mut SideChannels,
+    notice: &mut Option<(String, Instant)>,
     bg_view_queue: &mut VecDeque<String>,
     ev: rexrs::Event,
 ) {
@@ -2694,25 +2904,46 @@ async fn handle_control_event(
                     };
                     if !combined.is_empty() {
                         *notification_seq += 1;
-                        recent_notifications.push_back((*notification_seq, combined, now));
-                        while recent_notifications.len() > MAX_RECENT_NOTIFICATIONS {
-                            recent_notifications.pop_front();
+                        channels
+                            .notifications
+                            .push_back((*notification_seq, combined, now));
+                        while channels.notifications.len() > MAX_RECENT_NOTIFICATIONS {
+                            channels.notifications.pop_front();
                         }
                     }
                 }
             }
         }
         "client_prompt_requested" => {
-            if let Some(call_id) = ev.payload["call_id"].as_str() {
-                let mut reply = Reply::new(call_id);
-                reply.error = Some(ReplyError::new(
-                    "not_supported",
-                    "rtui does not handle prompts yet",
-                ));
-                let _ = call_timed(client, reply).await;
+            if api_revision >= MIN_PROMPT_API {
+                if let Some(prompt) = parse_prompt_requested(&ev.payload, Instant::now()) {
+                    channels.active_prompt = Some(prompt);
+                } else if let Some(call_id) = ev.payload["call_id"].as_str() {
+                    // Reply `not_supported` only for unsupported/malformed prompt schemas so
+                    // another capable device can still answer without cancellation.
+                    let mut reply = Reply::new(call_id);
+                    reply.error = Some(ReplyError::new(
+                        "not_supported",
+                        "unsupported prompt schema",
+                    ));
+                    let _ = call_timed(client, reply).await;
+                }
             }
         }
-        "client_prompt_ended" => {}
+        "client_prompt_ended" => {
+            if let Some(call_id) = ev.payload["call_id"].as_str()
+                && channels
+                    .active_prompt
+                    .as_ref()
+                    .is_some_and(|p| p.call_id == call_id)
+            {
+                channels.active_prompt = None;
+                let reason = ev.payload["reason"].as_str().unwrap_or("ended");
+                if reason != "answered" {
+                    set_notice(notice, format!("Prompt {reason}"));
+                }
+            }
+        }
         "session_view_changed" => {
             if let Some(sid) = ev.session_id.as_deref()
                 && state.views.contains_key(sid)
@@ -3192,6 +3423,8 @@ fn publish_snapshot(
         windows: state.window_tabs(now),
         layout_root: state.active_layout_root(),
         zoomed_block_id: state.active_zoomed_block_id(),
+        floating_zoomed_block_id: state.active_floating_zoomed_block_id(),
+        floating_layers: state.active_floating_layers(),
         panes: state.active_window_panes(stream_errors, now),
         frames,
         target,
@@ -3206,6 +3439,7 @@ fn publish_snapshot(
         goto_entries: state.goto_entries(now),
         recent_notifications: channels.notifications.clone(),
         recent_clipboard: channels.clipboard.clone(),
+        active_prompt: channels.active_prompt.clone(),
         notice,
         view_revision: state.active_view_revision(),
         frame_seq: *frame_seq,

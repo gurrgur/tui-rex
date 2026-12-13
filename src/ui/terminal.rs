@@ -7,7 +7,10 @@ use crate::{
         terminal::{CellWidthKind, CursorInfo, CursorShape, Frame},
     },
     ui::{
-        layout::{ChromeLayoutConfig, ComputedLayout, DividerSlot, PaneSlot, compute_layout, crop_row_start},
+        layout::{
+            ChromeLayoutConfig, ComputedLayout, DividerSlot, FloatingLayerSlot, PaneSlot,
+            compute_layout_with_layers, crop_row_start,
+        },
         overlays::draw_overlay,
         sidebar::draw_sidebar,
         tabs::draw_tab_bar,
@@ -18,7 +21,7 @@ use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 use rexrs::api::Direction as SplitDirection;
 
@@ -113,11 +116,13 @@ pub fn draw_workspace(
 ) -> (ComputedLayout, Option<OuterCursor>) {
     let total = f.area();
     let fallback_block = snap.target.as_ref().map(|t| t.block_id.as_str());
-    let mut layout = compute_layout(
+    let mut layout = compute_layout_with_layers(
         total,
         cfg.chrome,
         snap.layout_root.as_ref(),
         snap.zoomed_block_id.as_deref(),
+        snap.floating_zoomed_block_id.as_deref(),
+        &snap.floating_layers,
         fallback_block,
     );
 
@@ -177,7 +182,7 @@ pub fn draw_workspace(
                 ),
             );
         }
-        _ if layout.panes.is_empty() => {
+        _ if layout.panes.is_empty() && layout.floating_layers.is_empty() => {
             draw_notice(
                 f,
                 layout.viewport_rect,
@@ -187,12 +192,14 @@ pub fn draw_workspace(
         }
         _ => {
             draw_dividers(f, &layout.dividers);
+            let any_zoomed =
+                snap.zoomed_block_id.is_some() || snap.floating_zoomed_block_id.is_some();
             for pane in &layout.panes {
                 let is_focused = focused_block_id == Some(pane.block_id.as_str());
                 let info = snap.panes.get(&pane.block_id);
                 let frame = snap.frames.get(&pane.block_id).map(|arc| arc.as_ref());
                 if let Some(hdr) = pane.header_rect {
-                    draw_pane_header(f, hdr, pane, info, frame, is_focused, snap.zoomed_block_id.is_some());
+                    draw_pane_header(f, hdr, pane, info, frame, is_focused, any_zoomed);
                 }
                 let copy_cursor = match mode {
                     UiMode::Copy {
@@ -216,6 +223,20 @@ pub fn draw_workspace(
                     pane_cursor = c;
                 }
             }
+
+            // Render non-minimized Rex floating layers in back-to-front z-order over tiled panes.
+            for layer in &layout.floating_layers {
+                if let Some(c) = draw_floating_layer(
+                    f,
+                    layer,
+                    snap,
+                    mode,
+                    focused_block_id,
+                    cfg,
+                ) {
+                    pane_cursor = Some(c);
+                }
+            }
         }
     }
 
@@ -235,6 +256,80 @@ pub fn draw_workspace(
         f.set_cursor_position((c.x, c.y));
     }
     (layout, final_cursor)
+}
+
+fn draw_floating_layer(
+    f: &mut RatatuiFrame<'_>,
+    layer: &FloatingLayerSlot,
+    snap: &HostSnapshot,
+    mode: &UiMode,
+    focused_block_id: Option<&str>,
+    cfg: &UiRenderConfig,
+) -> Option<OuterCursor> {
+    f.render_widget(Clear, layer.outer_rect);
+    let layer_focused = layer
+        .panes
+        .iter()
+        .any(|p| focused_block_id == Some(p.block_id.as_str()));
+    let border_style = if layer_focused {
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    let title = format!(
+        " {} ",
+        sanitize_label(&layer.title, usize::from(layer.outer_rect.width.saturating_sub(10)))
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(title)
+        .border_style(border_style);
+    f.render_widget(block, layer.outer_rect);
+
+    let buf = f.buffer_mut();
+    if let Some(min_btn) = layer.minimize_btn {
+        buf.set_string(min_btn.x, min_btn.y, "[-]", border_style);
+    }
+    if let Some(handle) = layer.resize_handle
+        && let Some(cell) = buf.cell_mut((handle.x, handle.y))
+    {
+        cell.set_symbol("◢").set_style(border_style);
+    }
+
+    draw_dividers(f, &layer.dividers);
+    let mut out_cursor = None;
+    for pane in &layer.panes {
+        let is_focused = focused_block_id == Some(pane.block_id.as_str());
+        let info = snap.panes.get(&pane.block_id);
+        let frame = snap.frames.get(&pane.block_id).map(|arc| arc.as_ref());
+        if let Some(hdr) = pane.header_rect {
+            draw_pane_header(f, hdr, pane, info, frame, is_focused, false);
+        }
+        let copy_cursor = match mode {
+            UiMode::Copy {
+                block_id,
+                cursor_x,
+                cursor_y,
+                ..
+            } if block_id == &pane.block_id => Some((*cursor_x, *cursor_y)),
+            _ => None,
+        };
+        let c = draw_pane_content(
+            f,
+            pane.content_rect,
+            info,
+            frame,
+            &cfg.prefix_label,
+            cfg.truecolor,
+            copy_cursor,
+        );
+        if copy_cursor.is_some() || is_focused {
+            out_cursor = c;
+        }
+    }
+    out_cursor
 }
 
 fn draw_dividers(f: &mut RatatuiFrame<'_>, dividers: &[DividerSlot]) {

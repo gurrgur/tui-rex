@@ -442,11 +442,7 @@ impl RenderThread {
                     }
 
                     if let Some(lay) = computed {
-                        let pane_rects: HashMap<String, (u16, u16)> = lay
-                            .panes
-                            .iter()
-                            .map(|p| (p.block_id.clone(), (p.content_rect.width, p.content_rect.height)))
-                            .collect();
+                        let pane_rects = lay.all_pane_viewports();
                         if pane_rects != last_pane_rects && !pane_rects.is_empty() {
                             last_pane_rects = pane_rects.clone();
                             on_pane_viewports(pane_rects);

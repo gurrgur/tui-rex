@@ -190,6 +190,19 @@ pub struct PaneInfo {
     pub unseen_bell: bool,
     pub shell_idle: bool,
     pub exited: bool,
+    /// When this pane belongs to a Rex floating layer, holds its `layer_id`.
+    pub floating_layer_id: Option<String>,
+}
+
+/// Snapshot metadata for a Rex floating layer in the active window (back-to-front z-order).
+#[derive(Clone, Debug)]
+pub struct FloatingLayerInfo {
+    pub layer_id: String,
+    pub bounds: [f64; 4],
+    pub minimized: bool,
+    pub layout_root: Option<ViewLayoutNode>,
+    pub block_ids: Vec<String>,
+    pub title: String,
 }
 
 pub struct HostState {
@@ -551,29 +564,46 @@ impl HostState {
             return;
         };
 
-        if let Some(zoomed) = win.tiled_zoomed_block_id.as_deref()
-            && find_tiled_block_in_window(win, zoomed).is_some()
+        // If a floating block is zoomed, it covers the window in front of every layer.
+        if let Some(zoomed) = win.zoomed_block_id.as_deref()
+            && win.tiled_zoomed_block_id.as_deref() != Some(zoomed)
+            && find_visible_block_in_window(win, zoomed).is_some()
         {
             self.active_block_id = Some(zoomed.to_owned());
             return;
         }
 
+        // If the tiled layer is zoomed, keep focus on it unless the user is focused on a visible
+        // floating layer block.
+        if let Some(zoomed) = win.tiled_zoomed_block_id.as_deref()
+            && find_tiled_block_in_window(win, zoomed).is_some()
+        {
+            let in_visible_float = self
+                .active_block_id
+                .as_deref()
+                .is_some_and(|bid| find_visible_floating_block_in_window(win, bid).is_some());
+            if !in_visible_float {
+                self.active_block_id = Some(zoomed.to_owned());
+                return;
+            }
+        }
+
         let block_valid = self
             .active_block_id
             .as_deref()
-            .is_some_and(|bid| find_tiled_block_in_window(win, bid).is_some());
+            .is_some_and(|bid| find_visible_block_in_window(win, bid).is_some());
         if !block_valid {
             self.active_block_id = win
                 .focused_block_id
                 .clone()
-                .filter(|bid| find_tiled_block_in_window(win, bid).is_some())
-                .or_else(|| first_tiled_block_in_window(win).and_then(|b| b.block_id.clone()));
+                .filter(|bid| find_visible_block_in_window(win, bid).is_some())
+                .or_else(|| first_visible_block_in_window(win).and_then(|b| b.block_id.clone()));
         }
     }
 
     pub fn has_block_in_active_window(&self, block_id: &str) -> bool {
         self.active_window()
-            .is_some_and(|w| find_tiled_block_in_window(w, block_id).is_some())
+            .is_some_and(|w| find_visible_block_in_window(w, block_id).is_some())
     }
 
     pub fn active_window(&self) -> Option<&Window> {
@@ -595,6 +625,77 @@ impl HostState {
         win.tiled_zoomed_block_id.clone()
     }
 
+    /// When a block inside a floating layer is zoomed (`zoomed_block_id != tiled_zoomed_block_id`),
+    /// returns that block ID so the renderer draws it full-viewport above all layers.
+    pub fn active_floating_zoomed_block_id(&self) -> Option<String> {
+        let win = self.active_window()?;
+        let z = win.zoomed_block_id.as_ref()?;
+        if win.tiled_zoomed_block_id.as_deref() == Some(z.as_str()) {
+            None
+        } else {
+            Some(z.clone())
+        }
+    }
+
+    /// Floating layers in the active window in back-to-front z-order (API >= 13).
+    pub fn active_floating_layers(&self) -> Vec<FloatingLayerInfo> {
+        let Some(win) = self.active_window() else {
+            return Vec::new();
+        };
+        win.layers
+            .iter()
+            .filter(|l| is_floating_layer(l))
+            .filter_map(|l| {
+                let lid = l.layer_id.clone()?;
+                let bounds = parse_layer_bounds(&l.bounds);
+                let minimized = is_layer_minimized(l);
+                let block_ids: Vec<String> = l
+                    .blocks
+                    .iter()
+                    .filter_map(|b| b.block_id.clone())
+                    .collect();
+                let title = l
+                    .blocks
+                    .first()
+                    .and_then(|b| {
+                        b.label
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| b.block_id.as_deref().map(short_id))
+                    })
+                    .unwrap_or_else(|| short_id(&lid));
+                Some(FloatingLayerInfo {
+                    layer_id: lid,
+                    bounds,
+                    minimized,
+                    layout_root: l.layout.clone(),
+                    block_ids,
+                    title,
+                })
+            })
+            .collect()
+    }
+
+    /// Find the minimized floating layer containing `block_id` (if any), so jumping to a block in a
+    /// minimized layer can restore it first.
+    pub fn minimized_layer_for_block(&self, session_id: &str, block_id: &str) -> Option<String> {
+        let view = self.views.get(session_id)?;
+        for win in &view.windows {
+            for layer in &win.layers {
+                if is_floating_layer(layer)
+                    && is_layer_minimized(layer)
+                    && layer
+                        .blocks
+                        .iter()
+                        .any(|b| b.block_id.as_deref() == Some(block_id))
+                {
+                    return layer.layer_id.clone();
+                }
+            }
+        }
+        None
+    }
+
     pub fn session_items(&self, now: Instant) -> Vec<SessionItem> {
         let active_sid = self.active_session_id.as_deref();
         let ordered_ids = self.ordered_session_ids();
@@ -607,7 +708,7 @@ impl HostState {
                     .get(&sid)
                     .into_iter()
                     .flat_map(|v| v.windows.iter())
-                    .filter_map(tiled_layer)
+                    .flat_map(|w| w.layers.iter())
                     .flat_map(|l| l.blocks.iter())
                     .filter_map(|b| b.block_id.as_deref())
                     .map(|bid| self.activity.summary(bid, now))
@@ -645,16 +746,16 @@ impl HostState {
                     .clone()
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| short_id(&wid));
-                let layer = tiled_layer(w);
-                let pane_count = layer.map_or(0, |l| l.blocks.len());
-                let summaries: Vec<_> = layer
-                    .into_iter()
+                let pane_count: usize = w.layers.iter().map(|l| l.blocks.len()).sum();
+                let summaries: Vec<_> = w
+                    .layers
+                    .iter()
                     .flat_map(|l| l.blocks.iter())
                     .filter_map(|b| b.block_id.as_deref())
                     .map(|bid| self.activity.summary(bid, now))
                     .collect();
                 let rollup = rollup_group(&summaries);
-                let zoomed = w.tiled_zoomed_block_id.is_some();
+                let zoomed = w.tiled_zoomed_block_id.is_some() || w.zoomed_block_id.is_some();
                 Some(WindowTab {
                     active: active_wid == Some(wid.as_str()),
                     window_id: wid,
@@ -679,56 +780,64 @@ impl HostState {
         let Some(win) = self.active_window() else {
             return map;
         };
-        let Some(layer) = tiled_layer(win) else {
-            return map;
-        };
-        for block in &layer.blocks {
-            let Some(bid) = block.block_id.clone() else {
+        for layer in &win.layers {
+            if is_floating_layer(layer) && is_layer_minimized(layer) {
                 continue;
+            }
+            let floating_layer_id = if is_floating_layer(layer) {
+                layer.layer_id.clone()
+            } else {
+                None
             };
-            let creator_name = block.creator_name.clone().unwrap_or_default();
-            let summary = self.activity.summary(&bid, now);
-            let label = block
-                .label
-                .clone()
-                .filter(|s| !s.is_empty())
-                .or_else(|| summary.app_name.clone())
-                .or_else(|| summary.process_name.clone())
-                .or_else(|| summary.title.clone())
-                .unwrap_or_else(|| short_id(&bid));
-            let owned_by_self = block.owner.as_deref() == Some(self.client_id.as_str());
-            let is_terminal = creator_name == TERMINAL_CREATOR;
-            map.insert(
-                bid.clone(),
-                PaneInfo {
-                    block_id: bid.clone(),
-                    label,
-                    creator_name,
-                    flavor: block.flavor.clone().unwrap_or_default(),
-                    owner: block.owner.clone(),
-                    owned_by_self,
-                    is_terminal,
-                    description: self.block_descriptions.get(&bid).cloned(),
-                    stream_error: stream_errors.get(&bid).cloned(),
-                    state: summary.state,
-                    blocked_kind: summary.blocked_kind,
-                    app_name: summary.app_name,
-                    status_msg: summary.status_msg,
-                    process_name: summary.process_name,
-                    title: summary.title,
-                    cwd: summary.cwd,
-                    progress: summary.progress,
-                    unseen_bell: summary.unseen_bell,
-                    shell_idle: summary.shell_idle,
-                    exited: summary.exited,
-                },
-            );
+            for block in &layer.blocks {
+                let Some(bid) = block.block_id.clone() else {
+                    continue;
+                };
+                let creator_name = block.creator_name.clone().unwrap_or_default();
+                let summary = self.activity.summary(&bid, now);
+                let label = block
+                    .label
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| summary.app_name.clone())
+                    .or_else(|| summary.process_name.clone())
+                    .or_else(|| summary.title.clone())
+                    .unwrap_or_else(|| short_id(&bid));
+                let owned_by_self = block.owner.as_deref() == Some(self.client_id.as_str());
+                let is_terminal = creator_name == TERMINAL_CREATOR;
+                map.insert(
+                    bid.clone(),
+                    PaneInfo {
+                        block_id: bid.clone(),
+                        label,
+                        creator_name,
+                        flavor: block.flavor.clone().unwrap_or_default(),
+                        owner: block.owner.clone(),
+                        owned_by_self,
+                        is_terminal,
+                        description: self.block_descriptions.get(&bid).cloned(),
+                        stream_error: stream_errors.get(&bid).cloned(),
+                        state: summary.state,
+                        blocked_kind: summary.blocked_kind,
+                        app_name: summary.app_name,
+                        status_msg: summary.status_msg,
+                        process_name: summary.process_name,
+                        title: summary.title,
+                        cwd: summary.cwd,
+                        progress: summary.progress,
+                        unseen_bell: summary.unseen_bell,
+                        shell_idle: summary.shell_idle,
+                        exited: summary.exited,
+                        floating_layer_id: floating_layer_id.clone(),
+                    },
+                );
+            }
         }
         map
     }
 
-    /// Build the global Goto picker inventory (every tiled block across all sessions, grouped by
-    /// session order so split panes are never hidden behind tab rows).
+    /// Build the global Goto picker inventory (every block across tiled and floating layers of all
+    /// sessions, grouped by session order so split and floating panes are never hidden).
     pub fn goto_entries(&self, now: Instant) -> Vec<GotoEntry> {
         let mut out = Vec::new();
         let active_bid = self.active_block_id.as_deref();
@@ -746,39 +855,38 @@ impl HostState {
                     .clone()
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| short_id(&wid));
-                let Some(layer) = tiled_layer(win) else {
-                    continue;
-                };
-                for b in &layer.blocks {
-                    let Some(bid) = b.block_id.clone() else {
-                        continue;
-                    };
-                    let summary = self.activity.summary(&bid, now);
-                    let block_label = b
-                        .label
-                        .clone()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| summary.app_name.clone())
-                        .or_else(|| summary.process_name.clone())
-                        .or_else(|| summary.title.clone())
-                        .unwrap_or_else(|| short_id(&bid));
-                    out.push(GotoEntry {
-                        session_id: sid.clone(),
-                        session_label: session_label.clone(),
-                        window_id: wid.clone(),
-                        window_label: window_label.clone(),
-                        is_active: active_bid == Some(bid.as_str()),
-                        block_id: bid,
-                        block_label,
-                        app_name: summary.app_name,
-                        process_name: summary.process_name,
-                        title: summary.title,
-                        cwd: summary.cwd,
-                        state: summary.state,
-                        blocked_kind: summary.blocked_kind,
-                        status_msg: summary.status_msg,
-                        unseen_bell: summary.unseen_bell,
-                    });
+                for layer in &win.layers {
+                    for b in &layer.blocks {
+                        let Some(bid) = b.block_id.clone() else {
+                            continue;
+                        };
+                        let summary = self.activity.summary(&bid, now);
+                        let block_label = b
+                            .label
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| summary.app_name.clone())
+                            .or_else(|| summary.process_name.clone())
+                            .or_else(|| summary.title.clone())
+                            .unwrap_or_else(|| short_id(&bid));
+                        out.push(GotoEntry {
+                            session_id: sid.clone(),
+                            session_label: session_label.clone(),
+                            window_id: wid.clone(),
+                            window_label: window_label.clone(),
+                            is_active: active_bid == Some(bid.as_str()),
+                            block_id: bid,
+                            block_label,
+                            app_name: summary.app_name,
+                            process_name: summary.process_name,
+                            title: summary.title,
+                            cwd: summary.cwd,
+                            state: summary.state,
+                            blocked_kind: summary.blocked_kind,
+                            status_msg: summary.status_msg,
+                            unseen_bell: summary.unseen_bell,
+                        });
+                    }
                 }
             }
         }
@@ -849,7 +957,7 @@ impl HostState {
             .iter()
             .find(|w| w.window_id.as_deref() == Some(wid))?;
         let bid = self.active_block_id.as_deref()?;
-        let block = find_tiled_block_in_window(win, bid)?;
+        let block = find_visible_block_in_window(win, bid)?;
 
         let session_label = self
             .active_session_label()
@@ -883,38 +991,83 @@ impl HostState {
         let Some(win) = self.active_window() else {
             return Vec::new();
         };
+        if let Some(zoomed) = self.active_floating_zoomed_block_id() {
+            if let Some(b) = find_visible_block_in_window(win, &zoomed)
+                && b.creator_name.as_deref() == Some(TERMINAL_CREATOR)
+            {
+                return vec![zoomed];
+            }
+            return Vec::new();
+        }
+        let mut out = Vec::new();
         if let Some(zoomed) = win.tiled_zoomed_block_id.as_deref() {
             if let Some(b) = find_tiled_block_in_window(win, zoomed)
                 && b.creator_name.as_deref() == Some(TERMINAL_CREATOR)
             {
-                return vec![zoomed.to_owned()];
+                out.push(zoomed.to_owned());
             }
-            return Vec::new();
+        } else if let Some(layer) = tiled_layer(win) {
+            for b in &layer.blocks {
+                if b.creator_name.as_deref() == Some(TERMINAL_CREATOR)
+                    && let Some(bid) = b.block_id.clone()
+                {
+                    out.push(bid);
+                }
+            }
         }
-        let Some(layer) = tiled_layer(win) else {
-            return Vec::new();
-        };
-        layer
-            .blocks
-            .iter()
-            .filter(|b| b.creator_name.as_deref() == Some(TERMINAL_CREATOR))
-            .filter_map(|b| b.block_id.clone())
-            .collect()
+        for layer in &win.layers {
+            if is_floating_layer(layer) && !is_layer_minimized(layer) {
+                for b in &layer.blocks {
+                    if b.creator_name.as_deref() == Some(TERMINAL_CREATOR)
+                        && let Some(bid) = b.block_id.clone()
+                        && !out.contains(&bid)
+                    {
+                        out.push(bid);
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn visible_non_terminal_block_ids(&self) -> Vec<String> {
         let Some(win) = self.active_window() else {
             return Vec::new();
         };
-        let Some(layer) = tiled_layer(win) else {
-            return Vec::new();
-        };
-        layer
-            .blocks
-            .iter()
-            .filter(|b| b.creator_name.as_deref() != Some(TERMINAL_CREATOR))
-            .filter_map(|b| b.block_id.clone())
-            .collect()
+        let mut out = Vec::new();
+        for layer in &win.layers {
+            if is_floating_layer(layer) && is_layer_minimized(layer) {
+                continue;
+            }
+            for b in &layer.blocks {
+                if b.creator_name.as_deref() != Some(TERMINAL_CREATOR)
+                    && let Some(bid) = b.block_id.clone()
+                {
+                    out.push(bid);
+                }
+            }
+        }
+        out
+    }
+}
+
+fn is_floating_layer(layer: &rexrs::api::session::Layer) -> bool {
+    layer.kind != "tiled"
+}
+
+fn is_layer_minimized(layer: &rexrs::api::session::Layer) -> bool {
+    layer.state.as_deref() == Some("minimized")
+}
+
+fn parse_layer_bounds(raw: &[f64]) -> [f64; 4] {
+    if raw.len() == 4 && raw.iter().all(|v| v.is_finite()) {
+        let w = raw[2].clamp(0.1, 1.0);
+        let h = raw[3].clamp(0.1, 1.0);
+        let x = raw[0].clamp(0.0, (1.0 - w).max(0.0));
+        let y = raw[1].clamp(0.0, (1.0 - h).max(0.0));
+        [x, y, w, h]
+    } else {
+        [0.12, 0.10, 0.76, 0.78]
     }
 }
 
@@ -932,13 +1085,37 @@ fn find_tiled_block_in_window<'a>(win: &'a Window, block_id: &str) -> Option<&'a
         .find(|b| b.block_id.as_deref() == Some(block_id))
 }
 
-fn first_tiled_block_in_window(win: &Window) -> Option<&LayerBlock> {
-    let layer = tiled_layer(win)?;
-    layer
-        .blocks
+fn find_visible_floating_block_in_window<'a>(
+    win: &'a Window,
+    block_id: &str,
+) -> Option<&'a LayerBlock> {
+    win.layers
         .iter()
-        .find(|b| b.creator_name.as_deref() == Some(TERMINAL_CREATOR))
-        .or_else(|| layer.blocks.first())
+        .filter(|l| is_floating_layer(l) && !is_layer_minimized(l))
+        .flat_map(|l| l.blocks.iter())
+        .find(|b| b.block_id.as_deref() == Some(block_id))
+}
+
+fn find_visible_block_in_window<'a>(win: &'a Window, block_id: &str) -> Option<&'a LayerBlock> {
+    find_visible_floating_block_in_window(win, block_id)
+        .or_else(|| find_tiled_block_in_window(win, block_id))
+}
+
+fn first_visible_block_in_window(win: &Window) -> Option<&LayerBlock> {
+    if let Some(layer) = tiled_layer(win)
+        && let Some(b) = layer
+            .blocks
+            .iter()
+            .find(|b| b.creator_name.as_deref() == Some(TERMINAL_CREATOR))
+            .or_else(|| layer.blocks.first())
+    {
+        return Some(b);
+    }
+    win.layers
+        .iter()
+        .filter(|l| is_floating_layer(l) && !is_layer_minimized(l))
+        .flat_map(|l| l.blocks.iter())
+        .next()
 }
 
 fn short_id(id: &str) -> String {

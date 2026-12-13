@@ -5,7 +5,7 @@ use crate::{
         host::{ConnectionStatus, HostSnapshot},
     },
     ui::{
-        layout::{ComputedLayout, TabSlot},
+        layout::{ComputedLayout, MinimizedLayerChipSlot, TabSlot},
         sidebar::state_badge,
         terminal::sanitize_label,
     },
@@ -48,7 +48,16 @@ pub fn draw_tab_bar(
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    if snap.zoomed_block_id.is_some() {
+    if snap.active_prompt.is_some() {
+        chips.push((
+            " PROMPT ".to_owned(),
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if snap.zoomed_block_id.is_some() || snap.floating_zoomed_block_id.is_some() {
         chips.push((
             " ZOOM ".to_owned(),
             Style::default()
@@ -94,6 +103,31 @@ pub fn draw_tab_bar(
         }
         right_edge -= w;
         buf.set_string(right_edge, area.y, &text, style);
+        right_edge = right_edge.saturating_sub(1);
+    }
+
+    // Clickable chips for minimized floating layers (restore + focus on click).
+    for layer in snap.floating_layers.iter().filter(|l| l.minimized).rev() {
+        let text = format!(" [v {}] ", sanitize_label(&layer.title, 12));
+        let w = display_width(&text) as u16;
+        if right_edge.saturating_sub(area.x) < w + 6 {
+            break;
+        }
+        right_edge -= w;
+        let rect = Rect::new(right_edge, area.y, w, 1);
+        buf.set_string(
+            right_edge,
+            area.y,
+            &text,
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD),
+        );
+        layout.minimized_layer_chips.push(MinimizedLayerChipSlot {
+            layer_id: layer.layer_id.clone(),
+            rect,
+        });
         right_edge = right_edge.saturating_sub(1);
     }
 
