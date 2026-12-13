@@ -412,7 +412,10 @@ pub struct HostConfig {
     pub passive: bool,
     pub preferred_session: Option<String>,
     pub preferred_window: Option<String>,
-    pub prefix_spec: String,
+    /// Every chord rtui intercepts (checked against the server keymap for shadowed bindings).
+    pub shortcut_specs: Vec<String>,
+    /// One-time status notice shown on start (config warnings, legacy-terminal limits).
+    pub startup_notice: Option<String>,
     pub done_badge_ttl_secs: u64,
     pub osc52_clipboard: bool,
     pub osc52_max_bytes: usize,
@@ -828,6 +831,9 @@ async fn run_connected_session(
     let mut is_stale = false;
     let mut shadowed_bindings: Vec<String> = Vec::new();
     let mut notice: Option<(String, Instant)> = None;
+    if let Some(msg) = &config.startup_notice {
+        set_notice(&mut notice, msg.clone());
+    }
     let mut channels = SideChannels {
         host_id: config.host_id.clone(),
         host_label: config.host_label.clone(),
@@ -972,7 +978,7 @@ async fn run_connected_session(
     // Fetch server keymap, server.status (for local host_id deduplication), hosts.list (when
     // multi-host discovery is enabled), and queue background `SessionView` fetches (NEVER `Attach`
     // background sessions, keeping rtui out of their ownership handoff queue per DESIGN §3).
-    refresh_shadowed_bindings(&mut client, &config.prefix_spec, &mut shadowed_bindings).await;
+    refresh_shadowed_bindings(&mut client, &config.shortcut_specs, &mut shadowed_bindings).await;
     if let Ok(st) = call_timed(&mut client, ServerStatus::new()).await {
         channels.server_host_id = st.host_id.clone();
         *persisted_server_host_id = st.host_id;
@@ -1081,7 +1087,7 @@ async fn run_connected_session(
                             api_revision,
                             &mut state,
                             &mut is_stale,
-                            &config.prefix_spec,
+                            &config.shortcut_specs,
                             &mut shadowed_bindings,
                             notification_seq,
                             clipboard_seq,
@@ -2082,7 +2088,7 @@ async fn run_connected_session(
                                     if let Ok(view_reply) = call_with_seq_timed(&mut client, SessionView::new(&sid)).await {
                                         state.apply_view(&sid, view_reply.value, view_reply.seq);
                                     }
-                                    set_notice(&mut notice, format!("Closed tab · {} u to undo", config.prefix_spec));
+                                    set_notice(&mut notice, format!("Closed tab · {} to undo", undo_hint()));
                                     sync_active_window_resources(
                                         config,
                                         &mut client,
@@ -2231,7 +2237,7 @@ async fn run_connected_session(
                                     if let Ok(view_reply) = call_with_seq_timed(&mut client, SessionView::new(&target.session_id)).await {
                                         state.apply_view(&target.session_id, view_reply.value, view_reply.seq);
                                     }
-                                    set_notice(&mut notice, format!("Closed pane · {} u to undo", config.prefix_spec));
+                                    set_notice(&mut notice, format!("Closed pane · {} to undo", undo_hint()));
                                     last_sent_resize.clear();
                                     sync_active_window_resources(
                                         config,
@@ -2356,7 +2362,7 @@ async fn run_connected_session(
                                     state.active_session_id = Some(fallback_id);
                                     state.reconcile_selection();
                                 }
-                                set_notice(&mut notice, format!("Destroyed session · {} u to undo", config.prefix_spec));
+                                set_notice(&mut notice, format!("Destroyed session · {} to undo", undo_hint()));
                                 last_sent_resize.clear();
                                 sync_active_window_resources(
                                     config,
@@ -3182,7 +3188,7 @@ async fn handle_control_event(
     api_revision: u32,
     state: &mut HostState,
     is_stale: &mut bool,
-    prefix_spec: &str,
+    shortcut_specs: &[String],
     shadowed_bindings: &mut Vec<String>,
     notification_seq: &mut u64,
     clipboard_seq: &mut u64,
@@ -3195,7 +3201,7 @@ async fn handle_control_event(
 ) {
     match ev.name.as_str() {
         "keymap_changed" => {
-            refresh_shadowed_bindings(client, prefix_spec, shadowed_bindings).await;
+            refresh_shadowed_bindings(client, shortcut_specs, shadowed_bindings).await;
         }
         "hosts_changed" => {
             if config.discover_hosts
@@ -4121,26 +4127,33 @@ async fn fetch_formatted_blob(
 
 async fn refresh_shadowed_bindings(
     client: &mut ControlClient,
-    prefix_spec: &str,
+    shortcut_specs: &[String],
     shadowed_bindings: &mut Vec<String>,
 ) {
     shadowed_bindings.clear();
-    let Some(needle) = normalize_chord(prefix_spec) else {
+    let needles: Vec<_> = shortcut_specs.iter().filter_map(|s| normalize_chord(s)).collect();
+    if needles.is_empty() {
         return;
-    };
+    }
     if let Ok(km) = call_timed(client, Keymap::new()).await {
         for b in km.bindings {
             if b.mode.is_none()
                 && b.keys
                     .first()
                     .and_then(|k| normalize_chord(k))
-                    .is_some_and(|c| c == needle)
+                    .is_some_and(|c| needles.contains(&c))
             {
                 let src = b.source.unwrap_or_else(|| "server".to_owned());
                 shadowed_bindings.push(format!("{} -> {} ({src})", b.keys.join(" "), b.action));
             }
         }
     }
+}
+
+/// How to undo a close, for notices ("ctrl+shift+u" or the palette).
+fn undo_hint() -> String {
+    crate::commands::chord_label(crate::commands::Command::PaneUndoClose)
+        .unwrap_or_else(|| "Undo Close (palette)".to_owned())
 }
 
 /// Normalize a Rex or rtui key chord (e.g. `ctrl+b`, `Control+[KeyB]`, `alt+ctrl+a`) into a

@@ -3,7 +3,9 @@ use clap::Parser;
 use crossterm::event::{Event, EventStream};
 use futures_util::StreamExt;
 use rtui::{
-    config::{Config, DirectAction, DirectChord, detect_truecolor},
+    commands::set_chord_labels,
+    config::{Config, detect_truecolor},
+    input::keymap::Keymap,
     input::{
         keys::{InputAction, InputRouter},
         mouse::{MouseController, MouseOutcome},
@@ -53,6 +55,9 @@ fn main() -> Result<()> {
     let cfg = Config::load(cli.config.as_deref())?;
     if cli.check {
         cfg.validate()?;
+        for w in cfg.keymap()?.1 {
+            println!("warning: {w}");
+        }
         println!("config ok");
         return Ok(());
     }
@@ -64,7 +69,7 @@ fn main() -> Result<()> {
     let mut persisted = UiStateStore::load_default();
     let endpoint = resolve_endpoint(cli.server.as_deref(), &cfg.connection.default_server);
     let prefix = cfg.prefix_key()?;
-    let direct_chords = cfg.keys.parsed_direct_chords()?;
+    let (mut keymap, mut warnings) = cfg.keymap()?;
     let truecolor = detect_truecolor();
     let host_name = hostname_label();
     let client_label = format!("rtui@{host_name}");
@@ -98,6 +103,15 @@ fn main() -> Result<()> {
     };
 
     let mut guard = TerminalGuard::enter(cfg.ui.mouse_capture)?;
+    if !guard.kitty_enhanced() && keymap.retain_legacy_safe() > 0 {
+        warnings.push(
+            "ctrl+shift letter shortcuts off (no kitty keyboard protocol); alt+shift+p for commands"
+                .to_owned(),
+        );
+    }
+    set_chord_labels(keymap.labels());
+    let mut shortcut_specs = keymap.chord_specs();
+    shortcut_specs.push(cfg.prefix_spec().to_owned());
     let mut manager = HostManager::spawn(
         HostConfig {
             host_id: "local".to_owned(),
@@ -108,7 +122,8 @@ fn main() -> Result<()> {
             passive: false,
             preferred_session,
             preferred_window,
-            prefix_spec: cfg.keys.prefix.clone(),
+            shortcut_specs,
+            startup_notice: (!warnings.is_empty()).then(|| warnings.join(" · ")),
             done_badge_ttl_secs: cfg.ui.done_badge_ttl_secs,
             osc52_clipboard: cfg.ui.osc52_clipboard,
             osc52_max_bytes: cfg.ui.osc52_max_bytes,
@@ -123,7 +138,7 @@ fn main() -> Result<()> {
         chrome,
         cfg.ui.tab_numbers,
         cfg.ui.forward_notifications,
-        cfg.keys.prefix.clone(),
+        cfg.prefix_spec().to_owned(),
         truecolor,
         move |rects| {
             let _ = vp_tx.send((rects, query_cell_px()));
@@ -139,7 +154,7 @@ fn main() -> Result<()> {
         vp_rx,
         render.mailbox(),
         prefix,
-        direct_chords,
+        keymap,
         cfg.ui.close_confirm.clone(),
         &mut chrome,
     ));
@@ -184,14 +199,14 @@ async fn run_input_loop(
     mut vp_rx: mpsc::UnboundedReceiver<ViewportUpdate>,
     mailbox: RenderMailbox,
     prefix: rtui::config::PrefixKey,
-    direct_chords: Vec<(DirectAction, DirectChord)>,
+    keymap: Keymap,
     close_confirm: String,
     chrome: &mut ChromeLayoutConfig,
 ) -> Result<()> {
     let mut current_snap = manager.latest();
     let mut events = EventStream::new();
     let mut router = InputRouter::new(prefix, close_confirm, guard.kitty_enhanced())
-        .with_direct_chords(direct_chords);
+        .with_keymap(keymap);
     let mut mouse = MouseController::default();
 
     #[cfg(unix)]

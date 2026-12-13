@@ -1,6 +1,10 @@
+use crate::input::keymap::{KeyBinding, Keymap};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -62,129 +66,8 @@ impl Default for UiConfig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct KeysConfig {
-    pub prefix: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub focus_pane_left: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub focus_pane_down: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub focus_pane_up: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub focus_pane_right: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub toggle_sidebar: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub goto: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub next_attention: Vec<String>,
-}
-
-impl Default for KeysConfig {
-    fn default() -> Self {
-        Self {
-            prefix: "ctrl+b".to_owned(),
-            focus_pane_left: Vec::new(),
-            focus_pane_down: Vec::new(),
-            focus_pane_up: Vec::new(),
-            focus_pane_right: Vec::new(),
-            toggle_sidebar: Vec::new(),
-            goto: Vec::new(),
-            next_attention: Vec::new(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DirectAction {
-    FocusLeft,
-    FocusDown,
-    FocusUp,
-    FocusRight,
-    ToggleSidebar,
-    Goto,
-    NextAttention,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DirectChord {
-    pub ctrl: bool,
-    pub alt: bool,
-    pub shift: bool,
-    pub ch: char,
-}
-
-impl DirectChord {
-    /// Parse a direct (prefix-free) key chord such as `ctrl+alt+h` or `alt+g`.
-    /// Entries starting with `prefix+` return `Ok(None)` (handled by Prefix mode).
-    pub fn parse_optional(spec: &str) -> Result<Option<Self>> {
-        let lower = spec.trim().to_ascii_lowercase();
-        if lower.is_empty() {
-            bail!("empty keybinding in [keys]");
-        }
-        if let Some(rest) = lower.strip_prefix("prefix+") {
-            if rest.is_empty() {
-                bail!("incomplete prefix binding `{spec}`");
-            }
-            return Ok(None);
-        }
-        let parts: Vec<&str> = lower.split('+').filter(|p| !p.is_empty()).collect();
-        if parts.len() < 2 {
-            bail!("direct binding `{spec}` must include ctrl or alt");
-        }
-        let mut ctrl = false;
-        let mut alt = false;
-        let mut shift = false;
-        for &m in &parts[..parts.len() - 1] {
-            match m {
-                "ctrl" | "control" => ctrl = true,
-                "alt" | "meta" => alt = true,
-                "shift" => shift = true,
-                other => bail!("unsupported modifier `{other}` in `{spec}`"),
-            }
-        }
-        if !ctrl && !alt {
-            bail!("direct binding `{spec}` must include ctrl or alt");
-        }
-        let key = parts[parts.len() - 1];
-        let mut chars = key.chars();
-        let ch = match (chars.next(), chars.next()) {
-            (Some(c), None) if c.is_ascii_graphic() => c,
-            _ => bail!("unsupported key `{key}` in `{spec}`"),
-        };
-        Ok(Some(Self {
-            ctrl,
-            alt,
-            shift,
-            ch,
-        }))
-    }
-}
-
-impl KeysConfig {
-    pub fn parsed_direct_chords(&self) -> Result<Vec<(DirectAction, DirectChord)>> {
-        let groups: &[(DirectAction, &[String])] = &[
-            (DirectAction::FocusLeft, &self.focus_pane_left),
-            (DirectAction::FocusDown, &self.focus_pane_down),
-            (DirectAction::FocusUp, &self.focus_pane_up),
-            (DirectAction::FocusRight, &self.focus_pane_right),
-            (DirectAction::ToggleSidebar, &self.toggle_sidebar),
-            (DirectAction::Goto, &self.goto),
-            (DirectAction::NextAttention, &self.next_attention),
-        ];
-        let mut out = Vec::new();
-        for &(action, specs) in groups {
-            for spec in specs {
-                if let Some(chord) = DirectChord::parse_optional(spec)? {
-                    out.push((action, chord));
-                }
-            }
-        }
-        Ok(out)
-    }
-}
+/// `[keys]`: command id -> chord list (REDESIGN.md §3.5). Parsed by `Keymap::from_config`.
+pub type KeysConfig = BTreeMap<String, KeyBinding>;
 
 /// Parsed prefix chord (currently supports `ctrl+<ascii>` or `alt+<ascii>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,8 +141,8 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
-        PrefixKey::parse(&self.keys.prefix)?;
-        self.keys.parsed_direct_chords()?;
+        self.prefix_key()?;
+        self.keymap()?;
         if self.ui.sidebar_width < 14 || self.ui.sidebar_width > 50 {
             bail!(
                 "invalid ui.sidebar_width `{}` (expected 14..=50)",
@@ -290,8 +173,20 @@ impl Config {
         Ok(())
     }
 
+    pub fn prefix_spec(&self) -> &str {
+        match self.keys.get("prefix") {
+            Some(KeyBinding::One(s)) => s,
+            _ => "ctrl+b",
+        }
+    }
+
     pub fn prefix_key(&self) -> Result<PrefixKey> {
-        PrefixKey::parse(&self.keys.prefix)
+        PrefixKey::parse(self.prefix_spec())
+    }
+
+    /// Effective keymap plus one-time warnings (legacy names, ignored entries).
+    pub fn keymap(&self) -> Result<(Keymap, Vec<String>)> {
+        Keymap::from_config(&self.keys)
     }
 }
 

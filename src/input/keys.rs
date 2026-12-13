@@ -1,7 +1,8 @@
 use crate::{
     commands::{Command, Target, resolve_block, resolve_window},
     input::palette::{self, Dest, PaletteEntry},
-    config::{DirectAction, DirectChord, PrefixKey},
+    config::PrefixKey,
+    input::keymap::Keymap,
     rex::{
         activity::GotoFilter,
         host::{HostCommand, HostSnapshot, ScrollAction, YankScope},
@@ -330,29 +331,32 @@ pub enum InputAction {
 
 pub struct InputRouter {
     prefix: PrefixKey,
-    direct_chords: Vec<(DirectAction, DirectChord)>,
+    keymap: Keymap,
     close_confirm: String,
     mode: UiMode,
     kitty_enhanced: bool,
     /// Normalized keys whose press was forwarded to the pane; prevents leaking Release events for
     /// keys consumed by Prefix mode or overlays.
     forwarded_presses: HashSet<KeyCode>,
+    /// `pane.send_next_key`: forward the next key unmatched, even if it is a bound chord.
+    send_next_key: bool,
 }
 
 impl InputRouter {
     pub fn new(prefix: PrefixKey, close_confirm: String, kitty_enhanced: bool) -> Self {
         Self {
             prefix,
-            direct_chords: Vec::new(),
+            keymap: Keymap::default(),
             close_confirm,
             mode: UiMode::Terminal,
             kitty_enhanced,
             forwarded_presses: HashSet::new(),
+            send_next_key: false,
         }
     }
 
-    pub fn with_direct_chords(mut self, chords: Vec<(DirectAction, DirectChord)>) -> Self {
-        self.direct_chords = chords;
+    pub fn with_keymap(mut self, keymap: Keymap) -> Self {
+        self.keymap = keymap;
         self
     }
 
@@ -736,7 +740,10 @@ impl InputRouter {
                 self.mode = UiMode::Resize;
                 InputAction::ModeChanged
             }
-            Command::PaneSendNextKey => InputAction::ModeChanged,
+            Command::PaneSendNextKey => {
+                self.send_next_key = true;
+                InputAction::ModeChanged
+            }
             Command::PaneCopyMode => {
                 if let Some(b) = block
                     && cmd.enabled(target, snap)
@@ -1066,21 +1073,14 @@ impl InputRouter {
             self.mode = UiMode::Prefix;
             return InputAction::ModeChanged;
         }
-        if let Some(action) = self.match_direct_chord(&event) {
-            // Consume Repeat events for matched direct chords so held chords never leak
-            // unmatched `action:"repeat"` keystrokes into the active pane.
+        if self.send_next_key {
+            self.send_next_key = false;
+        } else if let Some(cmd) = self.keymap.lookup(&event) {
+            // Consume Repeat events for bound chords so held chords never leak unmatched
+            // `action:"repeat"` keystrokes into the active pane.
             if event.kind == KeyEventKind::Repeat {
                 return InputAction::None;
             }
-            let cmd = match action {
-                DirectAction::FocusLeft => Command::PaneFocus(NavDirection::Left),
-                DirectAction::FocusDown => Command::PaneFocus(NavDirection::Down),
-                DirectAction::FocusUp => Command::PaneFocus(NavDirection::Up),
-                DirectAction::FocusRight => Command::PaneFocus(NavDirection::Right),
-                DirectAction::ToggleSidebar => Command::ViewToggleSidebar,
-                DirectAction::Goto => Command::PaletteGoto,
-                DirectAction::NextAttention => Command::PaneNextAttention,
-            };
             return self.run_command(cmd, &Target::Focused, snap);
         }
         match key_event_to_rex_payload(&event, self.kitty_enhanced) {
@@ -1092,13 +1092,6 @@ impl InputRouter {
             }
             None => InputAction::None,
         }
-    }
-
-    fn match_direct_chord(&self, event: &KeyEvent) -> Option<DirectAction> {
-        self.direct_chords
-            .iter()
-            .find(|(_, ch)| chord_matches(ch, event))
-            .map(|(act, _)| *act)
     }
 
     fn handle_prefix_key(
@@ -2266,20 +2259,6 @@ pub fn restore_shift(mut event: KeyEvent) -> KeyEvent {
     event
 }
 
-/// Whether `event` (after [`restore_shift`]) is exactly `chord`. All modifiers compare exactly,
-/// so legacy `ctrl+letter` bytes (which carry no shift) never match a `ctrl+shift` chord.
-pub fn chord_matches(chord: &DirectChord, event: &KeyEvent) -> bool {
-    let KeyCode::Char(c) = event.code else {
-        return false;
-    };
-    let m = event.modifiers;
-    chord.ctrl == m.contains(KeyModifiers::CONTROL)
-        && chord.alt == m.contains(KeyModifiers::ALT)
-        && chord.shift == m.contains(KeyModifiers::SHIFT)
-        && !m.intersects(KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META)
-        && chord.ch == c.to_ascii_lowercase()
-}
-
 /// Physical-key identity for press/release pairing: shift may be released before the key, so
 /// `!` and `1` (or `P` and `p`) must pair.
 fn normalize_key_code(code: KeyCode) -> KeyCode {
@@ -3139,9 +3118,15 @@ mod tests {
     #[test]
     fn router_restores_shift_for_chords_prefix_and_forwarding() {
         let snap = empty_snap();
-        let chord = DirectChord::parse_optional("ctrl+shift+g").unwrap().unwrap();
+        // Defaults bind ctrl+shift+g (goto); unbind ctrl+shift+b to test the prefix collision.
+        let keys = [(
+            "view.toggle_sidebar".to_owned(),
+            crate::input::keymap::KeyBinding::Many(Vec::new()),
+        )]
+        .into_iter()
+        .collect();
         let mut router = InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), true)
-            .with_direct_chords(vec![(DirectAction::Goto, chord)]);
+            .with_keymap(Keymap::from_config(&keys).unwrap().0);
         let ev = |c, kind| KeyEvent::new_with_kind(KeyCode::Char(c), KeyModifiers::CONTROL, kind);
 
         assert!(matches!(
@@ -3167,6 +3152,20 @@ mod tests {
     }
 
     #[test]
+    fn send_next_key_forwards_one_bound_chord() {
+        let snap = empty_snap();
+        let mut router = InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), true)
+            .with_keymap(Keymap::defaults());
+        let new_tab = KeyEvent::new(KeyCode::Char('T'), KeyModifiers::CONTROL);
+        router.run_command(Command::PaneSendNextKey, &Target::Focused, &snap);
+        assert!(matches!(router.handle_key(new_tab, false, &snap), InputAction::SendKey(_)));
+        assert!(matches!(
+            router.handle_key(new_tab, false, &snap),
+            InputAction::Host(HostCommand::NewWindow)
+        ));
+    }
+
+    #[test]
     fn shifted_symbol_release_pairs_with_press() {
         let snap = empty_snap();
         let mut router = InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), true);
@@ -3177,11 +3176,16 @@ mod tests {
     }
 
     #[test]
-    fn direct_chord_consumes_repeat_and_foreign_session_menu_routes_host_to() {
+    fn bound_chord_consumes_repeat_and_foreign_session_menu_routes_host_to() {
         let snap = empty_snap();
-        let chord = DirectChord::parse_optional("ctrl+alt+h").unwrap().unwrap();
+        let keys = [(
+            "pane.focus_left".to_owned(),
+            crate::input::keymap::KeyBinding::Many(vec!["ctrl+alt+h".into()]),
+        )]
+        .into_iter()
+        .collect();
         let mut router = InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), true)
-            .with_direct_chords(vec![(DirectAction::FocusLeft, chord)]);
+            .with_keymap(Keymap::from_config(&keys).unwrap().0);
 
         let press = KeyEvent::new_with_kind(
             KeyCode::Char('h'),

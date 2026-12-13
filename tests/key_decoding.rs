@@ -5,9 +5,9 @@
 #![cfg(unix)]
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
-use rtui::{
-    config::DirectChord,
-    input::keys::{chord_matches, key_event_to_rex_payload, restore_shift},
+use rtui::input::{
+    keymap::Chord,
+    keys::{key_event_to_rex_payload, restore_shift},
 };
 use std::{
     fs::File,
@@ -28,7 +28,7 @@ struct Fixture {
     bytes: &'static [u8],
     /// What crossterm 0.29 actually yields.
     decoded: KeyEvent,
-    /// `(chord, matches)` after `restore_shift`.
+    /// `(chord, matches)` per `Chord::from_event` (which recovers kitty's dropped SHIFT).
     chords: &'static [(&'static str, bool)],
 }
 
@@ -222,10 +222,10 @@ fn crossterm_decoding_matrix() {
             failures.push(format!("{}: crossterm decoded {got}, fixture says {want}", f.name));
             continue;
         }
-        let ev = restore_shift(f.decoded);
+        let ev = Chord::from_event(&f.decoded);
         for (spec, expect) in f.chords {
-            let chord = DirectChord::parse_optional(spec).unwrap().unwrap();
-            if chord_matches(&chord, &ev) != *expect {
+            let chord = Chord::parse(spec).unwrap();
+            if (ev == Some(chord)) != *expect {
                 failures.push(format!("{}: chord `{spec}` should match = {expect}", f.name));
             }
         }
