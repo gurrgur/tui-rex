@@ -14,7 +14,7 @@ use crate::{
             compute_layout_with_layers, crop_row_start, rect_contains,
         },
         overlays::draw_overlay,
-        sidebar::{draw_sidebar, is_dot, state_badge},
+        sidebar::{draw_sidebar, state_badge},
         tabs::draw_tab_bar,
     },
 };
@@ -561,8 +561,8 @@ fn short_cwd(cwd: &str) -> &str {
     }
 }
 
-/// Name and activity take priority over progress and location when space is tight.
-fn pane_title(label: &str, info: Option<&PaneInfo>, width: usize) -> (String, Option<(usize, Color)>) {
+/// Name and attention state take priority over progress and location when space is tight.
+fn pane_title(label: &str, info: Option<&PaneInfo>, width: usize) -> String {
     use crate::ui::tabs::display_width;
 
     let padding = if width > 1 { " " } else { "" };
@@ -582,11 +582,11 @@ fn pane_title(label: &str, info: Option<&PaneInfo>, width: usize) -> (String, Op
         ProgramState::Idle if bell => Some("bell"),
         _ => None,
     };
-    let (glyph, color) = state_badge(state, bell);
+    let (glyph, _) = state_badge(state, bell);
     let activity_room = available.saturating_sub(display_width(name).min(8));
     let activity = if let Some(text) = status.filter(|s| display_width(s) + 3 <= activity_room) {
         format!(" · {text}")
-    } else if (status.is_some() || is_dot(state)) && available >= 3 {
+    } else if status.is_some() && available >= 3 {
         format!(" {glyph}")
     } else {
         String::new()
@@ -607,12 +607,11 @@ fn pane_title(label: &str, info: Option<&PaneInfo>, width: usize) -> (String, Op
             title.push_str(&cwd);
         }
     }
-    let dot = (activity.strip_prefix(' ') == Some(glyph)).then(|| (display_width(&title) + 1, color));
     title.push_str(&activity);
     if let Some(progress) = progress {
         title.push_str(&progress);
     }
-    (title, dot)
+    title
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -640,12 +639,9 @@ fn draw_pane_header(
                 .fg(Color::White)
                 .bg(Color::Red)
                 .add_modifier(Modifier::BOLD),
-            ProgramState::Done => Style::default()
-                .fg(Color::Black)
-                .bg(Color::Green)
-                .add_modifier(Modifier::BOLD),
-            ProgramState::Working => Style::default().fg(Color::Cyan).bg(Color::DarkGray),
-            ProgramState::Idle => Style::default().fg(Color::Gray).bg(Color::DarkGray),
+            ProgramState::Working | ProgramState::Done | ProgramState::Idle => {
+                Style::default().fg(Color::Gray).bg(Color::DarkGray)
+            }
         }
     };
     for x in area.x..area.x + area.width {
@@ -656,13 +652,8 @@ fn draw_pane_header(
     }
 
     let max_title = usize::from(pane.title_rect.map_or(area.width, |r| r.width));
-    let (title, dot) = pane_title(label, info, max_title);
+    let title = pane_title(label, info, max_title);
     buf.set_string(area.x, area.y, title, style);
-    if let Some((col, color)) = dot.filter(|(c, _)| *c < max_title)
-        && let Some(cell) = buf.cell_mut((area.x + col as u16, area.y))
-    {
-        cell.set_fg(color);
-    }
 
     for (b, r) in &pane.buttons {
         let glyph = icons.button(*b, zoomed && *b == HeaderButton::Zoom);
@@ -1071,15 +1062,14 @@ mod tests {
             exited: false,
             floating_layer_id: None,
         };
-        let (wide, _) = pane_title(&info.label, Some(&info), 48);
-        assert_eq!(wide, " Claude Code · rtui/src ●");
-        let (narrow, dot) = pane_title(&info.label, Some(&info), 14);
-        assert_eq!(narrow, " Claude Code ●");
-        assert_eq!(dot, Some((13, Color::Green)));
+        assert_eq!(pane_title(&info.label, Some(&info), 48), " Claude Code · rtui/src");
+        assert_eq!(pane_title(&info.label, Some(&info), 14), " Claude Code");
+        info.state = ProgramState::Done;
+        assert_eq!(pane_title(&info.label, Some(&info), 48), " Claude Code · rtui/src");
         info.state = ProgramState::Blocked;
         info.blocked_kind = Some(crate::rex::activity::BlockedKind::Permission);
-        assert_eq!(pane_title(&info.label, Some(&info), 48).0, " Claude Code · rtui/src · permission needed");
-        assert_eq!(pane_title(&info.label, Some(&info), 14).0, " Claude Code !");
+        assert_eq!(pane_title(&info.label, Some(&info), 48), " Claude Code · rtui/src · permission needed");
+        assert_eq!(pane_title(&info.label, Some(&info), 14), " Claude Code !");
     }
 
     #[test]
