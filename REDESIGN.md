@@ -224,7 +224,7 @@ press on draggable ──► Pending{source IDs, origin, hit}
 ```
 
 - **Click acts on release.** Tab pills, session rows and pane headers currently act on press. Deferring to release, or to "no drag happened", means starting a drag never switches away from its own source.
-- **Locked to the source.** While dragging, hit-testing uses the layout captured at drag start plus live hover. Drop targets only include the same host. Cross-host drags show as invalid.
+- **Locked to the source.** While dragging, hit-testing uses the currently shown layout (including a peeked tab, §5.4) plus live hover. The source is identified by the IDs captured at press, never by position. Drop targets only include the same host. Cross-host drags show as invalid.
 - **Feedback:**
   - A valid target is highlighted with an exact preview of where the pane will land (§5.4).
   - An invalid target shows the status-bar hint `can't drop here: <reason>`.
@@ -243,9 +243,20 @@ press on draggable ──► Pending{source IDs, origin, hit}
 
 | Drop on | Effect | Status |
 |---|---|---|
-| tab pill, same session | `move_block` beside that tab's focused block | available (works across windows) |
+| tab pill, hovered for 400 ms | **peek** at that tab (below), then drop on its panes with the normal zones | available (`move_block` works across windows) |
+| tab pill, released directly | `move_block` beside that tab's focused block | available |
 | tab-bar `+` | move the pane into a new tab | **blocked on rex**: needs `move_block` to a new window |
-| sidebar session, same host | move the pane to that session | **blocked on rex**: needs a cross-session `transfer_block` |
+| sidebar session, hovered | peek at that session (same mechanism) | **blocked on rex**: needs a cross-session `transfer_block`. Until then the row is greyed and doesn't open |
+
+**Peeking at another tab during a drag (spring-loading):**
+- Hovering a tab pill for 400 ms switches the viewport to that tab, **locally only**. The 400 ms dwell avoids flicker when the pointer just passes over the tab bar.
+- `session.focus_window` is not sent. The active window is session state shared by every attached client (`session.rs:1689`), so a drag must not flip it for other users.
+- This works because the snapshot already holds every window's layout; only `active_window()` (`state.rs:618`) picks one.
+- **What the peek shows:** the tab's real layout with the normal drop zones. Panes whose terminal frames aren't streamed render as labelled placeholders.
+- **Where focus ends up:** dropping sends only `move_block`. The server moves focus with the block, and activates the target window, only if the dragged block had focus (`session.rs:2133`). Otherwise the viewport snaps back to the active tab after the drop.
+- **Cancelling** (`Esc`, right-click, or releasing outside any target) drops the peek. Nothing is sent to the server.
+- **The source tab stays reachable:** hovering it peeks back. If moving the pane would empty the source window, that window closes on drop (server behaviour). The pill gets a `closes` hint while the drag hovers elsewhere.
+- **Full tabs:** the pill is greyed and doesn't peek (the grey-out rule below).
 
 - **Floating layers:** dragging a floating layer's header moves the layer (the current title-bar move, `mouse.rs:267-312`). Floating layers cannot be dropped into the tiling. "Dock Pane" in the menu does that via `move_block`, anchored to the tab's focused tiled block.
 - **Full windows are greyed out.** A tab, or a pane inside it, whose window can't take another block shows as an invalid target, with the hint `can't drop here: tab is full`.
