@@ -147,17 +147,6 @@ pub fn draw_sidebar(
         }
     }
 
-    if row_y < area.y + area.height {
-        let r = Rect::new(area.x, row_y, area.width, 1);
-        buf.set_string(
-            r.x,
-            r.y,
-            sanitize_label(" + New session", usize::from(area.width)),
-            Style::default().fg(Color::DarkGray),
-        );
-        layout.new_session_btns.push((r, None));
-    }
-
     if let Some(border_x) = layout.sidebar_border_x {
         let border_style = Style::default().fg(Color::DarkGray);
         for y in area.y..area.y + area.height {
@@ -187,19 +176,11 @@ fn draw_session_row(
     });
 
     let (glyph, glyph_color) = state_badge(s.state, s.unseen_bell);
-    let row_bg = if s.active {
-        Color::Cyan
-    } else {
-        Color::Reset
-    };
     let highlighted = s.active;
     let base_style = if highlighted {
-        Style::default()
-            .fg(Color::Black)
-            .bg(row_bg)
-            .add_modifier(Modifier::BOLD)
+        crate::ui::terminal::ACTIVE_STYLE
     } else {
-        Style::default().fg(Color::White).bg(row_bg)
+        Style::default().fg(Color::White).bg(Color::Reset)
     };
     for x in row_rect.x..row_rect.x + row_rect.width {
         if let Some(cell) = buf.cell_mut((x, row_y)) {

@@ -36,6 +36,13 @@ pub struct OuterCursor {
     pub shape: CursorShape,
 }
 
+/// The one "active" look shared by the active session row, active tab and focused pane header:
+/// the terminal theme's blue with bold white text.
+pub const ACTIVE_STYLE: Style = Style::new()
+    .fg(Color::White)
+    .bg(Color::Blue)
+    .add_modifier(Modifier::BOLD);
+
 #[derive(Clone, Debug)]
 pub struct UiRenderConfig {
     pub chrome: ChromeLayoutConfig,
@@ -142,7 +149,7 @@ pub fn draw_workspace(
     };
 
     draw_sidebar(f, snap, &mut layout);
-    draw_tab_bar(f, snap, &mut layout, mode, cfg.tab_numbers, cfg.icons);
+    draw_tab_bar(f, snap, &mut layout, mode, cfg.tab_numbers);
 
     let focused_block_id = snap.target.as_ref().map(|t| t.block_id.as_str());
 
@@ -479,10 +486,7 @@ fn draw_pane_header(
     let buf = f.buffer_mut();
     let state = info.map_or(ProgramState::Idle, |i| i.state);
     let style = if focused {
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD)
+        ACTIVE_STYLE
     } else {
         match state {
             ProgramState::Blocked => Style::default()

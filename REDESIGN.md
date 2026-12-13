@@ -293,25 +293,24 @@ If any of these calls is rejected (conflict or not found), the result is a notic
 ## 6. Buttons and Chrome
 
 ```
-┌─ Sessions ───────── + ┬─ [1:agents ●] [2:logs] [3:server] +  ─────────────── ⌘ ┐
+┌─ Sessions ───────── + ┬─ [1:agents ●] [2:logs] [3:server] +  ───────────────── ┐
 │ ▾ local             + │ claude · working  ◫ ⊟ □ ≡ × │ bash           ◫ ⊟ □ ≡ × │
 │   ! rtui    blocked   │                             │                          │
 │   ◐ rex-rune working  │   ghostty_vt cell grid      ├──────────────────────────┤
 │   ✓ dotfiles done     │                             │ cargo test     ◫ ⊟ □ ≡ × │
 │ ▸ devbox (tailnet)  + │                             │                          │
-│ + New session         │                             │                          │
+│                       │                             │                          │
 └───────────────────────┴─────────────────────────────┴──────────────────────────┘
  rtui · agents · claude                      Split Right · ctrl+shift+d  ⌘ Commands
 ```
 
 - **Sidebar:**
   - `+` on each host header (or in the title when there is a single host) → new session on that host.
-  - A `+ New session` row at the bottom does the same.
 - **Tab bar:**
   - `+` → new tab.
-  - `⌘` at the right edge → palette.
   - The `PREFIX` and `NAV` chips are removed. `RESIZE`, `COPY`, `ZOOM` and the health chips stay.
-- **Status bar:** location on the left, hover hint or notice in the middle, clickable `⌘ Commands` on the right.
+- **Status bar:** location on the left, hover hint or notice in the middle, clickable `⌘ Commands` on the right (the only palette button).
+- **Active look:** the active session row, active tab and focused pane header share one style (`ACTIVE_STYLE`: bold white on the theme's blue).
 - **Implementation:** `PaneSlot.zoom_btn`/`close_btn` become `buttons: Vec<(Rect, HeaderButton)>` plus `title: Rect`. The sidebar and tab-bar buttons follow the `new_tab_btn` pattern, and a `hover` field drives highlights and hints.
 
 ## 7. Implementation Plan
