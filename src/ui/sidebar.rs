@@ -146,20 +146,21 @@ fn draw_session_rows(
     layout: &mut ComputedLayout,
     indented: bool,
 ) -> u16 {
-    // Leave room for both halves when possible; keep the list usable on tiny terminals.
+    // Share one spacer between labels. Don't pad the start or end of the group.
     let padded = area.bottom().saturating_sub(row_y) >= 3;
-    if padded && !sessions.is_empty() {
-        row_y += 1;
-    }
-    for s in sessions {
+    for (index, s) in sessions.iter().enumerate() {
         if row_y >= area.bottom() {
             break;
         }
         draw_session_row(buf, area, row_y, host_id, s, layout, indented);
+        let gap_below = padded && index + 1 < sessions.len() && area.bottom() - row_y >= 3;
         if padded && s.active {
             let style = Style::default().fg(crate::ui::terminal::ACTIVE_STYLE.bg.unwrap_or(Color::Blue));
-            for (y, glyph) in [(row_y - 1, "▄"), (row_y + 1, "▀")] {
-                if y < area.bottom() {
+            for (y, glyph) in [
+                (row_y.checked_sub(1).filter(|_| index > 0), "▄"),
+                (gap_below.then(|| row_y + 1), "▀"),
+            ] {
+                if let Some(y) = y {
                     for x in area.x..area.right() {
                         if let Some(cell) = buf.cell_mut((x, y)) {
                             cell.set_symbol(glyph).set_style(style);
@@ -168,7 +169,10 @@ fn draw_session_rows(
                 }
             }
         }
-        row_y = row_y.saturating_add(if padded { 2 } else { 1 });
+        row_y = row_y.saturating_add(if gap_below { 2 } else { 1 });
+        if padded && !gap_below && index + 1 < sessions.len() {
+            return area.bottom();
+        }
     }
     row_y
 }
@@ -281,11 +285,11 @@ mod tests {
         };
         term.draw(|f| draw_sidebar(f, &snap, &mut layout)).unwrap();
         let rows: Vec<_> = layout.sidebar_rows.iter().map(|r| (r.rect.y, r.rect.height)).collect();
-        assert_eq!(rows, [(2, 1), (4, 1), (6, 1)]);
+        assert_eq!(rows, [(1, 1), (3, 1), (5, 1)]);
         let buf = term.backend().buffer();
-        assert_eq!(buf[(0, 3)].symbol(), "▄");
-        assert_eq!(buf[(0, 5)].symbol(), "▀");
-        assert_eq!(buf[(0, 7)].symbol(), " ");
+        assert_eq!(buf[(0, 2)].symbol(), "▄");
+        assert_eq!(buf[(0, 4)].symbol(), "▀");
+        assert_eq!(buf[(0, 6)].symbol(), " ");
     }
 
     #[test]
