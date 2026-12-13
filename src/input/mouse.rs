@@ -271,7 +271,22 @@ impl MouseController {
             } else if self.drag.take().is_some() {
                 self.set_pointer(PointerUi::default());
             }
-            if matches!(router.mode(), UiMode::Palette { .. }) {
+            if let Some((id, accept, cancel)) = &layout.dialog_buttons
+                && crate::ui::layout::DialogId::from_mode(router.mode()).as_ref() == Some(id)
+            {
+                if event.kind == MouseEventKind::Down(MouseButton::Left) {
+                    let code = if rect_contains(*accept, col, row) {
+                        Some(KeyCode::Enter)
+                    } else if rect_contains(*cancel, col, row) {
+                        Some(KeyCode::Esc)
+                    } else {
+                        None
+                    };
+                    if let Some(code) = code {
+                        actions.push(router.handle_key(KeyEvent::new(code, KeyModifiers::NONE), false, snap));
+                    }
+                }
+            } else if matches!(router.mode(), UiMode::Palette { .. }) {
                 let hit = layout
                     .palette_rows
                     .iter()

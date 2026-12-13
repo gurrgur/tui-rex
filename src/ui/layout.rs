@@ -203,8 +203,32 @@ pub struct ComputedLayout {
     pub overlay_scroll: usize,
     /// Drawn from a peeked tab during a pane drag: pane slots are not the active window's.
     pub peeked: bool,
+    /// Rendered dialog identity, primary button, and cancel button.
+    pub dialog_buttons: Option<(DialogId, Rect, Rect)>,
     pub context_menu_rect: Option<Rect>,
     pub context_menu_rows: Vec<ContextMenuRowSlot>,
+}
+
+/// Identify which dialog the last frame's button hitboxes belong to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DialogId {
+    Confirm(std::time::Instant),
+    Prompt(crate::input::keys::PromptKind),
+    Rex(String, String),
+}
+
+impl DialogId {
+    pub fn from_mode(mode: &crate::input::keys::UiMode) -> Option<Self> {
+        use crate::input::keys::UiMode;
+        match mode {
+            UiMode::Confirm { opened_at, .. } => Some(Self::Confirm(*opened_at)),
+            UiMode::Prompt { kind, .. } => Some(Self::Prompt(kind.clone())),
+            UiMode::RexPrompt { host_id, call_id, pending: false, .. } => {
+                Some(Self::Rex(host_id.clone(), call_id.clone()))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl ComputedLayout {

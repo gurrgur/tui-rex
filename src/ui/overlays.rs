@@ -10,7 +10,7 @@ use crate::{
         terminal::CursorShape,
     },
     ui::{
-        layout::{ComputedLayout, ContextMenuRowSlot, PaletteRowSlot},
+        layout::{ComputedLayout, ContextMenuRowSlot, DialogId, PaletteRowSlot},
         sidebar::state_badge,
         terminal::{OuterCursor, sanitize_label},
     },
@@ -31,7 +31,7 @@ pub fn draw_overlay(
     snap: &HostSnapshot,
     layout: &mut ComputedLayout,
 ) -> Option<OuterCursor> {
-    match mode {
+    let cursor = match mode {
         UiMode::Palette {
             query,
             filter,
@@ -92,7 +92,82 @@ pub fn draw_overlay(
             }
         }
         UiMode::Terminal | UiMode::SendNextKey | UiMode::Resize | UiMode::Copy { .. } => None,
+    };
+    if let Some(id) = DialogId::from_mode(mode) {
+        let footer = match mode {
+            UiMode::Confirm { .. } if confirm_area(total).height >= 5 => {
+                Some((confirm_area(total), "Confirm", true))
+            }
+            UiMode::Prompt { kind, .. } => Some((
+                prompt_area(total),
+                match kind {
+                    crate::input::keys::PromptKind::NewSession { .. } => "Create",
+                    _ => "Save",
+                },
+                false,
+            )),
+            UiMode::RexPrompt { host_id, call_id, .. } => snap.active_prompt.as_ref()
+                .filter(|p| p.host_id == *host_id && p.call_id == *call_id)
+                .and_then(|p| {
+                    let area = rex_prompt_area(total, p);
+                    let min_height = match p.kind {
+                        RexPromptKind::Pick { .. } => 6,
+                        RexPromptKind::Input if p.rejection.is_some() => 5,
+                        RexPromptKind::Input => 4,
+                    };
+                    (area.height >= min_height).then_some((area, p.confirm.as_deref().unwrap_or("Submit"), false))
+                }),
+            _ => None,
+        };
+        if let Some((area, label, destructive)) = footer
+            && let Some((accept, cancel)) = draw_dialog_buttons(f, area, label, destructive)
+        {
+            layout.dialog_buttons = Some((id, accept, cancel));
+        }
     }
+    cursor
+}
+
+fn prompt_area(total: Rect) -> Rect {
+    centered_rect(total, 56, 5)
+}
+
+fn confirm_area(total: Rect) -> Rect {
+    centered_rect(total, 60, 6)
+}
+
+fn rex_prompt_area(total: Rect, prompt: &RexPrompt) -> Rect {
+    match prompt.kind {
+        RexPromptKind::Input => centered_rect(total, 64, if prompt.rejection.is_some() { 6 } else { 5 }),
+        RexPromptKind::Pick { .. } => centered_rect(total, 68, 18),
+    }
+}
+
+fn draw_dialog_buttons(f: &mut RatatuiFrame<'_>, area: Rect, label: &str, destructive: bool) -> Option<(Rect, Rect)> {
+    if area.height < 4 || area.width < 24 {
+        return None;
+    }
+    let label = sanitize_label(label, usize::from((area.width - 17).min(20)));
+    let label = if label.trim().is_empty() { "OK" } else { &label };
+    let width = crate::ui::tabs::display_width(label) as u16 + 4;
+    let y = area.bottom() - 2;
+    let accept = Rect::new(area.right() - 1 - width, y, width, 1);
+    let cancel = Rect::new(accept.x - 11, y, 10, 1);
+    let buf = f.buffer_mut();
+    for x in area.x + 1..accept.right() {
+        buf[(x, y)].reset();
+    }
+    let hint = if destructive { "Enter/Y · Esc/N" } else { "Enter · Esc" };
+    if usize::from(cancel.x - area.x - 1) > crate::ui::tabs::display_width(hint) {
+        buf.set_string(area.x + 1, y, hint, Style::default().fg(Color::DarkGray));
+    }
+    buf.set_string(cancel.x, y, " [Cancel] ", Style::default().fg(Color::White).bg(Color::DarkGray));
+    buf.set_string(accept.x, y, format!(" [{label}] "), if destructive {
+        Style::default().fg(Color::White).bg(Color::Indexed(88))
+    } else {
+        crate::ui::terminal::ACTIVE_STYLE
+    });
+    Some((accept, cancel))
 }
 
 /// First visible row: keep `top` unless `selected` would leave the window, and never scroll past
@@ -356,7 +431,7 @@ fn draw_prompt_overlay(
     input: &str,
     cursor_byte: usize,
 ) -> Option<OuterCursor> {
-    let area = centered_rect(total, 56, 5);
+    let area = prompt_area(total);
     f.render_widget(Clear, area);
 
     let block = Block::default()
@@ -450,17 +525,18 @@ fn draw_prompt_overlay(
 }
 
 fn draw_confirm_overlay(f: &mut RatatuiFrame<'_>, total: Rect, message: &str) {
-    let area = centered_rect(total, 60, 5);
+    let area = confirm_area(total);
     f.render_widget(Clear, area);
-    let widget = Paragraph::new(sanitize_label(message, 240))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Confirm ")
-                .border_style(Style::default().fg(Color::Red)),
-        )
-        .wrap(Wrap { trim: false });
-    f.render_widget(widget, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Confirm ")
+        .border_style(Style::default().fg(Color::Red));
+    let mut inner = block.inner(area);
+    f.render_widget(block, area);
+    if area.width >= 24 && area.height >= 5 {
+        inner.height -= 1;
+    }
+    f.render_widget(Paragraph::new(sanitize_label(message, 240)).wrap(Wrap { trim: false }), inner);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -559,8 +635,7 @@ fn draw_rex_prompt_overlay(
 
     match &prompt.kind {
         RexPromptKind::Input => {
-            let h = if prompt.rejection.is_some() { 6 } else { 5 };
-            let area = centered_rect(total, 64, h);
+            let area = rex_prompt_area(total, prompt);
             f.render_widget(Clear, area);
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -625,7 +700,7 @@ fn draw_rex_prompt_overlay(
             allow_other,
             items,
         } => {
-            let area = centered_rect(total, 68, 18);
+            let area = rex_prompt_area(total, prompt);
             f.render_widget(Clear, area);
             let block = Block::default()
                 .borders(Borders::ALL)
@@ -660,7 +735,7 @@ fn draw_rex_prompt_overlay(
 
             let matches = filtered_rex_prompt_items(items, filter);
             let list_y = inner.y + 1;
-            let list_h = usize::from(inner.height.saturating_sub(2));
+            let list_h = usize::from(inner.height.saturating_sub(3));
             let sel = selected_idx.min(matches.len().saturating_sub(1));
             let scroll = if sel >= list_h && list_h > 0 {
                 sel + 1 - list_h
@@ -717,7 +792,7 @@ fn draw_rex_prompt_overlay(
                 }
             }
 
-            let footer_y = inner.y + inner.height - 1;
+            let footer_y = inner.y + inner.height - 2;
             let footer = if let Some(rej) = prompt.rejection.as_deref() {
                 rej.to_owned()
             } else if *multiple {
@@ -745,6 +820,51 @@ mod tests {
     use super::*;
     use crate::{commands::Command, input::palette::Dest};
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn confirmation_buttons_dispatch_and_ignore_stale_frames() {
+        use crate::input::{keys::{InputAction, InputRouter}, mouse::{MouseController, MouseOutcome}};
+        use crate::rex::host::HostCommand;
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let snap = HostSnapshot::initial("unix:///tmp/rex.sock".into());
+        let mut router = InputRouter::new("always".into(), false);
+        router.request_close_block("b1".into(), "shell", &snap);
+        let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
+        let mut layout = ComputedLayout::default();
+        term.draw(|f| {
+            draw_overlay(f, f.area(), router.mode(), &snap, &mut layout);
+        }).unwrap();
+        let (id, accept, cancel) = layout.dialog_buttons.clone().unwrap();
+        let mut mouse = MouseController::default();
+        let click = |r: Rect| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: r.x + 1,
+            row: r.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(matches!(mouse.handle_mouse(click(cancel), &layout, &snap, &mut router), MouseOutcome::Actions(_)));
+        assert!(matches!(router.mode(), UiMode::Terminal));
+
+        router.request_close_block("b2".into(), "shell", &snap);
+        let DialogId::Confirm(opened_at) = id else { panic!("expected confirm buttons") };
+        layout.dialog_buttons = Some((DialogId::Confirm(opened_at - std::time::Duration::from_secs(1)), accept, cancel));
+        assert!(matches!(mouse.handle_mouse(click(accept), &layout, &snap, &mut router), MouseOutcome::None));
+        // Opening a fresh confirmation is guarded by the same arm delay as keyboard Enter.
+        assert!(matches!(router.mode(), UiMode::Confirm { .. }));
+
+        // A prompt's primary button submits through the same path as Enter.
+        router.close_overlay();
+        router.open_new_session(None);
+        layout = ComputedLayout::default();
+        term.draw(|f| {
+            draw_overlay(f, f.area(), router.mode(), &snap, &mut layout);
+        }).unwrap();
+        let accept = layout.dialog_buttons.as_ref().unwrap().1;
+        let result = mouse.handle_mouse(click(accept), &layout, &snap, &mut router);
+        assert!(matches!(result, MouseOutcome::Actions(ref acts)
+            if matches!(acts.as_slice(), [InputAction::Host(HostCommand::CreateSession { .. })])));
+    }
 
     fn render(mode: &UiMode, w: u16, h: u16) -> String {
         let snap = HostSnapshot::initial("unix:///tmp/rex.sock".into());
