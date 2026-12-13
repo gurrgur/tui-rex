@@ -939,6 +939,7 @@ impl InputRouter {
         in_no_server: bool,
         snap: &HostSnapshot,
     ) -> InputAction {
+        let event = restore_shift(event);
         let norm_code = normalize_key_code(event.code);
         if event.kind == KeyEventKind::Release {
             if !self.kitty_enhanced || !self.forwarded_presses.remove(&norm_code) {
@@ -1033,16 +1034,9 @@ impl InputRouter {
     }
 
     fn match_direct_chord(&self, event: &KeyEvent) -> Option<DirectAction> {
-        let KeyCode::Char(c) = event.code else {
-            return None;
-        };
-        let lower = c.to_ascii_lowercase();
-        let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = event.modifiers.contains(KeyModifiers::ALT);
-        let shift = event.modifiers.contains(KeyModifiers::SHIFT);
         self.direct_chords
             .iter()
-            .find(|(_, ch)| ch.ctrl == ctrl && ch.alt == alt && ch.shift == shift && ch.ch == lower)
+            .find(|(_, ch)| chord_matches(ch, event))
             .map(|(act, _)| *act)
     }
 
@@ -2460,11 +2454,36 @@ impl InputRouter {
     fn is_prefix(&self, event: &KeyEvent) -> bool {
         let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
         let alt = event.modifiers.contains(KeyModifiers::ALT);
-        if ctrl != self.prefix.ctrl || alt != self.prefix.alt {
+        let shift = event.modifiers.contains(KeyModifiers::SHIFT);
+        if ctrl != self.prefix.ctrl || alt != self.prefix.alt || shift {
             return false;
         }
         matches!(event.code, KeyCode::Char(c) if c.to_ascii_lowercase() == self.prefix.ch)
     }
+}
+
+/// With kitty `REPORT_ALTERNATE_KEYS`, crossterm replaces a shifted key with its shifted
+/// character and clears SHIFT (`ctrl+shift+p` arrives as `Char('P') + CONTROL`). An uppercase
+/// ASCII letter can only come from shift, so restore the flag; legacy input already has it.
+pub fn restore_shift(mut event: KeyEvent) -> KeyEvent {
+    if matches!(event.code, KeyCode::Char(c) if c.is_ascii_uppercase()) {
+        event.modifiers |= KeyModifiers::SHIFT;
+    }
+    event
+}
+
+/// Whether `event` (after [`restore_shift`]) is exactly `chord`. All modifiers compare exactly,
+/// so legacy `ctrl+letter` bytes (which carry no shift) never match a `ctrl+shift` chord.
+pub fn chord_matches(chord: &DirectChord, event: &KeyEvent) -> bool {
+    let KeyCode::Char(c) = event.code else {
+        return false;
+    };
+    let m = event.modifiers;
+    chord.ctrl == m.contains(KeyModifiers::CONTROL)
+        && chord.alt == m.contains(KeyModifiers::ALT)
+        && chord.shift == m.contains(KeyModifiers::SHIFT)
+        && !m.intersects(KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META)
+        && chord.ch == c.to_ascii_lowercase()
 }
 
 fn normalize_key_code(code: KeyCode) -> KeyCode {
