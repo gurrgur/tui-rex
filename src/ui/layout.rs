@@ -32,6 +32,8 @@ pub struct ChromeLayoutConfig {
     pub sidebar_width: u16,
     pub sidebar_auto_collapse_cols: u16,
     pub pane_headers: PaneHeaderMode,
+    /// Reserve a scrollbar lane at each pane's right edge (REDESIGN-free herdr parity).
+    pub pane_scrollbars: bool,
 }
 
 /// Window buttons in a pane header (REDESIGN.md §5.1), left to right.
@@ -77,6 +79,18 @@ pub struct PaneSlot {
     pub title_rect: Option<Rect>,
     pub content_rect: Rect,
     pub buttons: Vec<(HeaderButton, Rect)>,
+    /// 1-column lane right of the content, reserved even while there is no scrollback so the
+    /// pane width doesn't change when history appears.
+    pub scrollbar_rect: Option<Rect>,
+}
+
+impl PaneSlot {
+    /// Give the scrollbar lane back to the content (alternate screen / non-terminal blocks).
+    pub fn reclaim_scrollbar(&mut self) {
+        if let Some(sb) = self.scrollbar_rect.take() {
+            self.content_rect.width += sb.width;
+        }
+    }
 }
 
 /// Mouse feedback the render thread draws (hover highlight + hint, drag preview, tab peek).
@@ -272,6 +286,38 @@ impl ComputedLayout {
     }
 }
 
+/// Scrollbar thumb `(top row, length)` in `track` for a terminal with `max_offset` lines of history
+/// above a `viewport`-row screen, scrolled `offset` lines up from the live bottom (herdr's math).
+pub fn scrollbar_thumb(max_offset: u64, offset: u64, viewport: u16, track: Rect) -> Option<(u16, u16)> {
+    if max_offset == 0 || track.height == 0 {
+        return None;
+    }
+    let h = f64::from(track.height);
+    let total = max_offset as f64 + f64::from(viewport);
+    let len = (f64::from(viewport) * h / total).round().clamp(1.0, h) as u16;
+    let max_top = track.height - len;
+    let from_top = max_offset.saturating_sub(offset) as f64;
+    let top = (from_top * f64::from(max_top) / max_offset as f64)
+        .round()
+        .clamp(0.0, f64::from(max_top)) as u16;
+    Some((track.y + top, len))
+}
+
+/// Scroll offset (lines up from the bottom) that puts the thumb's top at `row - grab`.
+pub fn scrollbar_offset_at(max_offset: u64, viewport: u16, track: Rect, row: u16, grab: u16) -> u64 {
+    let Some((_, len)) = scrollbar_thumb(max_offset, 0, viewport, track) else {
+        return 0;
+    };
+    let max_top = track.height.saturating_sub(len);
+    if max_top == 0 {
+        return 0;
+    }
+    let row = row.clamp(track.y, track.y + track.height - 1);
+    let top = (row - track.y).saturating_sub(grab).min(max_top);
+    let from_top = (f64::from(top) * max_offset as f64 / f64::from(max_top)).round() as u64;
+    max_offset.saturating_sub(from_top)
+}
+
 pub fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
     r.width > 0
         && r.height > 0
@@ -366,6 +412,7 @@ pub fn compute_layout_with_layers(
             fzoom.to_owned(),
             out.viewport_rect,
             show_header,
+            chrome.pane_scrollbars,
         ));
         return out;
     }
@@ -377,6 +424,7 @@ pub fn compute_layout_with_layers(
             zoomed.to_owned(),
             out.viewport_rect,
             show_header,
+            chrome.pane_scrollbars,
         ));
     } else {
         let mut raw_panes: Vec<(String, Rect)> = Vec::new();
@@ -391,7 +439,7 @@ pub fn compute_layout_with_layers(
         let pane_count = raw_panes.len();
         let show_header = should_show_header(chrome.pane_headers, pane_count, false);
         for (block_id, rect) in raw_panes {
-            out.panes.push(build_pane_slot(block_id, rect, show_header));
+            out.panes.push(build_pane_slot(block_id, rect, show_header, chrome.pane_scrollbars));
         }
     }
 
@@ -431,7 +479,7 @@ pub fn compute_layout_with_layers(
         let show_hdr = raw_panes.len() > 1 || chrome.pane_headers == PaneHeaderMode::Always;
         let panes = raw_panes
             .into_iter()
-            .map(|(bid, rect)| build_pane_slot(bid, rect, show_hdr))
+            .map(|(bid, rect)| build_pane_slot(bid, rect, show_hdr, chrome.pane_scrollbars))
             .collect();
 
         out.floating_layers.push(FloatingLayerSlot {
@@ -459,7 +507,17 @@ fn should_show_header(mode: PaneHeaderMode, pane_count: usize, zoomed: bool) -> 
     }
 }
 
-fn build_pane_slot(block_id: String, outer_rect: Rect, show_header: bool) -> PaneSlot {
+fn build_pane_slot(block_id: String, outer_rect: Rect, show_header: bool, scrollbar: bool) -> PaneSlot {
+    let mut slot = build_pane_slot_inner(block_id, outer_rect, show_header);
+    let c = slot.content_rect;
+    if scrollbar && c.width > 4 {
+        slot.content_rect.width -= 1;
+        slot.scrollbar_rect = Some(Rect::new(c.x + c.width - 1, c.y, 1, c.height));
+    }
+    slot
+}
+
+fn build_pane_slot_inner(block_id: String, outer_rect: Rect, show_header: bool) -> PaneSlot {
     if !(show_header && outer_rect.height >= 2) {
         return PaneSlot {
             block_id,
@@ -468,6 +526,7 @@ fn build_pane_slot(block_id: String, outer_rect: Rect, show_header: bool) -> Pan
             title_rect: None,
             content_rect: outer_rect,
             buttons: Vec::new(),
+            scrollbar_rect: None,
         };
     }
     let header = Rect::new(outer_rect.x, outer_rect.y, outer_rect.width, 1);
@@ -502,6 +561,7 @@ fn build_pane_slot(block_id: String, outer_rect: Rect, show_header: bool) -> Pan
         title_rect: Some(Rect::new(header.x, header.y, header.width - buttons_w, 1)),
         content_rect,
         buttons,
+        scrollbar_rect: None,
     }
 }
 
@@ -869,9 +929,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scrollbar_thumb_tracks_position_and_round_trips() {
+        let track = Rect::new(10, 2, 1, 20);
+        // 80 lines of history above a 20-row screen: thumb is 1/5 of the track.
+        assert_eq!(scrollbar_thumb(80, 0, 20, track), Some((2 + 16, 4)), "live bottom");
+        assert_eq!(scrollbar_thumb(80, 80, 20, track), Some((2, 4)), "oldest");
+        assert_eq!(scrollbar_thumb(0, 0, 20, track), None, "no history, no thumb");
+        for offset in [0, 20, 40, 80] {
+            let (top, _) = scrollbar_thumb(80, offset, 20, track).unwrap();
+            assert_eq!(scrollbar_offset_at(80, 20, track, top, 0), offset);
+        }
+        assert_eq!(scrollbar_offset_at(80, 20, track, 0, 0), 80, "above the track clamps");
+    }
+
+    #[test]
+    fn scrollbar_lane_is_reserved_and_reclaimable() {
+        let mut slot = build_pane_slot("b".into(), Rect::new(0, 0, 40, 10), true, true);
+        assert_eq!(slot.content_rect.width, 39);
+        assert_eq!(slot.scrollbar_rect, Some(Rect::new(39, 1, 1, 9)));
+        slot.reclaim_scrollbar();
+        assert_eq!((slot.content_rect.width, slot.scrollbar_rect), (40, None));
+        assert!(build_pane_slot("b".into(), Rect::new(0, 0, 4, 10), true, true).scrollbar_rect.is_none());
+    }
+
+    #[test]
     fn header_buttons_fold_into_menu_as_header_narrows() {
         let shown = |w: u16| -> Vec<HeaderButton> {
-            build_pane_slot("b".into(), Rect::new(0, 0, w, 5), true)
+            build_pane_slot("b".into(), Rect::new(0, 0, w, 5), true, false)
                 .buttons
                 .iter()
                 .map(|(b, _)| *b)
@@ -883,7 +967,7 @@ mod tests {
         assert_eq!(shown(10), vec![Menu, Close]);
         assert_eq!(shown(4), vec![Close]);
         assert!(shown(3).is_empty());
-        let slot = build_pane_slot("b".into(), Rect::new(5, 2, 40, 5), true);
+        let slot = build_pane_slot("b".into(), Rect::new(5, 2, 40, 5), true, false);
         let last = slot.buttons.last().unwrap().1;
         assert_eq!(last.x + last.width, 45, "buttons end at the header's right edge");
         assert_eq!(slot.title_rect.unwrap().width, 40 - 10);
@@ -929,6 +1013,7 @@ mod tests {
             sidebar_width: 20,
             sidebar_auto_collapse_cols: 90,
             pane_headers: PaneHeaderMode::Auto,
+            pane_scrollbars: false,
         };
         let layout = compute_layout(Rect::new(0, 0, 100, 30), chrome, Some(&tree), None, None);
         assert!(layout.sidebar_rect.is_some());
@@ -959,6 +1044,7 @@ mod tests {
             sidebar_width: 24,
             sidebar_auto_collapse_cols: 90,
             pane_headers: PaneHeaderMode::Auto,
+            pane_scrollbars: false,
         };
         let narrow = compute_layout(Rect::new(0, 0, 80, 24), chrome, Some(&tree), None, None);
         assert!(narrow.sidebar_rect.is_none());

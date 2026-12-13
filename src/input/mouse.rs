@@ -8,7 +8,7 @@ use crate::{
     rex::host::{HostCommand, HostSnapshot, ScrollAction, YankScope},
     ui::layout::{
         ComputedLayout, DividerSlot, HeaderButton, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH,
-        PointerUi, find_neighbor_block,
+        PointerUi, find_neighbor_block, scrollbar_offset_at, scrollbar_thumb,
         pane_cell_at,
         ratio_from_drag, rect_contains,
     },
@@ -37,6 +37,14 @@ enum ActiveDrag {
         peek: Option<String>,
     },
     Sidebar,
+    /// Dragging a pane scrollbar: `grab` = row within the thumb that was grabbed, `target` = the
+    /// offset already requested (frames lag, so deltas are computed against it).
+    Scrollbar {
+        block_id: String,
+        track: Rect,
+        grab: u16,
+        target: u64,
+    },
     Divider(DividerSlot),
     PaneMouse {
         block_id: String,
@@ -627,6 +635,29 @@ impl MouseController {
             }
         }
 
+        // Scrollbar lane: click jumps (thumb centred on the pointer), dragging the thumb scrolls.
+        if button == MouseButton::Left
+            && let Some(track) = pane.scrollbar_rect.filter(|r| rect_contains(*r, col, row))
+        {
+            let Some(fr) = snap.frames.get(&pane.block_id) else {
+                return MouseOutcome::None;
+            };
+            let Some((top, len)) =
+                scrollbar_thumb(fr.scrollback_total, fr.scrollback_offset, fr.rows, track)
+            else {
+                return MouseOutcome::None;
+            };
+            let grab = if (top..top + len).contains(&row) { row - top } else { len / 2 };
+            let target = scrollbar_offset_at(fr.scrollback_total, fr.rows, track, row, grab);
+            self.drag = Some(ActiveDrag::Scrollbar {
+                block_id: pane.block_id.clone(),
+                track,
+                grab,
+                target,
+            });
+            return MouseOutcome::Actions(scroll_by(&pane.block_id, fr.scrollback_offset, target));
+        }
+
         let shift_override = mods.contains(KeyModifiers::SHIFT);
         let btn_name = mouse_button_name(button);
 
@@ -760,6 +791,20 @@ impl MouseController {
         }
         match &mut self.drag {
             Some(ActiveDrag::Pending { .. } | ActiveDrag::Dragging { .. }) => MouseOutcome::None,
+            Some(ActiveDrag::Scrollbar {
+                block_id,
+                track,
+                grab,
+                target,
+            }) => {
+                let Some(fr) = snap.frames.get(block_id.as_str()) else {
+                    return MouseOutcome::None;
+                };
+                let desired = scrollbar_offset_at(fr.scrollback_total, fr.rows, *track, row, *grab);
+                let acts = scroll_by(block_id, *target, desired);
+                *target = desired;
+                MouseOutcome::Actions(acts)
+            }
             Some(ActiveDrag::Sidebar) => {
                 let max_w = MAX_SIDEBAR_WIDTH.min(layout.total.width.saturating_sub(20));
                 let new_w = col
@@ -928,6 +973,7 @@ impl MouseController {
                 MouseOutcome::Actions(action.into_iter().collect())
             }
             Some(ActiveDrag::Sidebar)
+            | Some(ActiveDrag::Scrollbar { .. })
             | Some(ActiveDrag::Divider(_))
             | Some(ActiveDrag::FloatingMove { .. })
             | Some(ActiveDrag::FloatingResize { .. }) => MouseOutcome::None,
@@ -1188,6 +1234,18 @@ fn pane_menu_items(layout: &ComputedLayout, snap: &HostSnapshot, block_id: &str)
     menu_items(&cmds, &target, snap)
 }
 
+/// Scroll `block_id` from offset `from` to `to` (lines above the live bottom).
+fn scroll_by(block_id: &str, from: u64, to: u64) -> Vec<InputAction> {
+    let delta = from as i64 - to as i64;
+    if delta == 0 {
+        return Vec::new();
+    }
+    vec![InputAction::Host(HostCommand::ScrollBlock {
+        block_id: block_id.to_owned(),
+        action: ScrollAction::Delta(delta as isize),
+    })]
+}
+
 /// Block target with its current label, for header buttons.
 fn block_target(snap: &HostSnapshot, block_id: &str) -> Target {
     Target::Block {
@@ -1273,6 +1331,7 @@ mod tests {
             sidebar_width: 20,
             sidebar_auto_collapse_cols: 0,
             pane_headers: crate::ui::layout::PaneHeaderMode::Always,
+            pane_scrollbars: false,
         };
         let layout = crate::ui::layout::compute_layout(Rect::new(0, 0, 60, 20), chrome, None, None, Some("b1"));
         let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
@@ -1374,6 +1433,7 @@ mod tests {
             sidebar_width: 20,
             sidebar_auto_collapse_cols: 0,
             pane_headers: crate::ui::layout::PaneHeaderMode::Always,
+            pane_scrollbars: false,
         };
         let mut layout =
             crate::ui::layout::compute_layout(Rect::new(0, 0, 81, 24), chrome, Some(&root), None, None);
@@ -1526,6 +1586,40 @@ mod tests {
     }
 
     #[test]
+    fn scrollbar_click_jumps_and_drag_scrolls() {
+        let chrome = crate::ui::layout::ChromeLayoutConfig {
+            sidebar_visible: false,
+            sidebar_width: 20,
+            sidebar_auto_collapse_cols: 0,
+            pane_headers: crate::ui::layout::PaneHeaderMode::Always,
+            pane_scrollbars: true,
+        };
+        let layout = crate::ui::layout::compute_layout(Rect::new(0, 0, 60, 24), chrome, None, None, Some("b1"));
+        let (_, mut snap) = header_layout();
+        let mut fr = (*test_frame(false, false, false)).clone();
+        (fr.rows, fr.scrollback_total, fr.scrollback_offset) = (20, 80, 0);
+        snap.frames.insert("b1".into(), Arc::new(fr));
+        let track = layout.panes[0].scrollbar_rect.expect("lane reserved");
+        let mut router = InputRouter::new("never".into(), false);
+        let mut mouse = MouseController::default();
+        let delta = |out: MouseOutcome| match out {
+            MouseOutcome::Actions(a) => match a.as_slice() {
+                [InputAction::Host(HostCommand::ScrollBlock { action: ScrollAction::Delta(d), .. })] => *d,
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        // Click at the top of the track: jump to the oldest history.
+        let down = left(MouseEventKind::Down(MouseButton::Left), track.x, track.y);
+        assert_eq!(delta(mouse.handle_mouse(down, &layout, &snap, &mut router)), -80);
+        // Dragging to the bottom (frames haven't caught up yet) scrolls back by what was requested.
+        let drag = left(MouseEventKind::Drag(MouseButton::Left), track.x, track.y + track.height - 1);
+        assert_eq!(delta(mouse.handle_mouse(drag, &layout, &snap, &mut router)), 80);
+        mouse.handle_mouse(left(MouseEventKind::Up(MouseButton::Left), track.x, 23), &layout, &snap, &mut router);
+        assert!(!mouse.is_dragging());
+    }
+
+    #[test]
     fn full_tabs_are_invalid_and_separator_double_click_resets() {
         let (layout, mut snap) = two_pane_layout();
         snap.block_limit = Some(2);
@@ -1605,6 +1699,7 @@ mod tests {
             content_rect: Rect::new(0, 0, 10, 5),
             title_rect: None,
             buttons: Vec::new(),
+            scrollbar_rect: None,
         });
 
         let mut router =

@@ -94,6 +94,7 @@ fn main() -> Result<()> {
         sidebar_width: persisted.sidebar_width.unwrap_or(cfg.ui.sidebar_width),
         sidebar_auto_collapse_cols: cfg.ui.sidebar_auto_collapse_cols,
         pane_headers: PaneHeaderMode::parse(&cfg.ui.pane_headers),
+        pane_scrollbars: cfg.ui.pane_scrollbars,
     };
 
     let primary_label = if endpoint.starts_with("unix://") {

@@ -10,7 +10,7 @@ use crate::{
     ui::{
         icons::IconSet,
         layout::{
-            ChromeLayoutConfig, DropPreview, HeaderButton, PointerUi, ComputedLayout, DividerSlot, FloatingLayerSlot, PaneSlot,
+            ChromeLayoutConfig, DropPreview, HeaderButton, PointerUi, scrollbar_thumb, ComputedLayout, DividerSlot, FloatingLayerSlot, PaneSlot,
             compute_layout_with_layers, crop_row_start, rect_contains,
         },
         overlays::draw_overlay,
@@ -148,6 +148,20 @@ pub fn draw_workspace(
             fallback_block,
         ),
     };
+    // Alternate-screen apps and non-terminal blocks have no scrollback: no scrollbar lane.
+    let no_scrollback = |p: &PaneSlot| {
+        snap.frames.get(&p.block_id).is_some_and(|f| f.alt_screen)
+            || snap.panes.get(&p.block_id).is_some_and(|i| !i.is_terminal)
+    };
+    for p in layout
+        .panes
+        .iter_mut()
+        .chain(layout.floating_layers.iter_mut().flat_map(|l| l.panes.iter_mut()))
+    {
+        if no_scrollback(p) {
+            p.reclaim_scrollbar();
+        }
+    }
 
     draw_sidebar(f, snap, &mut layout);
     draw_tab_bar(f, snap, &mut layout, mode, cfg.tab_numbers);
@@ -251,6 +265,7 @@ pub fn draw_workspace(
                     cfg.truecolor,
                     copy_cursor,
                 );
+                draw_scrollbar(f, pane, frame, is_focused);
                 if copy_cursor.is_some() || is_focused {
                     pane_cursor = c;
                 }
@@ -364,6 +379,7 @@ fn draw_floating_layer(
             cfg.truecolor,
             copy_cursor,
         );
+        draw_scrollbar(f, pane, frame, is_focused);
         if copy_cursor.is_some() || is_focused {
             out_cursor = c;
         }
@@ -438,6 +454,39 @@ fn pane_label(snap: &HostSnapshot, block_id: &str) -> String {
                 .map(|e| e.block_label.clone())
         })
         .unwrap_or_else(|| block_id.to_owned())
+}
+
+/// Herdr-style scrollbar in the pane's reserved lane: a thin `▕` track with a thumb sized to the
+/// visible share of history, only while there is scrollback. Brighter for the focused pane.
+fn draw_scrollbar(f: &mut RatatuiFrame<'_>, pane: &PaneSlot, frame: Option<&Frame>, focused: bool) {
+    let Some(track) = pane.scrollbar_rect else {
+        return;
+    };
+    let buf = f.buffer_mut();
+    let track = track.intersection(*buf.area());
+    let thumb = frame.and_then(|fr| scrollbar_thumb(fr.scrollback_total, fr.scrollback_offset, fr.rows, track));
+    let (track_color, thumb_color, thumb_glyph) = if focused {
+        (Color::Indexed(240), Color::Indexed(248), "▐")
+    } else {
+        (Color::Indexed(237), Color::Indexed(243), "▕")
+    };
+    for y in track.y..track.y + track.height {
+        let Some(cell) = buf.cell_mut((track.x, y)) else {
+            continue;
+        };
+        cell.reset();
+        match thumb {
+            Some((top, len)) if (top..top + len).contains(&y) => {
+                cell.set_symbol(thumb_glyph).set_fg(thumb_color);
+            }
+            Some(_) => {
+                cell.set_symbol("▕").set_fg(track_color);
+            }
+            None => {
+                cell.set_symbol(" ");
+            }
+        }
+    }
 }
 
 /// Hover highlight and drag preview, drawn over the workspace (below overlays).
@@ -1018,6 +1067,7 @@ mod tests {
                 sidebar_width: 24,
                 sidebar_auto_collapse_cols: 90,
                 pane_headers: PaneHeaderMode::Hidden,
+                pane_scrollbars: false,
             },
             tab_numbers: true,
             truecolor: true,
@@ -1092,6 +1142,7 @@ mod pointer_tests {
                 sidebar_width: 20,
                 sidebar_auto_collapse_cols: 0,
                 pane_headers: PaneHeaderMode::Always,
+                pane_scrollbars: false,
             },
             tab_numbers: true,
             truecolor: true,

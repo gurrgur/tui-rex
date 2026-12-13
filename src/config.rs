@@ -38,6 +38,8 @@ pub struct UiConfig {
     pub sidebar_width: u16,
     pub sidebar_auto_collapse_cols: u16,
     pub pane_headers: String,
+    /// Reserve a 1-column scrollbar lane on terminal panes (shown when there is scrollback).
+    pub pane_scrollbars: bool,
     /// Pane-header button glyphs: `nerd` (Nerd Font), `unicode`, or `ascii`.
     pub icons: String,
     pub tab_numbers: bool,
@@ -58,6 +60,7 @@ impl Default for UiConfig {
             sidebar_auto_collapse_cols: 90,
             pane_headers: "always".to_owned(),
             icons: "nerd".to_owned(),
+            pane_scrollbars: true,
             tab_numbers: true,
             close_confirm: "if_running".to_owned(),
             done_badge_ttl_secs: 3600,
