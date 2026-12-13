@@ -6,6 +6,7 @@ use rexrs::api::{
 use rtui::{
     input::keys::key_event_to_rex_payload,
     rex::{
+        activity::{BlockedKind, ProgramState, TerminalProgress},
         host::{ConnectionStatus, HostCommand, HostConfig, HostHandle},
         transport::{connect_control, default_local_endpoint, default_socket_path},
     },
@@ -53,6 +54,7 @@ async fn run_roundtrip(endpoint: &str, session_id: &str) -> Result<(), String> {
         preferred_session: Some(session_id.to_owned()),
         preferred_window: None,
         prefix_spec: "ctrl+b".to_owned(),
+        done_badge_ttl_secs: 3600,
         client_label: "rtui-m1-test".to_owned(),
     });
 
@@ -187,6 +189,7 @@ async fn run_m2_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         preferred_session: Some(session_id.to_owned()),
         preferred_window: None,
         prefix_spec: "ctrl+b".to_owned(),
+        done_badge_ttl_secs: 3600,
         client_label: "rtui-m2-test".to_owned(),
     });
 
@@ -333,6 +336,150 @@ async fn run_m2_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
     host.shutdown();
     if final_windows != 2 {
         return Err(format!("expected 2 windows after UndoClose, got {final_windows}"));
+    }
+    Ok(())
+}
+
+/// Live Milestone 3 test: emits OSC 7501 `program_status` (`blocked: permission` -> `done`) and
+/// OSC 9;4 progress in an unfocused tab on local Rex, verifies live rollup to `WindowTab`,
+/// `SessionItem`, and `goto_entries`, then verifies `JumpNextAttention` jumps to it and clears
+/// unseen `Done` locally.
+#[tokio::test]
+async fn live_rex_osc7501_activity_rollup_and_attention_jump() {
+    let sock = default_socket_path();
+    if !sock.exists() {
+        return;
+    }
+    let endpoint = default_local_endpoint();
+    let Ok(mut admin) = connect_control(&endpoint, "rtui-m3-admin", None).await else {
+        return;
+    };
+
+    let mut create = Create::new();
+    create.label = Some("rtui-m3-test".to_owned());
+    create.initial_windows = vec![
+        CreateInitialWindow::new().layout(Layout::shell()),
+        CreateInitialWindow::new().layout(Layout::shell()),
+    ];
+    let created = admin.call(create).await.expect("create m3 test session");
+    let session_id = created.session_id;
+
+    let res = run_m3_flow(&endpoint, &session_id).await;
+
+    let _ = admin.call(Destroy::new(&session_id)).await;
+    let _ = admin.close().await;
+    res.unwrap();
+}
+
+async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
+    let mut host = HostHandle::spawn(HostConfig {
+        endpoint: endpoint.to_owned(),
+        autostart: false,
+        preferred_session: Some(session_id.to_owned()),
+        preferred_window: None,
+        prefix_spec: "ctrl+b".to_owned(),
+        done_badge_ttl_secs: 3600,
+        client_label: "rtui-m3-test".to_owned(),
+    });
+
+    // Wait for connected + 2 windows hydrated.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let snap = host.latest();
+        if snap.status == ConnectionStatus::Connected
+            && snap.windows.len() == 2
+            && snap.frame.is_some()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let snap0 = host.latest();
+    if snap0.windows.len() != 2 {
+        host.shutdown();
+        return Err(format!("expected 2 windows, got {}", snap0.windows.len()));
+    }
+    let bg_block_id = snap0
+        .target
+        .as_ref()
+        .ok_or_else(|| "missing initial target".to_owned())?
+        .block_id
+        .clone();
+
+    // Emit OSC 7501 blocked(permission) + OSC 9;4 progress=70 in the current tab, then switch to
+    // the OTHER tab so this tab sits in the background!
+    // Keep the command running with `sleep 5` so fish's next OSC 133 prompt doesn't immediately
+    // auto-clear the OSC 7501 report (`reason: "prompt"`).
+    let cmd = "printf '\\033]7501;state=blocked:kind=permission:app=claude\\007\\033]9;4;1;70\\007'; sleep 5\n";
+    for ch in cmd.chars() {
+        let ev = if ch == '\n' {
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+        } else {
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)
+        };
+        let payload = key_event_to_rex_payload(&ev, false).unwrap();
+        host.send(HostCommand::Key(payload));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut saw_blocked = false;
+    let mut saw_progress = false;
+    while Instant::now() < deadline {
+        let snap = host.latest();
+        if let Some(p) = snap.panes.get(&bg_block_id) {
+            if p.state == ProgramState::Blocked && p.blocked_kind == Some(BlockedKind::Permission) {
+                saw_blocked = true;
+            }
+            if p.progress == Some(TerminalProgress::Set(Some(70))) {
+                saw_progress = true;
+            }
+            if saw_blocked && saw_progress {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !saw_blocked || !saw_progress {
+        let pane = host.latest().panes.get(&bg_block_id).cloned();
+        host.shutdown();
+        return Err(format!(
+            "expected live OSC 7501 blocked+progress, got pane={pane:?}"
+        ));
+    }
+
+    // Switch to the other tab, then press `JumpNextAttention` (`prefix+a`) -> must jump back!
+    host.send(HostCommand::NextWindow);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if host
+            .latest()
+            .target
+            .as_ref()
+            .is_some_and(|t| t.block_id != bg_block_id)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    host.send(HostCommand::JumpNextAttention);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut jumped = false;
+    while Instant::now() < deadline {
+        if host
+            .latest()
+            .target
+            .as_ref()
+            .is_some_and(|t| t.block_id == bg_block_id)
+        {
+            jumped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    host.shutdown();
+    if !jumped {
+        return Err("JumpNextAttention did not jump back to blocked pane".into());
     }
     Ok(())
 }

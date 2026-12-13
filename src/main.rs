@@ -92,6 +92,7 @@ fn main() -> Result<()> {
         preferred_session,
         preferred_window,
         prefix_spec: cfg.keys.prefix.clone(),
+        done_badge_ttl_secs: cfg.ui.done_badge_ttl_secs,
         client_label,
     });
 

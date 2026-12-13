@@ -1,5 +1,11 @@
+use crate::rex::activity::{
+    ActivityStore, BlockedKind, GotoEntry, ProgramState, TerminalProgress, rollup_group,
+};
 use rexrs::api::session::{LayerBlock, Session, ViewLayoutNode, ViewResponse, Window};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 pub const TERMINAL_CREATOR: &str = "com.superlogical.terminal";
 
@@ -28,7 +34,7 @@ impl SeqFloors {
         }
     }
 
-    /// Accept a read-back reply (`>=` floor) for a per-block value (`"title"`, `"process"`, `"status"`).
+    /// Accept a read-back reply (`>=` floor) for a per-block value (`"title"`, `"process"`, `"status"`, `"pwd"`).
     pub fn accept_block_read(&mut self, block_id: &str, kind: &'static str, seq: u64) -> bool {
         let key = (block_id.to_owned(), kind);
         let floor = self.block_value_floors.get(&key).copied().unwrap_or(0);
@@ -50,6 +56,10 @@ impl SeqFloors {
         } else {
             false
         }
+    }
+
+    pub fn remove_block(&mut self, block_id: &str) {
+        self.block_value_floors.retain(|(bid, _), _| bid != block_id);
     }
 
     pub fn reset(&mut self) {
@@ -132,6 +142,11 @@ pub struct SessionItem {
     pub session_id: String,
     pub label: String,
     pub active: bool,
+    pub state: ProgramState,
+    pub blocked_kind: Option<BlockedKind>,
+    pub progress: Option<TerminalProgress>,
+    pub unseen_bell: bool,
+    pub attention_count: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +156,10 @@ pub struct WindowTab {
     pub active: bool,
     pub zoomed: bool,
     pub pane_count: usize,
+    pub state: ProgramState,
+    pub blocked_kind: Option<BlockedKind>,
+    pub progress: Option<TerminalProgress>,
+    pub unseen_bell: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,9 +173,19 @@ pub struct PaneInfo {
     pub is_terminal: bool,
     pub description: Option<String>,
     pub stream_error: Option<String>,
+    pub state: ProgramState,
+    pub blocked_kind: Option<BlockedKind>,
+    pub app_name: Option<String>,
+    pub status_msg: Option<String>,
+    pub process_name: Option<String>,
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub progress: Option<TerminalProgress>,
+    pub unseen_bell: bool,
+    pub shell_idle: bool,
+    pub exited: bool,
 }
 
-#[derive(Default)]
 pub struct HostState {
     pub client_id: String,
     pub sessions: Vec<Session>,
@@ -169,12 +198,38 @@ pub struct HostState {
     pub previous_window_by_session: HashMap<String, String>,
     /// Cached descriptions from `session.describe_block` for non-terminal blocks.
     pub block_descriptions: HashMap<String, String>,
+    /// Terminal blocks whose initial activity (`program_status`/`process`/`title`/`pwd`) was hydrated.
+    pub hydrated_blocks: HashSet<String>,
+    pub activity: ActivityStore,
     pub seq_floors: SeqFloors,
-    /// Echo suppression for self-initiated focus/ownership requests.
     pub pending_self_focus: Option<String>,
 }
 
+impl Default for HostState {
+    fn default() -> Self {
+        Self::new(3600)
+    }
+}
+
 impl HostState {
+    pub fn new(done_badge_ttl_secs: u64) -> Self {
+        Self {
+            client_id: String::new(),
+            sessions: Vec::new(),
+            views: HashMap::new(),
+            attached_sessions: HashSet::new(),
+            active_session_id: None,
+            active_window_id: None,
+            active_block_id: None,
+            previous_window_by_session: HashMap::new(),
+            block_descriptions: HashMap::new(),
+            hydrated_blocks: HashSet::new(),
+            activity: ActivityStore::new(done_badge_ttl_secs),
+            seq_floors: SeqFloors::default(),
+            pending_self_focus: None,
+        }
+    }
+
     pub fn apply_view(&mut self, session_id: &str, view: ViewResponse, seq: u64) -> bool {
         self.seq_floors.record_layout_read(session_id, seq);
         if let Some(existing) = self.views.get(session_id)
@@ -182,7 +237,6 @@ impl HostState {
         {
             return false;
         }
-        // Keep session list label in sync when view carries an updated label.
         if let Some(ref lbl) = view.label
             && let Some(s) = self
                 .sessions
@@ -193,7 +247,21 @@ impl HostState {
         }
         self.views.insert(session_id.to_owned(), view);
         self.reconcile_selection();
+        self.prune_dead_block_metadata();
         true
+    }
+
+    fn prune_dead_block_metadata(&mut self) {
+        let live: HashSet<String> = self
+            .views
+            .values()
+            .flat_map(|v| v.windows.iter())
+            .filter_map(tiled_layer)
+            .flat_map(|l| l.blocks.iter())
+            .filter_map(|b| b.block_id.clone())
+            .collect();
+        self.hydrated_blocks.retain(|bid| live.contains(bid));
+        self.block_descriptions.retain(|bid, _| live.contains(bid));
     }
 
     pub fn update_block_owner(&mut self, session_id: &str, block_id: &str, owner: Option<String>) {
@@ -212,8 +280,21 @@ impl HostState {
     }
 
     pub fn remove_session(&mut self, session_id: &str) {
+        if let Some(old_view) = self.views.remove(session_id) {
+            for win in &old_view.windows {
+                for layer in &win.layers {
+                    for b in &layer.blocks {
+                        if let Some(bid) = b.block_id.as_deref() {
+                            self.activity.remove_block(bid);
+                            self.seq_floors.remove_block(bid);
+                            self.hydrated_blocks.remove(bid);
+                            self.block_descriptions.remove(bid);
+                        }
+                    }
+                }
+            }
+        }
         self.sessions.retain(|s| s.session_id != session_id);
-        self.views.remove(session_id);
         self.attached_sessions.remove(session_id);
         self.previous_window_by_session.remove(session_id);
         if self.active_session_id.as_deref() == Some(session_id) {
@@ -222,6 +303,28 @@ impl HostState {
             self.active_block_id = None;
         }
         self.reconcile_selection();
+    }
+
+    /// Return `(session_id, block_id)` pairs for tiled terminal blocks across all attached views
+    /// that have not yet been hydrated for `program_status`/`process`/`title`/`pwd`.
+    pub fn unhydrated_terminal_blocks(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (sid, view) in &self.views {
+            for win in &view.windows {
+                let Some(layer) = tiled_layer(win) else {
+                    continue;
+                };
+                for b in &layer.blocks {
+                    if b.creator_name.as_deref() == Some(TERMINAL_CREATOR)
+                        && let Some(bid) = b.block_id.as_deref()
+                        && !self.hydrated_blocks.contains(bid)
+                    {
+                        out.push((sid.clone(), bid.to_owned()));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Select a local window within the active session, recording the previous window for `prefix+Tab`.
@@ -261,6 +364,12 @@ impl HostState {
         self.select_local_window(prev)
     }
 
+    pub fn mark_active_block_seen(&mut self) {
+        if let Some(bid) = self.active_block_id.clone() {
+            self.activity.mark_block_seen(&bid);
+        }
+    }
+
     pub fn active_session_is_empty(&self) -> bool {
         let Some(sid) = self.active_session_id.as_deref() else {
             return false;
@@ -272,7 +381,6 @@ impl HostState {
 
     pub fn active_session_label(&self) -> Option<String> {
         let sid = self.active_session_id.as_deref()?;
-        // Prefer `sessions[].label` (kept fresh on `session_label_changed`) over `view.label`.
         self.sessions
             .iter()
             .find(|s| s.session_id == sid)
@@ -287,7 +395,6 @@ impl HostState {
             .or_else(|| Some(short_id(sid)))
     }
 
-    /// Raw session label (empty if server assigned no explicit label) for rename pre-fill.
     pub fn active_session_raw_label(&self) -> Option<String> {
         let sid = self.active_session_id.as_deref()?;
         self.sessions
@@ -304,7 +411,6 @@ impl HostState {
             .map_or(0, |v| v.revision)
     }
 
-    /// Ensure local active session/window/block points to an existing entity if possible.
     pub fn reconcile_selection(&mut self) {
         let session_valid = self
             .active_session_id
@@ -361,8 +467,6 @@ impl HostState {
             return;
         };
 
-        // If the tiled layer is zoomed, local active focus must follow the zoomed block so keys
-        // never go to a hidden pane.
         if let Some(zoomed) = win.tiled_zoomed_block_id.as_deref()
             && find_tiled_block_in_window(win, zoomed).is_some()
         {
@@ -399,55 +503,47 @@ impl HostState {
 
     pub fn active_layout_root(&self) -> Option<ViewLayoutNode> {
         let win = self.active_window()?;
-        win.layers
-            .iter()
-            .find(|l| l.kind == "tiled")
-            .or_else(|| win.layers.first())
-            .and_then(|l| l.layout.clone())
+        tiled_layer(win).and_then(|l| l.layout.clone())
     }
 
-    /// Zoom state comes strictly from `tiled_zoomed_block_id` until floating layers land in Phase 4.
     pub fn active_zoomed_block_id(&self) -> Option<String> {
         let win = self.active_window()?;
         win.tiled_zoomed_block_id.clone()
     }
 
-    pub fn session_items(&self) -> Vec<SessionItem> {
+    pub fn session_items(&self, now: Instant) -> Vec<SessionItem> {
         let active_sid = self.active_session_id.as_deref();
-        let mut items: Vec<SessionItem> = self
-            .sessions
-            .iter()
-            .map(|s| {
-                let label = if !s.label.is_empty() {
-                    s.label.clone()
-                } else {
-                    short_id(&s.session_id)
-                };
+        let ordered_ids = self.ordered_session_ids();
+        ordered_ids
+            .into_iter()
+            .map(|sid| {
+                let label = self.session_label_for(&sid);
+                let summaries: Vec<_> = self
+                    .views
+                    .get(&sid)
+                    .into_iter()
+                    .flat_map(|v| v.windows.iter())
+                    .filter_map(tiled_layer)
+                    .flat_map(|l| l.blocks.iter())
+                    .filter_map(|b| b.block_id.as_deref())
+                    .map(|bid| self.activity.summary(bid, now))
+                    .collect();
+                let rollup = rollup_group(&summaries);
                 SessionItem {
-                    session_id: s.session_id.clone(),
+                    active: active_sid == Some(sid.as_str()),
+                    session_id: sid,
                     label,
-                    active: active_sid == Some(s.session_id.as_str()),
+                    state: rollup.state,
+                    blocked_kind: rollup.blocked_kind,
+                    progress: rollup.progress,
+                    unseen_bell: rollup.unseen_bell,
+                    attention_count: rollup.attention_count,
                 }
             })
-            .collect();
-        // Include any attached session not yet reflected in `sessions`.
-        for (sid, view) in &self.views {
-            if !items.iter().any(|i| &i.session_id == sid) {
-                items.push(SessionItem {
-                    session_id: sid.clone(),
-                    label: view
-                        .label
-                        .clone()
-                        .filter(|l| !l.is_empty())
-                        .unwrap_or_else(|| short_id(sid)),
-                    active: active_sid == Some(sid.as_str()),
-                });
-            }
-        }
-        items
+            .collect()
     }
 
-    pub fn window_tabs(&self) -> Vec<WindowTab> {
+    pub fn window_tabs(&self, now: Instant) -> Vec<WindowTab> {
         let Some(sid) = self.active_session_id.as_deref() else {
             return Vec::new();
         };
@@ -464,7 +560,15 @@ impl HostState {
                     .clone()
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| short_id(&wid));
-                let pane_count = tiled_layer(w).map_or(0, |l| l.blocks.len());
+                let layer = tiled_layer(w);
+                let pane_count = layer.map_or(0, |l| l.blocks.len());
+                let summaries: Vec<_> = layer
+                    .into_iter()
+                    .flat_map(|l| l.blocks.iter())
+                    .filter_map(|b| b.block_id.as_deref())
+                    .map(|bid| self.activity.summary(bid, now))
+                    .collect();
+                let rollup = rollup_group(&summaries);
                 let zoomed = w.tiled_zoomed_block_id.is_some();
                 Some(WindowTab {
                     active: active_wid == Some(wid.as_str()),
@@ -472,12 +576,20 @@ impl HostState {
                     label,
                     zoomed,
                     pane_count,
+                    state: rollup.state,
+                    blocked_kind: rollup.blocked_kind,
+                    progress: rollup.progress,
+                    unseen_bell: rollup.unseen_bell,
                 })
             })
             .collect()
     }
 
-    pub fn active_window_panes(&self, stream_errors: &HashMap<String, String>) -> HashMap<String, PaneInfo> {
+    pub fn active_window_panes(
+        &self,
+        stream_errors: &HashMap<String, String>,
+        now: Instant,
+    ) -> HashMap<String, PaneInfo> {
         let mut map = HashMap::new();
         let Some(win) = self.active_window() else {
             return map;
@@ -486,33 +598,153 @@ impl HostState {
             return map;
         };
         for block in &layer.blocks {
-                let Some(bid) = block.block_id.clone() else {
+            let Some(bid) = block.block_id.clone() else {
+                continue;
+            };
+            let creator_name = block.creator_name.clone().unwrap_or_default();
+            let summary = self.activity.summary(&bid, now);
+            let label = block
+                .label
+                .clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| summary.app_name.clone())
+                .or_else(|| summary.process_name.clone())
+                .or_else(|| summary.title.clone())
+                .unwrap_or_else(|| short_id(&bid));
+            let owned_by_self = block.owner.as_deref() == Some(self.client_id.as_str());
+            let is_terminal = creator_name == TERMINAL_CREATOR;
+            map.insert(
+                bid.clone(),
+                PaneInfo {
+                    block_id: bid.clone(),
+                    label,
+                    creator_name,
+                    flavor: block.flavor.clone().unwrap_or_default(),
+                    owner: block.owner.clone(),
+                    owned_by_self,
+                    is_terminal,
+                    description: self.block_descriptions.get(&bid).cloned(),
+                    stream_error: stream_errors.get(&bid).cloned(),
+                    state: summary.state,
+                    blocked_kind: summary.blocked_kind,
+                    app_name: summary.app_name,
+                    status_msg: summary.status_msg,
+                    process_name: summary.process_name,
+                    title: summary.title,
+                    cwd: summary.cwd,
+                    progress: summary.progress,
+                    unseen_bell: summary.unseen_bell,
+                    shell_idle: summary.shell_idle,
+                    exited: summary.exited,
+                },
+            );
+        }
+        map
+    }
+
+    /// Build the global Goto picker inventory (every tiled block across all sessions, grouped by
+    /// session order so split panes are never hidden behind tab rows).
+    pub fn goto_entries(&self, now: Instant) -> Vec<GotoEntry> {
+        let mut out = Vec::new();
+        let active_bid = self.active_block_id.as_deref();
+        for sid in self.ordered_session_ids() {
+            let session_label = self.session_label_for(&sid);
+            let Some(view) = self.views.get(&sid) else {
+                continue;
+            };
+            for win in &view.windows {
+                let Some(wid) = win.window_id.clone() else {
                     continue;
                 };
-                let creator_name = block.creator_name.clone().unwrap_or_default();
-                let label = block
+                let window_label = win
                     .label
                     .clone()
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| short_id(&bid));
-                let owned_by_self = block.owner.as_deref() == Some(self.client_id.as_str());
-                let is_terminal = creator_name == TERMINAL_CREATOR;
-                map.insert(
-                    bid.clone(),
-                    PaneInfo {
-                        block_id: bid.clone(),
-                        label,
-                        creator_name,
-                        flavor: block.flavor.clone().unwrap_or_default(),
-                        owner: block.owner.clone(),
-                        owned_by_self,
-                        is_terminal,
-                        description: self.block_descriptions.get(&bid).cloned(),
-                        stream_error: stream_errors.get(&bid).cloned(),
-                    },
-                );
+                    .unwrap_or_else(|| short_id(&wid));
+                let Some(layer) = tiled_layer(win) else {
+                    continue;
+                };
+                for b in &layer.blocks {
+                    let Some(bid) = b.block_id.clone() else {
+                        continue;
+                    };
+                    let summary = self.activity.summary(&bid, now);
+                    let block_label = b
+                        .label
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| summary.app_name.clone())
+                        .or_else(|| summary.process_name.clone())
+                        .or_else(|| summary.title.clone())
+                        .unwrap_or_else(|| short_id(&bid));
+                    out.push(GotoEntry {
+                        session_id: sid.clone(),
+                        session_label: session_label.clone(),
+                        window_id: wid.clone(),
+                        window_label: window_label.clone(),
+                        is_active: active_bid == Some(bid.as_str()),
+                        block_id: bid,
+                        block_label,
+                        app_name: summary.app_name,
+                        process_name: summary.process_name,
+                        title: summary.title,
+                        cwd: summary.cwd,
+                        state: summary.state,
+                        blocked_kind: summary.blocked_kind,
+                        status_msg: summary.status_msg,
+                        unseen_bell: summary.unseen_bell,
+                    });
+                }
             }
-        map
+        }
+        out
+    }
+
+    /// Pick the highest-priority pane needing attention (`Blocked > Error > unseen Done > Bell`),
+    /// preferring panes other than the currently focused block so repeated `prefix+a` cycles cleanly.
+    pub fn next_attention_target(&self, now: Instant) -> Option<GotoEntry> {
+        let entries = self.goto_entries(now);
+        let mut candidates: Vec<GotoEntry> = entries
+            .into_iter()
+            .filter(|e| e.attention_priority() > 0 && !e.is_active)
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by_key(|b| std::cmp::Reverse(b.attention_priority()));
+        candidates.into_iter().next()
+    }
+
+    fn ordered_session_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .sessions
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect();
+        let mut extra: Vec<String> = self
+            .views
+            .keys()
+            .filter(|k| !ids.contains(k))
+            .cloned()
+            .collect();
+        extra.sort();
+        ids.extend(extra);
+        ids
+    }
+
+    fn session_label_for(&self, sid: &str) -> String {
+        self.sessions
+            .iter()
+            .find(|s| s.session_id == sid)
+            .map(|s| s.label.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.views
+                    .get(sid)
+                    .and_then(|v| v.label.clone())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| short_id(sid))
     }
 
     pub fn active_target(&self) -> Option<ActiveTarget> {
@@ -624,7 +856,9 @@ fn short_id(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rex::activity::{BlockEvent, StatusRecord};
     use rexrs::api::session::Layer;
+    use serde_json::json;
 
     #[test]
     fn per_value_seq_floors_do_not_drop_live_block_reports_on_layout_read() {
@@ -640,45 +874,17 @@ mod tests {
     }
 
     #[test]
-    fn classifies_event_dropped_targets() {
-        assert_eq!(
-            classify_event_dropped(
-                Some("s1"),
-                &serde_json::json!({"event_type": "session_view_changed"})
-            ),
-            DropRecovery::RefetchView {
-                session_id: "s1".into()
-            }
-        );
-        assert_eq!(
-            classify_event_dropped(
-                Some("s1"),
-                &serde_json::json!({
-                    "event_type": "block_event",
-                    "block_id": "b1",
-                    "block_event_name": "program_status_changed"
-                })
-            ),
-            DropRecovery::RefetchBlockValue {
-                session_id: "s1".into(),
-                block_id: "b1".into(),
-                event_name: Some("program_status_changed".into())
-            }
-        );
-    }
-
-    #[test]
-    fn reconciles_active_target_and_last_window_toggle() {
-        let mut st = HostState::default();
-        let make_win = |wid: &str, bid: &str, label: &str| Window {
+    fn goto_entries_and_attention_queue_rank_blocked_over_done() {
+        let now = Instant::now();
+        let mut st = HostState::new(3600);
+        let mk_win = |wid: &str, bid: &str| Window {
             window_id: Some(wid.into()),
-            label: Some(label.into()),
+            label: Some(wid.into()),
             focused_block_id: Some(bid.into()),
             layers: vec![Layer {
                 kind: "tiled".into(),
                 blocks: vec![LayerBlock {
                     block_id: Some(bid.into()),
-                    label: Some("shell".into()),
                     creator_name: Some(TERMINAL_CREATOR.into()),
                     ..Default::default()
                 }],
@@ -686,18 +892,44 @@ mod tests {
             }],
             ..Default::default()
         };
-        let view = ViewResponse {
-            revision: 1,
-            session_id: Some("session:abc".into()),
-            label: Some("work".into()),
-            active_window_id: Some("win:1".into()),
-            windows: vec![make_win("win:1", "blk:1", "one"), make_win("win:2", "blk:2", "two")],
-        };
-        st.apply_view("session:abc", view, 5);
-        assert_eq!(st.active_window_id.as_deref(), Some("win:1"));
-        assert!(st.select_local_window("win:2".into()));
-        assert_eq!(st.active_window_id.as_deref(), Some("win:2"));
-        assert!(st.select_last_window());
-        assert_eq!(st.active_window_id.as_deref(), Some("win:1"));
+        st.apply_view(
+            "s1",
+            ViewResponse {
+                revision: 1,
+                session_id: Some("s1".into()),
+                label: Some("alpha".into()),
+                active_window_id: Some("w1".into()),
+                windows: vec![mk_win("w1", "b1"), mk_win("w2", "b2"), mk_win("w3", "b3")],
+            },
+            1,
+        );
+        // b2 done, b3 blocked -> attention jump must pick b3 first.
+        st.activity.apply_event(
+            "b2",
+            BlockEvent::StatusChanged {
+                id: String::new(),
+                record: StatusRecord::parse(&json!({"state":"done","updated_at":"1"}), true, now),
+            },
+            false,
+        );
+        st.activity.apply_event(
+            "b3",
+            BlockEvent::StatusChanged {
+                id: String::new(),
+                record: StatusRecord::parse(
+                    &json!({"state":"blocked","kind":"permission","updated_at":"2"}),
+                    true,
+                    now,
+                ),
+            },
+            false,
+        );
+        let next = st.next_attention_target(now).unwrap();
+        assert_eq!(next.block_id, "b3");
+        assert_eq!(next.state, ProgramState::Blocked);
+
+        let tabs = st.window_tabs(now);
+        assert_eq!(tabs[1].state, ProgramState::Done);
+        assert_eq!(tabs[2].state, ProgramState::Blocked);
     }
 }

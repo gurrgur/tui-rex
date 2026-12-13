@@ -1,4 +1,7 @@
 use crate::rex::{
+    activity::{
+        BlockEvent, GotoEntry, StatusRecord, parse_block_event, parse_process_body,
+    },
     input_queue::InputQueue,
     state::{
         ActiveTarget, DropRecovery, HostState, PaneInfo, SessionItem, TERMINAL_CREATOR, WindowTab,
@@ -21,7 +24,10 @@ use rexrs::api::{
         ResizePane, SetLabel, SetWindowLabel, SwapBlocks, View as SessionView, ViewLayoutNode,
         ZoomBlock,
     },
-    terminal::{Resize as TerminalResize, Size as TerminalSize},
+    terminal::{
+        Process as TerminalProcess, ProgramStatus as TerminalProgramStatus, Pwd as TerminalPwd,
+        Resize as TerminalResize, Size as TerminalSize, Title as TerminalTitle,
+    },
 };
 use serde_json::{Value, json};
 use std::{
@@ -78,6 +84,9 @@ pub struct HostSnapshot {
     pub stream_error: Option<String>,
     pub input_stalled: bool,
     pub shadowed_bindings: Vec<String>,
+    pub goto_entries: Vec<GotoEntry>,
+    /// Monotonically numbered desktop notification `(seq, sanitized_message)` for outer OSC 9.
+    pub last_notification: Option<(u64, String)>,
     pub notice: Option<String>,
     pub view_revision: u64,
     pub frame_seq: u64,
@@ -103,6 +112,8 @@ impl HostSnapshot {
             stream_error: None,
             input_stalled: false,
             shadowed_bindings: Vec::new(),
+            goto_entries: Vec::new(),
+            last_notification: None,
             notice: None,
             view_revision: 0,
             frame_seq: 0,
@@ -155,6 +166,14 @@ pub enum HostCommand {
         block_id: String,
         take_ownership: bool,
     },
+    /// Jump straight to `(session_id, window_id, block_id)` from Goto picker (`prefix+g`).
+    JumpTo {
+        session_id: String,
+        window_id: String,
+        block_id: String,
+    },
+    /// Jump to highest-priority pane needing attention (`prefix+a`: Blocked > Error > unseen Done > Bell).
+    JumpNextAttention,
     /// Layout & resource mutations.
     NewWindow,
     CloseWindow {
@@ -207,6 +226,7 @@ pub struct HostConfig {
     pub preferred_session: Option<String>,
     pub preferred_window: Option<String>,
     pub prefix_spec: String,
+    pub done_badge_ttl_secs: u64,
     pub client_label: String,
 }
 
@@ -523,7 +543,7 @@ async fn run_connected_session(
     frame_seq: &mut u64,
 ) -> bool {
     let api_revision = client.welcome().api_revision;
-    let mut state = HostState::default();
+    let mut state = HostState::new(config.done_badge_ttl_secs);
     let mut input_queue = InputQueue::new();
     let mut bootstrap_tickets: HashMap<String, String> = HashMap::new();
     let mut active_streams: HashMap<String, ActiveStreamTask> = HashMap::new();
@@ -535,6 +555,8 @@ async fn run_connected_session(
     let mut is_stale = false;
     let mut shadowed_bindings: Vec<String> = Vec::new();
     let mut notice: Option<(String, Instant)> = None;
+    let mut notification_seq: u64 = 0;
+    let mut last_notification: Option<(u64, String)> = None;
     // Coalesce divider drags to at most one in-flight `session.resize_pane` per border per frame.
     let mut pending_border_resizes: HashMap<BorderKey, PendingBorderResize> = HashMap::new();
     let mut border_resize_at: Option<Instant> = None;
@@ -625,6 +647,25 @@ async fn run_connected_session(
         }
     }
 
+    // Attach remaining sessions on the host so sidebar rollups and Goto picker cover every
+    // session and split pane (control-only; binary streams stay restricted to the active window).
+    let unattached_sids: Vec<String> = state
+        .sessions
+        .iter()
+        .map(|s| s.session_id.clone())
+        .filter(|sid| !state.attached_sessions.contains(sid))
+        .collect();
+    for sid in unattached_sids {
+        if let Ok(reply) = call_with_seq_timed(&mut client, Attach::new(&sid)).await {
+            state.attached_sessions.insert(sid.clone());
+            state.apply_view(&sid, reply.value.view, reply.seq);
+        }
+    }
+
+    // Hydrate initial OSC 7501 program_status, process, title, and pwd for terminal blocks.
+    hydrate_missing_block_activity(&mut client, &mut state).await;
+    state.mark_active_block_seen();
+
     // Fetch server keymap to detect bindings shadowed by `rtui`'s prefix chord.
     refresh_shadowed_bindings(&mut client, &config.prefix_spec, &mut shadowed_bindings).await;
 
@@ -651,6 +692,7 @@ async fn run_connected_session(
         &stream_errors,
         input_queue.is_stalled(),
         &shadowed_bindings,
+        last_notification.as_ref(),
         current_notice(&mut notice, Instant::now()),
         frame_seq,
     );
@@ -701,8 +743,9 @@ async fn run_connected_session(
                     Ok(ev) => {
                         let prev_visible: HashSet<String> =
                             state.visible_terminal_block_ids().into_iter().collect();
+                        let now = Instant::now();
                         let prev_owners: HashMap<String, Option<String>> = state
-                            .active_window_panes(&stream_errors)
+                            .active_window_panes(&stream_errors, now)
                             .into_iter()
                             .map(|(id, p)| (id, p.owner))
                             .collect();
@@ -713,13 +756,19 @@ async fn run_connected_session(
                             &mut is_stale,
                             &config.prefix_spec,
                             &mut shadowed_bindings,
+                            &mut notification_seq,
+                            &mut last_notification,
                             ev,
                         ).await;
 
+                        hydrate_missing_block_activity(&mut client, &mut state).await;
+                        state.mark_active_block_seen();
+
+                        let now = Instant::now();
                         let new_visible: HashSet<String> =
                             state.visible_terminal_block_ids().into_iter().collect();
                         let new_owners: HashMap<String, Option<String>> = state
-                            .active_window_panes(&stream_errors)
+                            .active_window_panes(&stream_errors, now)
                             .into_iter()
                             .map(|(id, p)| (id, p.owner))
                             .collect();
@@ -747,7 +796,6 @@ async fn run_connected_session(
                                 &stream_sig_tx,
                             ).await;
                         } else {
-                            // Still ensure any newly appearing non-terminal block gets described.
                             describe_missing_non_terminals(&mut client, &mut state).await;
                         }
 
@@ -763,6 +811,7 @@ async fn run_connected_session(
                             &stream_errors,
                             input_queue.is_stalled(),
                             &shadowed_bindings,
+                            last_notification.as_ref(),
                             current_notice(&mut notice, Instant::now()),
                             frame_seq,
                         );
@@ -890,8 +939,9 @@ async fn run_connected_session(
                         {
                             if claim_focus {
                                 state.active_block_id = Some(block_id.clone());
+                                state.mark_active_block_seen();
                                 let owned = state
-                                    .active_window_panes(&stream_errors)
+                                    .active_window_panes(&stream_errors, Instant::now())
                                     .get(&block_id)
                                     .is_some_and(|p| p.owned_by_self);
                                 if !owned {
@@ -1011,7 +1061,7 @@ async fn run_connected_session(
                         }
                     }
                     HostCommand::SelectWindowIndex(idx) => {
-                        let tabs = state.window_tabs();
+                        let tabs = state.window_tabs(Instant::now());
                         if let Some(tab) = tabs.get(idx)
                             && state.select_local_window(tab.window_id.clone())
                         {
@@ -1029,7 +1079,7 @@ async fn run_connected_session(
                         }
                     }
                     HostCommand::NextWindow => {
-                        let tabs = state.window_tabs();
+                        let tabs = state.window_tabs(Instant::now());
                         if tabs.len() > 1
                             && let Some(pos) = tabs.iter().position(|t| t.active)
                         {
@@ -1050,7 +1100,7 @@ async fn run_connected_session(
                         }
                     }
                     HostCommand::PrevWindow => {
-                        let tabs = state.window_tabs();
+                        let tabs = state.window_tabs(Instant::now());
                         if tabs.len() > 1
                             && let Some(pos) = tabs.iter().position(|t| t.active)
                         {
@@ -1093,6 +1143,7 @@ async fn run_connected_session(
                             && state.has_block_in_active_window(&block_id)
                         {
                             state.active_block_id = Some(block_id.clone());
+                            state.mark_active_block_seen();
                             if take_ownership {
                                 claim_focus_and_ownership(&mut client, &mut state, &sid, &block_id).await;
                                 last_sent_resize.remove(&block_id);
@@ -1100,6 +1151,48 @@ async fn run_connected_session(
                             } else {
                                 let _ = call_timed(&mut client, FocusBlock::new(&sid, &block_id)).await;
                             }
+                        }
+                    }
+                    HostCommand::JumpTo {
+                        session_id,
+                        window_id,
+                        block_id,
+                    } => {
+                        jump_to_target(
+                            config,
+                            &mut client,
+                            &mut state,
+                            &session_id,
+                            &window_id,
+                            &block_id,
+                            &mut bootstrap_tickets,
+                            &mut active_streams,
+                            &mut stream_errors,
+                            &mut last_sent_resize,
+                            &stream_sig_tx,
+                        )
+                        .await;
+                        pending_resize_at = Some(Instant::now());
+                    }
+                    HostCommand::JumpNextAttention => {
+                        if let Some(entry) = state.next_attention_target(Instant::now()) {
+                            jump_to_target(
+                                config,
+                                &mut client,
+                                &mut state,
+                                &entry.session_id,
+                                &entry.window_id,
+                                &entry.block_id,
+                                &mut bootstrap_tickets,
+                                &mut active_streams,
+                                &mut stream_errors,
+                                &mut last_sent_resize,
+                                &stream_sig_tx,
+                            )
+                            .await;
+                            pending_resize_at = Some(Instant::now());
+                        } else {
+                            set_notice(&mut notice, "No other panes need attention");
                         }
                     }
                     HostCommand::NewWindow => {
@@ -1443,6 +1536,7 @@ async fn run_connected_session(
                     }
                 }
 
+                state.mark_active_block_seen();
                 publish_snapshot(
                     snapshot_tx,
                     &config.endpoint,
@@ -1452,6 +1546,7 @@ async fn run_connected_session(
                     &stream_errors,
                     input_queue.is_stalled(),
                     &shadowed_bindings,
+                    last_notification.as_ref(),
                     current_notice(&mut notice, Instant::now()),
                     frame_seq,
                 );
@@ -1478,6 +1573,7 @@ async fn run_connected_session(
                                     &stream_errors,
                                     input_queue.is_stalled(),
                                     &shadowed_bindings,
+                                    last_notification.as_ref(),
                                     current_notice(&mut notice, Instant::now()),
                                     frame_seq,
                                 );
@@ -1506,6 +1602,7 @@ async fn run_connected_session(
                                             &stream_errors,
                                             input_queue.is_stalled(),
                                             &shadowed_bindings,
+                                            last_notification.as_ref(),
                                             current_notice(&mut notice, Instant::now()),
                                             frame_seq,
                                         );
@@ -1566,6 +1663,7 @@ async fn run_connected_session(
                             &stream_errors,
                             input_queue.is_stalled(),
                             &shadowed_bindings,
+                            last_notification.as_ref(),
                             current_notice(&mut notice, Instant::now()),
                             frame_seq,
                         );
@@ -1576,7 +1674,7 @@ async fn run_connected_session(
             _ = resize_sleep => {
                 pending_resize_at = None;
                 if let Some(sid) = state.active_session_id.clone() {
-                    let panes = state.active_window_panes(&stream_errors);
+                    let panes = state.active_window_panes(&stream_errors, Instant::now());
                     for (bid, pane) in panes {
                         if !pane.is_terminal || !pane.owned_by_self {
                             continue;
@@ -1625,6 +1723,7 @@ async fn run_connected_session(
                         &stream_errors,
                         input_queue.is_stalled(),
                         &shadowed_bindings,
+                        last_notification.as_ref(),
                         current_notice(&mut notice, Instant::now()),
                         frame_seq,
                     );
@@ -1642,6 +1741,7 @@ async fn run_connected_session(
                     &stream_errors,
                     input_queue.is_stalled(),
                     &shadowed_bindings,
+                    last_notification.as_ref(),
                     None,
                     frame_seq,
                 );
@@ -1695,6 +1795,7 @@ async fn run_connected_session(
                         &stream_errors,
                         input_queue.is_stalled(),
                         &shadowed_bindings,
+                        last_notification.as_ref(),
                         current_notice(&mut notice, now),
                         frame_seq,
                     );
@@ -1890,17 +1991,180 @@ async fn claim_focus_and_ownership(
     let _ = call_timed(client, FocusBlock::new(session_id, block_id)).await;
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn jump_to_target(
+    config: &HostConfig,
+    client: &mut ControlClient,
+    state: &mut HostState,
+    session_id: &str,
+    window_id: &str,
+    block_id: &str,
+    bootstrap_tickets: &mut HashMap<String, String>,
+    active_streams: &mut HashMap<String, ActiveStreamTask>,
+    stream_errors: &mut HashMap<String, String>,
+    last_sent_resize: &mut HashMap<String, (u16, u16)>,
+    stream_sig_tx: &mpsc::UnboundedSender<StreamSignal>,
+) {
+    if !state.attached_sessions.contains(session_id)
+        && let Ok(reply) = call_with_seq_timed(client, Attach::new(session_id)).await
+    {
+        state.attached_sessions.insert(session_id.to_owned());
+        state.apply_view(session_id, reply.value.view, reply.seq);
+    }
+    if !state.views.contains_key(session_id) {
+        return;
+    }
+    let session_changed = state.active_session_id.as_deref() != Some(session_id);
+    if session_changed {
+        state.active_session_id = Some(session_id.to_owned());
+        state.active_window_id = None;
+        state.active_block_id = None;
+    }
+    let _ = state.select_local_window(window_id.to_owned());
+    if state.has_block_in_active_window(block_id) {
+        state.active_block_id = Some(block_id.to_owned());
+        claim_focus_and_ownership(client, state, session_id, block_id).await;
+    }
+    state.mark_active_block_seen();
+    last_sent_resize.clear();
+    sync_active_window_resources(
+        config,
+        client,
+        state,
+        bootstrap_tickets,
+        active_streams,
+        stream_errors,
+        stream_sig_tx,
+    )
+    .await;
+}
+
+async fn hydrate_missing_block_activity(client: &mut ControlClient, state: &mut HostState) {
+    let pending = state.unhydrated_terminal_blocks();
+    for (sid, bid) in pending {
+        hydrate_one_block(client, state, &sid, &bid, None).await;
+        state.hydrated_blocks.insert(bid);
+    }
+}
+
+async fn hydrate_one_block(
+    client: &mut ControlClient,
+    state: &mut HostState,
+    session_id: &str,
+    block_id: &str,
+    only_event: Option<&str>,
+) {
+    let now = Instant::now();
+    let want_status = only_event.is_none()
+        || matches!(
+            only_event,
+            Some("program_status_changed" | "program_status_removed")
+        );
+    let want_process = only_event.is_none() || only_event == Some("process_changed");
+    let want_title = only_event.is_none() || only_event == Some("title_changed");
+    let want_pwd = only_event.is_none();
+
+    if want_status
+        && let Ok(reply) = call_with_seq_timed(
+            client,
+            TerminalProgramStatus::new().on(session_id, block_id),
+        )
+        .await
+        && state.seq_floors.accept_block_read(block_id, "status", reply.seq)
+    {
+        let mut parsed = Vec::with_capacity(reply.value.records.len());
+        for rec in reply.value.records {
+            let id = rec.id.clone().unwrap_or_default();
+            if let Ok(val) = serde_json::to_value(&rec) {
+                parsed.push((id, StatusRecord::parse(&val, false, now)));
+            }
+        }
+        state.activity.hydrate_status(block_id, &parsed);
+    }
+
+    if want_process
+        && let Ok(reply) =
+            call_with_seq_timed(client, TerminalProcess::new().on(session_id, block_id)).await
+        && state
+            .seq_floors
+            .accept_block_read(block_id, "process", reply.seq)
+        && let Ok(val) = serde_json::to_value(&reply.value)
+    {
+        state
+            .activity
+            .hydrate_process(block_id, parse_process_body(&val));
+    }
+
+    if want_title
+        && let Ok(reply) =
+            call_with_seq_timed(client, TerminalTitle::new().on(session_id, block_id)).await
+        && state
+            .seq_floors
+            .accept_block_read(block_id, "title", reply.seq)
+    {
+        state
+            .activity
+            .hydrate_title(block_id, reply.value.title.trim().to_owned());
+    }
+
+    if want_pwd
+        && let Ok(reply) =
+            call_with_seq_timed(client, TerminalPwd::new().on(session_id, block_id)).await
+        && state.seq_floors.accept_block_read(block_id, "pwd", reply.seq)
+    {
+        state.activity.hydrate_pwd(block_id, reply.value.pwd);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_control_event(
     client: &mut ControlClient,
     state: &mut HostState,
     is_stale: &mut bool,
     prefix_spec: &str,
     shadowed_bindings: &mut Vec<String>,
+    notification_seq: &mut u64,
+    last_notification: &mut Option<(u64, String)>,
     ev: rexrs::Event,
 ) {
     match ev.name.as_str() {
         "keymap_changed" => {
             refresh_shadowed_bindings(client, prefix_spec, shadowed_bindings).await;
+        }
+        "block_event" => {
+            let now = Instant::now();
+            if let Some((block_id, block_ev)) = parse_block_event(&ev.payload, now) {
+                let floor_kind = match &block_ev {
+                    BlockEvent::StatusChanged { .. } | BlockEvent::StatusRemoved { .. } => {
+                        Some("status")
+                    }
+                    BlockEvent::Process(_) => Some("process"),
+                    BlockEvent::Title(_) => Some("title"),
+                    BlockEvent::Progress(_) | BlockEvent::Bell | BlockEvent::Notification { .. } => {
+                        None
+                    }
+                };
+                if let Some(kind) = floor_kind
+                    && !state.seq_floors.accept_block_report(&block_id, kind, ev.seq)
+                {
+                    return;
+                }
+                let is_focused = state.active_block_id.as_deref() == Some(block_id.as_str());
+                if let Some((title, body)) =
+                    state.activity.apply_event(&block_id, block_ev, is_focused)
+                {
+                    let combined = match (title.trim(), body.trim()) {
+                        ("", "") => String::new(),
+                        (t, "") => t.to_owned(),
+                        ("", b) => b.to_owned(),
+                        (t, b) => format!("{t}: {b}"),
+                    };
+                    if !combined.is_empty() {
+                        *notification_seq += 1;
+                        *last_notification = Some((*notification_seq, combined));
+                    }
+                }
+            }
         }
         "client_prompt_requested" => {
             if let Some(call_id) = ev.payload["call_id"].as_str() {
@@ -1956,7 +2220,23 @@ async fn handle_control_event(
                 state.reconcile_selection();
             }
         }
-        "session_created" | "session_label_changed" => {
+        "session_created" => {
+            if let Ok(list) = call_timed(client, SessionList::new()).await {
+                state.sessions = list.sessions;
+            }
+            if let Some(sid) = ev
+                .payload["session_id"]
+                .as_str()
+                .or(ev.session_id.as_deref())
+                && !state.attached_sessions.contains(sid)
+                && let Ok(reply) = call_with_seq_timed(client, Attach::new(sid)).await
+            {
+                state.attached_sessions.insert(sid.to_owned());
+                state.apply_view(sid, reply.value.view, reply.seq);
+            }
+            state.reconcile_selection();
+        }
+        "session_label_changed" => {
             if let Ok(list) = call_timed(client, SessionList::new()).await {
                 state.sessions = list.sessions;
                 state.reconcile_selection();
@@ -1976,6 +2256,22 @@ async fn handle_control_event(
                         }
                     }
                 }
+                DropRecovery::RefetchBlockValue {
+                    session_id,
+                    block_id,
+                    event_name,
+                } => {
+                    if state.attached_sessions.contains(&session_id) {
+                        hydrate_one_block(
+                            client,
+                            state,
+                            &session_id,
+                            &block_id,
+                            event_name.as_deref(),
+                        )
+                        .await;
+                    }
+                }
                 DropRecovery::RefetchSessionList => {
                     match call_timed(client, SessionList::new()).await {
                         Ok(list) => {
@@ -1985,7 +2281,7 @@ async fn handle_control_event(
                         Err(_) => recovered = false,
                     }
                 }
-                DropRecovery::RefetchBlockValue { .. } | DropRecovery::Ignore => {}
+                DropRecovery::Ignore => {}
             }
             if recovered {
                 *is_stale = false;
@@ -2322,10 +2618,12 @@ fn publish_snapshot(
     stream_errors: &HashMap<String, String>,
     input_stalled: bool,
     shadowed_bindings: &[String],
+    last_notification: Option<&(u64, String)>,
     notice: Option<String>,
     frame_seq: &mut u64,
 ) {
     *frame_seq += 1;
+    let now = Instant::now();
     let target = state.active_target();
     let owned_by_self = target
         .as_ref()
@@ -2347,11 +2645,11 @@ fn publish_snapshot(
     let _ = snapshot_tx.send(HostSnapshot {
         endpoint: endpoint.to_owned(),
         status,
-        sessions: state.session_items(),
-        windows: state.window_tabs(),
+        sessions: state.session_items(now),
+        windows: state.window_tabs(now),
         layout_root: state.active_layout_root(),
         zoomed_block_id: state.active_zoomed_block_id(),
-        panes: state.active_window_panes(stream_errors),
+        panes: state.active_window_panes(stream_errors, now),
         frames,
         target,
         active_session_label: state.active_session_label(),
@@ -2362,6 +2660,8 @@ fn publish_snapshot(
         stream_error: err_for_target,
         input_stalled,
         shadowed_bindings: shadowed_bindings.to_vec(),
+        goto_entries: state.goto_entries(now),
+        last_notification: last_notification.cloned(),
         notice,
         view_revision: state.active_view_revision(),
         frame_seq: *frame_seq,
