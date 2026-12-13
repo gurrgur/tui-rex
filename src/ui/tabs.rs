@@ -6,7 +6,7 @@ use crate::{
     },
     ui::{
         layout::{ComputedLayout, MinimizedLayerChipSlot, TabSlot},
-        icons::IconSet,
+        icons::{IconSet, draw_plus},
         layout::HeaderButton,
         sidebar::{is_dot, state_badge},
         terminal::sanitize_label,
@@ -178,9 +178,12 @@ pub fn draw_tab_bar(
                 break;
             }
             // Truncated pill: the close tile is the first thing to go.
-            let truncated = sanitize_label(&base, usize::from(avail));
+            let end = x + avail;
+            let text_width = avail - u16::from(icons != IconSet::Ascii);
+            let truncated = sanitize_label(&base, usize::from(text_width));
             buf.set_string(x, area.y, &truncated, style);
-            color_dot(buf, dot, x + avail, area.y);
+            color_dot(buf, dot, x + text_width, area.y);
+            draw_tab_corners(buf, x, end, area.y, style, icons);
             layout.tabs.push(TabSlot {
                 window_id: win.window_id.clone(),
                 rect: Rect::new(x, area.y, avail, 1),
@@ -191,6 +194,7 @@ pub fn draw_tab_bar(
         }
         buf.set_string(x, area.y, &pill, style);
         color_dot(buf, dot, x + pill_w, area.y);
+        draw_tab_corners(buf, x, x + pill_w, area.y, style, icons);
         layout.tabs.push(TabSlot {
             window_id: win.window_id.clone(),
             rect: Rect::new(x, area.y, pill_w, 1),
@@ -201,13 +205,16 @@ pub fn draw_tab_bar(
 
     if x + 3 <= right_edge {
         let btn_rect = Rect::new(x, area.y, 3, 1);
-        buf.set_string(
-            btn_rect.x,
-            btn_rect.y,
-            " + ",
-            Style::default().fg(Color::White).bg(Color::DarkGray),
-        );
+        draw_plus(buf, btn_rect, icons, Color::DarkGray, Color::Black);
         layout.new_tab_btn = Some(btn_rect);
+    }
+}
+
+fn draw_tab_corners(buf: &mut ratatui::buffer::Buffer, left: u16, end: u16, y: u16, style: Style, icons: IconSet) {
+    if icons != IconSet::Ascii && let Some(fill) = style.bg {
+        let cap = Style::default().fg(fill).bg(Color::Black);
+        buf.set_string(left, y, "╭", cap);
+        buf.set_string(end - 1, y, "╮", cap);
     }
 }
 
@@ -327,7 +334,7 @@ mod tests {
             (text, layout.tabs)
         };
         let (text, tabs) = render();
-        assert!(text.starts_with(" a ×   b ×   c × "), "{text}");
+        assert!(text.starts_with("╭a ×╮ ╭b ×╮ ╭c ×╮"), "{text}");
         assert!(tabs.iter().all(|t| t.close_btn.is_some()));
     }
 }
