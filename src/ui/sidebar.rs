@@ -25,7 +25,7 @@ pub fn state_badge(state: ProgramState, unseen_bell: bool) -> (&'static str, Col
         ProgramState::Working => ("●", Color::Green),
         ProgramState::Done => ("●", Color::Yellow),
         ProgramState::Idle if unseen_bell => ("~", Color::Yellow),
-        ProgramState::Idle => (".", Color::DarkGray),
+        ProgramState::Idle => ("·", Color::DarkGray),
     }
 }
 
