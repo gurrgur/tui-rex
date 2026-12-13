@@ -3,13 +3,14 @@ use clap::Parser;
 use crossterm::event::{Event, EventStream};
 use futures_util::StreamExt;
 use rtui::{
-    config::{Config, detect_truecolor},
+    config::{Config, DirectAction, DirectChord, detect_truecolor},
     input::{
         keys::{InputAction, InputRouter},
         mouse::{MouseController, MouseOutcome},
     },
     rex::{
-        host::{ConnectionStatus, HostCommand, HostConfig, HostHandle, HostSnapshot},
+        host::{ConnectionStatus, HostCommand, HostConfig, HostSnapshot},
+        manager::HostManager,
         transport::resolve_endpoint,
     },
     state_store::UiStateStore,
@@ -18,7 +19,10 @@ use rtui::{
         thread::{RenderMailbox, RenderThread, TerminalGuard, query_cell_px, restore_outer_terminal},
     },
 };
-use std::{path::PathBuf, time::Duration};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
+use tokio::sync::mpsc;
+
+type ViewportUpdate = (HashMap<String, (u16, u16)>, Option<(u16, u16)>);
 
 #[derive(Debug, Parser)]
 #[command(name = "rtui", version, about = "Herdr-like TUI client for Rex")]
@@ -60,8 +64,10 @@ fn main() -> Result<()> {
     let mut persisted = UiStateStore::load_default();
     let endpoint = resolve_endpoint(cli.server.as_deref(), &cfg.connection.default_server);
     let prefix = cfg.prefix_key()?;
+    let direct_chords = cfg.keys.parsed_direct_chords()?;
     let truecolor = detect_truecolor();
-    let client_label = format!("rtui@{}", hostname_label());
+    let host_name = hostname_label();
+    let client_label = format!("rtui@{host_name}");
 
     // Restore last session/window from state.json when targeting the same endpoint and no --session was passed.
     let same_endpoint = persisted.last_endpoint.as_deref() == Some(endpoint.as_str());
@@ -85,32 +91,41 @@ fn main() -> Result<()> {
         pane_headers: PaneHeaderMode::parse(&cfg.ui.pane_headers),
     };
 
-    let mut guard = TerminalGuard::enter(cfg.ui.mouse_capture)?;
-    let mut host = HostHandle::spawn(HostConfig {
-        endpoint: endpoint.clone(),
-        autostart: cfg.connection.autostart,
-        preferred_session,
-        preferred_window,
-        prefix_spec: cfg.keys.prefix.clone(),
-        done_badge_ttl_secs: cfg.ui.done_badge_ttl_secs,
-        osc52_clipboard: cfg.ui.osc52_clipboard,
-        osc52_max_bytes: cfg.ui.osc52_max_bytes,
-        client_label,
-    });
+    let primary_label = if endpoint.starts_with("unix://") {
+        host_name.clone()
+    } else {
+        endpoint.clone()
+    };
 
-    let host_cmd_tx = host.cmd_sender_clone();
+    let mut guard = TerminalGuard::enter(cfg.ui.mouse_capture)?;
+    let mut manager = HostManager::spawn(
+        HostConfig {
+            host_id: "local".to_owned(),
+            host_label: primary_label,
+            endpoint: endpoint.clone(),
+            autostart: cfg.connection.autostart,
+            discover_hosts: true,
+            preferred_session,
+            preferred_window,
+            prefix_spec: cfg.keys.prefix.clone(),
+            done_badge_ttl_secs: cfg.ui.done_badge_ttl_secs,
+            osc52_clipboard: cfg.ui.osc52_clipboard,
+            osc52_max_bytes: cfg.ui.osc52_max_bytes,
+            client_label,
+        },
+        persisted.last_host_id.clone(),
+    );
+
+    let (vp_tx, vp_rx) = mpsc::unbounded_channel::<ViewportUpdate>();
     let mut render = RenderThread::spawn(
-        host.latest(),
+        manager.latest(),
         chrome,
         cfg.ui.tab_numbers,
         cfg.ui.forward_notifications,
         cfg.keys.prefix.clone(),
         truecolor,
         move |rects| {
-            let _ = host_cmd_tx.send(HostCommand::PaneViewports {
-                rects,
-                cell_px: query_cell_px(),
-            });
+            let _ = vp_tx.send((rects, query_cell_px()));
         },
     )?;
 
@@ -119,17 +134,20 @@ fn main() -> Result<()> {
         .build()?;
     let res = rt.block_on(run_input_loop(
         &mut guard,
-        &host,
+        &mut manager,
+        vp_rx,
         render.mailbox(),
         prefix,
+        direct_chords,
         cfg.ui.close_confirm.clone(),
         &mut chrome,
     ));
 
-    // Persist last viewed endpoint / session / window / sidebar state.
-    let final_snap = host.latest();
+    // Persist last viewed endpoint / host / session / window / sidebar state.
+    let final_snap = manager.latest();
     let endpoint_changed = persisted.last_endpoint.as_deref() != Some(endpoint.as_str());
     persisted.last_endpoint = Some(endpoint);
+    persisted.last_host_id = Some(manager.active_host_id().to_owned());
     if let Some(target) = final_snap.target.as_ref() {
         persisted.last_session_id = Some(target.session_id.clone());
         persisted.last_window_id = Some(target.window_id.clone());
@@ -144,24 +162,28 @@ fn main() -> Result<()> {
     persisted.sidebar_width = Some(chrome.sidebar_width);
     persisted.save_default();
 
-    // Stop rendering and restore outer terminal BEFORE joining host thread.
+    // Stop rendering and restore outer terminal BEFORE joining host threads.
     render.shutdown();
     drop(guard);
-    host.shutdown_with_timeout(Duration::from_secs(1));
+    manager.shutdown_with_timeout(Duration::from_secs(1));
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_input_loop(
     guard: &mut TerminalGuard,
-    host: &HostHandle,
+    manager: &mut HostManager,
+    mut vp_rx: mpsc::UnboundedReceiver<ViewportUpdate>,
     mailbox: RenderMailbox,
     prefix: rtui::config::PrefixKey,
+    direct_chords: Vec<(DirectAction, DirectChord)>,
     close_confirm: String,
     chrome: &mut ChromeLayoutConfig,
 ) -> Result<()> {
-    let mut snap_rx = host.subscribe();
+    let mut current_snap = manager.latest();
     let mut events = EventStream::new();
-    let mut router = InputRouter::new(prefix, close_confirm, guard.kitty_enhanced());
+    let mut router = InputRouter::new(prefix, close_confirm, guard.kitty_enhanced())
+        .with_direct_chords(direct_chords);
     let mut mouse = MouseController::default();
 
     #[cfg(unix)]
@@ -182,27 +204,23 @@ async fn run_input_loop(
     loop {
         #[cfg(unix)]
         tokio::select! {
-            changed = snap_rx.changed() => {
-                if changed.is_err() {
+            snap_opt = manager.next_snapshot() => {
+                let Some(snap) = snap_opt else {
                     break;
+                };
+                apply_snapshot(&snap, &mut router, manager, &mailbox);
+                current_snap = snap;
+            }
+            vp_opt = vp_rx.recv() => {
+                if let Some((rects, cell_px)) = vp_opt {
+                    manager.set_pane_viewports(rects, cell_px);
                 }
-                let snap = snap_rx.borrow().clone();
-                if let Some(cmds) = router.check_copy_screen_epoch(&snap) {
-                    mailbox.set_mode(router.mode().clone());
-                    for cmd in cmds {
-                        host.send(cmd);
-                    }
-                }
-                if router.sync_rex_prompt(&snap) {
-                    mailbox.set_mode(router.mode().clone());
-                }
-                mailbox.push_snapshot(snap);
             }
             ev = events.next() => {
                 let Some(Ok(ev)) = ev else {
                     break;
                 };
-                if handle_crossterm_event(ev, &mut router, &mut mouse, chrome, host, &mailbox, &snap_rx) {
+                if handle_crossterm_event(ev, &mut router, &mut mouse, chrome, manager, &mailbox, &mut current_snap) {
                     break;
                 }
             }
@@ -225,27 +243,23 @@ async fn run_input_loop(
 
         #[cfg(not(unix))]
         tokio::select! {
-            changed = snap_rx.changed() => {
-                if changed.is_err() {
+            snap_opt = manager.next_snapshot() => {
+                let Some(snap) = snap_opt else {
                     break;
+                };
+                apply_snapshot(&snap, &mut router, manager, &mailbox);
+                current_snap = snap;
+            }
+            vp_opt = vp_rx.recv() => {
+                if let Some((rects, cell_px)) = vp_opt {
+                    manager.set_pane_viewports(rects, cell_px);
                 }
-                let snap = snap_rx.borrow().clone();
-                if let Some(cmds) = router.check_copy_screen_epoch(&snap) {
-                    mailbox.set_mode(router.mode().clone());
-                    for cmd in cmds {
-                        host.send(cmd);
-                    }
-                }
-                if router.sync_rex_prompt(&snap) {
-                    mailbox.set_mode(router.mode().clone());
-                }
-                mailbox.push_snapshot(snap);
             }
             ev = events.next() => {
                 let Some(Ok(ev)) = ev else {
                     break;
                 };
-                if handle_crossterm_event(ev, &mut router, &mut mouse, chrome, host, &mailbox, &snap_rx) {
+                if handle_crossterm_event(ev, &mut router, &mut mouse, chrome, manager, &mailbox, &mut current_snap) {
                     break;
                 }
             }
@@ -255,29 +269,48 @@ async fn run_input_loop(
     Ok(())
 }
 
+fn apply_snapshot(
+    snap: &HostSnapshot,
+    router: &mut InputRouter,
+    manager: &HostManager,
+    mailbox: &RenderMailbox,
+) {
+    if let Some(cmds) = router.check_copy_screen_epoch(snap) {
+        mailbox.set_mode(router.mode().clone());
+        for cmd in cmds {
+            manager.send_active(cmd);
+        }
+    }
+    if router.sync_rex_prompt(snap) {
+        mailbox.set_mode(router.mode().clone());
+    }
+    mailbox.push_snapshot(snap.clone());
+}
+
 /// Returns `true` when the user requested clean detach.
 fn handle_crossterm_event(
     ev: Event,
     router: &mut InputRouter,
     mouse: &mut MouseController,
     chrome: &mut ChromeLayoutConfig,
-    host: &HostHandle,
+    manager: &mut HostManager,
     mailbox: &RenderMailbox,
-    snap_rx: &tokio::sync::watch::Receiver<HostSnapshot>,
+    current_snap: &mut HostSnapshot,
 ) -> bool {
     match ev {
         Event::Key(key) => {
-            let snap = snap_rx.borrow().clone();
-            let in_no_server = matches!(snap.status, ConnectionStatus::NoServer(_));
-            let action = router.handle_key(key, in_no_server, &snap);
-            if dispatch_action(action, router, chrome, host, mailbox, &snap) {
+            let in_no_server = matches!(
+                current_snap.status,
+                ConnectionStatus::NoServer(_) | ConnectionStatus::NeedsPairing(_)
+            );
+            let action = router.handle_key(key, in_no_server, current_snap);
+            if dispatch_action(action, router, chrome, manager, mailbox, current_snap) {
                 return true;
             }
         }
         Event::Mouse(me) => {
-            let snap = snap_rx.borrow().clone();
             let layout = mailbox.last_layout();
-            match mouse.handle_mouse(me, &layout, &snap, router) {
+            match mouse.handle_mouse(me, &layout, current_snap, router) {
                 MouseOutcome::None => {}
                 MouseOutcome::ResizeSidebar(new_w) => {
                     chrome.sidebar_width = new_w;
@@ -285,7 +318,7 @@ fn handle_crossterm_event(
                 }
                 MouseOutcome::Actions(actions) => {
                     for act in actions {
-                        if dispatch_action(act, router, chrome, host, mailbox, &snap) {
+                        if dispatch_action(act, router, chrome, manager, mailbox, current_snap) {
                             return true;
                         }
                     }
@@ -293,9 +326,8 @@ fn handle_crossterm_event(
             }
         }
         Event::Paste(text) => {
-            let snap = snap_rx.borrow().clone();
             let act = router.handle_paste(&text);
-            if dispatch_action(act, router, chrome, host, mailbox, &snap) {
+            if dispatch_action(act, router, chrome, manager, mailbox, current_snap) {
                 return true;
             }
         }
@@ -311,9 +343,9 @@ fn dispatch_action(
     action: InputAction,
     router: &InputRouter,
     chrome: &mut ChromeLayoutConfig,
-    host: &HostHandle,
+    manager: &mut HostManager,
     mailbox: &RenderMailbox,
-    snap: &HostSnapshot,
+    current_snap: &mut HostSnapshot,
 ) -> bool {
     if matches!(router.mode(), rtui::input::keys::UiMode::Navigate { .. })
         && !chrome.sidebar_visible
@@ -324,24 +356,51 @@ fn dispatch_action(
     mailbox.set_mode(router.mode().clone());
     match action {
         InputAction::None | InputAction::ModeChanged => {}
-        InputAction::SendKey(payload) => host.send(HostCommand::Key(payload)),
+        InputAction::SendKey(payload) => manager.send_active(HostCommand::Key(payload)),
         InputAction::ToggleSidebar => {
             chrome.sidebar_visible = !chrome.sidebar_visible;
             mailbox.set_chrome(*chrome);
         }
-        InputAction::Host(cmd) => host.send(cmd),
+        InputAction::SelectHostSession {
+            host_id,
+            session_id,
+        } => {
+            *current_snap = manager.select_host_session(&host_id, session_id);
+            mailbox.push_snapshot(current_snap.clone());
+        }
+        InputAction::ToggleHostCollapse(host_id) => {
+            *current_snap = manager.toggle_host_collapse(&host_id);
+            mailbox.push_snapshot(current_snap.clone());
+        }
+        InputAction::JumpToHost {
+            host_id,
+            session_id,
+            window_id,
+            block_id,
+        } => {
+            *current_snap = manager.jump_to(Some(&host_id), session_id, window_id, block_id);
+            mailbox.push_snapshot(current_snap.clone());
+        }
+        InputAction::JumpNextAttention => {
+            *current_snap = manager.jump_next_attention();
+            mailbox.push_snapshot(current_snap.clone());
+        }
+        InputAction::HydrateAllForGoto => {
+            manager.hydrate_all_hosts_for_goto();
+        }
+        InputAction::Host(cmd) => manager.send_active(cmd),
         InputAction::Batch(actions) => {
             for act in actions {
-                if dispatch_action(act, router, chrome, host, mailbox, snap) {
+                if dispatch_action(act, router, chrome, manager, mailbox, current_snap) {
                     return true;
                 }
             }
         }
         InputAction::FocusDirection(dir) => {
-            if let Some(target) = snap.target.as_ref() {
+            if let Some(target) = current_snap.target.as_ref() {
                 let layout = mailbox.last_layout();
                 if let Some(neighbor) = find_neighbor_block(&layout.panes, &target.block_id, dir) {
-                    host.send(HostCommand::FocusBlock {
+                    manager.send_active(HostCommand::FocusBlock {
                         block_id: neighbor,
                         take_ownership: true,
                     });
@@ -349,16 +408,16 @@ fn dispatch_action(
             }
         }
         InputAction::SwapDirection(dir) => {
-            if let Some(target) = snap.target.as_ref() {
+            if let Some(target) = current_snap.target.as_ref() {
                 let layout = mailbox.last_layout();
                 if let Some(other) = find_neighbor_block(&layout.panes, &target.block_id, dir) {
-                    host.send(HostCommand::SwapBlocks {
+                    manager.send_active(HostCommand::SwapBlocks {
                         other_block_id: other,
                     });
                 }
             }
         }
-        InputAction::Retry => host.send(HostCommand::Retry),
+        InputAction::Retry => manager.send_active(HostCommand::Retry),
         InputAction::Detach => return true,
     }
     false

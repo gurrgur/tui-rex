@@ -1,10 +1,11 @@
 use crate::{
     rex::{
         activity::ProgramState,
-        host::HostSnapshot,
+        host::{ConnectionStatus, HostSnapshot},
+        state::SessionItem,
     },
     ui::{
-        layout::{ComputedLayout, SidebarRowSlot},
+        layout::{ComputedLayout, SidebarHostSlot, SidebarRowSlot},
         terminal::sanitize_label,
     },
 };
@@ -66,91 +67,182 @@ pub fn draw_sidebar(
             .add_modifier(Modifier::BOLD),
     );
 
-    for (row_y, s) in (area.y + 1..area.y + area.height).zip(snap.sessions.iter()) {
-        let row_rect = Rect::new(area.x, row_y, area.width, 1);
-        layout.sidebar_rows.push(SidebarRowSlot {
-            session_id: s.session_id.clone(),
-            rect: row_rect,
-        });
+    let mut row_y = area.y + 1;
+    let multi_host = snap.host_groups.len() > 1;
+    if multi_host {
+        for group in &snap.host_groups {
+            if row_y >= area.y + area.height {
+                break;
+            }
+            let host_rect = Rect::new(area.x, row_y, area.width, 1);
+            layout.sidebar_hosts.push(SidebarHostSlot {
+                host_id: group.host_id.clone(),
+                rect: host_rect,
+            });
+            let arrow = if group.collapsed { ">" } else { "v" };
+            let status_tag = match &group.status {
+                ConnectionStatus::Connected => String::new(),
+                ConnectionStatus::Stale => " [stale]".into(),
+                ConnectionStatus::Connecting => " [..]".into(),
+                ConnectionStatus::Reconnecting(_) => " [reconn]".into(),
+                ConnectionStatus::NeedsPairing(_) => " [pair]".into(),
+                ConnectionStatus::NoServer(_) => " [off]".into(),
+            };
+            let hdr_color = match &group.status {
+                ConnectionStatus::NeedsPairing(_) => Color::Magenta,
+                ConnectionStatus::NoServer(_) => Color::Red,
+                _ if group.active => Color::Cyan,
+                _ => Color::Gray,
+            };
+            let hdr = format!(" {arrow} {}{status_tag}", group.label);
+            buf.set_string(
+                area.x,
+                row_y,
+                sanitize_label(&hdr, usize::from(area.width)),
+                Style::default().fg(hdr_color).add_modifier(Modifier::BOLD),
+            );
+            row_y += 1;
 
-        let (glyph, glyph_color) = state_badge(s.state, s.unseen_bell);
-        let is_nav_sel = navigate_selected == Some(s.session_id.as_str());
-        let row_bg = if is_nav_sel {
-            Color::Yellow
-        } else if s.active {
-            Color::Cyan
-        } else {
-            Color::Reset
-        };
-        let highlighted = is_nav_sel || s.active;
-        let base_style = if highlighted {
-            Style::default()
-                .fg(Color::Black)
-                .bg(row_bg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::White).bg(row_bg)
-        };
-        for x in row_rect.x..row_rect.x + row_rect.width {
-            if let Some(cell) = buf.cell_mut((x, row_y)) {
-                cell.set_symbol(" ").set_style(base_style);
+            if group.collapsed {
+                continue;
+            }
+            for s in &group.sessions {
+                if row_y >= area.y + area.height {
+                    break;
+                }
+                draw_session_row(
+                    buf,
+                    area,
+                    row_y,
+                    &group.host_id,
+                    s,
+                    navigate_selected,
+                    layout,
+                    true,
+                );
+                row_y += 1;
             }
         }
-
-        // Pair attention counts strictly with the highest *attention* state (never "2 working" or "2 ").
-        let badge_text = if s.attention_count > 1 {
-            let word = s
-                .attention_state
-                .map(ProgramState::short_word)
-                .filter(|w| !w.is_empty())
-                .unwrap_or("bell");
-            format!("{} {word}", s.attention_count)
-        } else if !s.state.short_word().is_empty() {
-            s.state.short_word().to_owned()
-        } else if s.unseen_bell {
-            "bell".to_owned()
-        } else {
-            String::new()
-        };
-        let badge_cols = if badge_text.is_empty() || area.width < 18 {
-            0
-        } else {
-            badge_text.len()
-        };
-
-        let glyph_style = if highlighted {
-            base_style
-        } else {
-            Style::default()
-                .fg(glyph_color)
-                .add_modifier(Modifier::BOLD)
-        };
-        buf.set_string(area.x + 1, row_y, glyph, glyph_style);
-
-        // Leave a 1-col gap BEFORE the right-aligned badge (and 1-col trailing margin).
-        let reserved = if badge_cols > 0 { badge_cols + 2 } else { 0 };
-        let max_label_cols = usize::from(area.width).saturating_sub(3 + reserved);
-        let label = sanitize_label(&s.label, max_label_cols);
-        buf.set_string(area.x + 3, row_y, &label, base_style);
-
-        if badge_cols > 0 {
-            let bx = area.x + area.width - (badge_cols as u16) - 1;
-            let badge_style = if highlighted {
-                base_style
-            } else {
-                Style::default().fg(glyph_color)
-            };
-            buf.set_string(bx, row_y, &badge_text, badge_style);
+    } else {
+        for s in &snap.sessions {
+            if row_y >= area.y + area.height {
+                break;
+            }
+            draw_session_row(
+                buf,
+                area,
+                row_y,
+                &snap.host_id,
+                s,
+                navigate_selected,
+                layout,
+                false,
+            );
+            row_y += 1;
         }
     }
 
     if let Some(border_x) = layout.sidebar_border_x {
-        let border_style = Style::default().fg(Color::DarkGray);
+        let border_style = Style::default().fg(if in_nav {
+            Color::Yellow
+        } else {
+            Color::DarkGray
+        });
         for y in area.y..area.y + area.height {
             if let Some(cell) = buf.cell_mut((border_x, y)) {
                 cell.reset();
                 cell.set_symbol("│").set_style(border_style);
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_session_row(
+    buf: &mut ratatui::buffer::Buffer,
+    area: Rect,
+    row_y: u16,
+    host_id: &str,
+    s: &SessionItem,
+    navigate_selected: Option<&str>,
+    layout: &mut ComputedLayout,
+    indented: bool,
+) {
+    let row_rect = Rect::new(area.x, row_y, area.width, 1);
+    layout.sidebar_rows.push(SidebarRowSlot {
+        host_id: host_id.to_owned(),
+        session_id: s.session_id.clone(),
+        rect: row_rect,
+    });
+
+    let (glyph, glyph_color) = state_badge(s.state, s.unseen_bell);
+    let is_nav_sel = navigate_selected == Some(s.session_id.as_str());
+    let row_bg = if is_nav_sel {
+        Color::Yellow
+    } else if s.active {
+        Color::Cyan
+    } else {
+        Color::Reset
+    };
+    let highlighted = is_nav_sel || s.active;
+    let base_style = if highlighted {
+        Style::default()
+            .fg(Color::Black)
+            .bg(row_bg)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::White).bg(row_bg)
+    };
+    for x in row_rect.x..row_rect.x + row_rect.width {
+        if let Some(cell) = buf.cell_mut((x, row_y)) {
+            cell.set_symbol(" ").set_style(base_style);
+        }
+    }
+
+    let badge_text = if s.attention_count > 1 {
+        let word = s
+            .attention_state
+            .map(ProgramState::short_word)
+            .filter(|w| !w.is_empty())
+            .unwrap_or("bell");
+        format!("{} {word}", s.attention_count)
+    } else if !s.state.short_word().is_empty() {
+        s.state.short_word().to_owned()
+    } else if s.unseen_bell {
+        "bell".to_owned()
+    } else {
+        String::new()
+    };
+    let badge_cols = if badge_text.is_empty() || area.width < 18 {
+        0
+    } else {
+        badge_text.len()
+    };
+
+    let glyph_x = area.x + if indented { 2 } else { 1 };
+    let label_x = glyph_x + 2;
+    let glyph_style = if highlighted {
+        base_style
+    } else {
+        Style::default()
+            .fg(glyph_color)
+            .add_modifier(Modifier::BOLD)
+    };
+    buf.set_string(glyph_x, row_y, glyph, glyph_style);
+
+    let reserved = if badge_cols > 0 { badge_cols + 2 } else { 0 };
+    let left_pad = usize::from(label_x.saturating_sub(area.x));
+    let max_label_cols = usize::from(area.width).saturating_sub(left_pad + reserved);
+    let label = sanitize_label(&s.label, max_label_cols);
+    buf.set_string(label_x, row_y, &label, base_style);
+
+    if badge_cols > 0 {
+        let bx = area.x + area.width - (badge_cols as u16) - 1;
+        let badge_style = if highlighted {
+            base_style
+        } else {
+            Style::default().fg(glyph_color)
+        };
+        buf.set_string(bx, row_y, &badge_text, badge_style);
     }
 }

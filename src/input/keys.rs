@@ -1,5 +1,5 @@
 use crate::{
-    config::PrefixKey,
+    config::{DirectAction, DirectChord, PrefixKey},
     rex::{
         activity::{GotoEntry, GotoFilter},
         host::{HostCommand, HostSnapshot, ScrollAction, YankScope},
@@ -253,6 +253,24 @@ pub enum InputAction {
     ModeChanged,
     /// Toggle left workspace sidebar visibility.
     ToggleSidebar,
+    /// Select a session on a specific host (switching active host if needed).
+    SelectHostSession {
+        host_id: String,
+        session_id: String,
+    },
+    /// Collapse or expand a host group in the multi-host sidebar.
+    ToggleHostCollapse(String),
+    /// Jump across hosts to `(host_id, session_id, window_id, block_id)`.
+    JumpToHost {
+        host_id: String,
+        session_id: String,
+        window_id: String,
+        block_id: String,
+    },
+    /// Jump to highest-priority pane needing attention across all connected hosts.
+    JumpNextAttention,
+    /// Trigger lazy full hydration across all hosts when Goto picker opens.
+    HydrateAllForGoto,
     /// Execute a host control/layout command.
     Host(HostCommand),
     /// Execute multiple actions in order (e.g. yank + clear selection + return to live bottom).
@@ -269,6 +287,7 @@ pub enum InputAction {
 
 pub struct InputRouter {
     prefix: PrefixKey,
+    direct_chords: Vec<(DirectAction, DirectChord)>,
     close_confirm: String,
     mode: UiMode,
     kitty_enhanced: bool,
@@ -281,11 +300,17 @@ impl InputRouter {
     pub fn new(prefix: PrefixKey, close_confirm: String, kitty_enhanced: bool) -> Self {
         Self {
             prefix,
+            direct_chords: Vec::new(),
             close_confirm,
             mode: UiMode::Terminal,
             kitty_enhanced,
             forwarded_presses: HashSet::new(),
         }
+    }
+
+    pub fn with_direct_chords(mut self, chords: Vec<(DirectAction, DirectChord)>) -> Self {
+        self.direct_chords = chords;
+        self
     }
 
     pub fn mode(&self) -> &UiMode {
@@ -756,7 +781,7 @@ impl InputRouter {
         }
 
         match self.mode.clone() {
-            UiMode::Terminal => self.handle_terminal_key(event, norm_code),
+            UiMode::Terminal => self.handle_terminal_key(event, norm_code, snap),
             UiMode::Prefix => self.handle_prefix_key(event, norm_code, snap),
             UiMode::Navigate { .. } => self.handle_navigate_key(event, snap),
             UiMode::Resize => self.handle_resize_key(event, snap),
@@ -770,13 +795,46 @@ impl InputRouter {
         }
     }
 
-    fn handle_terminal_key(&mut self, event: KeyEvent, norm_code: KeyCode) -> InputAction {
+    fn handle_terminal_key(
+        &mut self,
+        event: KeyEvent,
+        norm_code: KeyCode,
+        snap: &HostSnapshot,
+    ) -> InputAction {
         if self.is_prefix(&event) {
             if event.kind == KeyEventKind::Repeat {
                 return InputAction::None;
             }
             self.mode = UiMode::Prefix;
             return InputAction::ModeChanged;
+        }
+        if event.kind == KeyEventKind::Press
+            && let Some(action) = self.match_direct_chord(&event)
+        {
+            return match action {
+                DirectAction::FocusLeft => InputAction::FocusDirection(NavDirection::Left),
+                DirectAction::FocusDown => InputAction::FocusDirection(NavDirection::Down),
+                DirectAction::FocusUp => InputAction::FocusDirection(NavDirection::Up),
+                DirectAction::FocusRight => InputAction::FocusDirection(NavDirection::Right),
+                DirectAction::ToggleSidebar => InputAction::ToggleSidebar,
+                DirectAction::Goto => {
+                    let initial_bid = snap
+                        .goto_entries
+                        .iter()
+                        .find(|e| e.is_active)
+                        .or_else(|| snap.goto_entries.first())
+                        .map(|e| e.block_id.clone());
+                    self.mode = UiMode::Goto {
+                        query: String::new(),
+                        searching: false,
+                        filter: GotoFilter::All,
+                        session_filter: None,
+                        selected_block_id: initial_bid,
+                    };
+                    InputAction::HydrateAllForGoto
+                }
+                DirectAction::NextAttention => InputAction::JumpNextAttention,
+            };
         }
         match key_event_to_rex_payload(&event, self.kitty_enhanced) {
             Some(payload) => {
@@ -787,6 +845,20 @@ impl InputRouter {
             }
             None => InputAction::None,
         }
+    }
+
+    fn match_direct_chord(&self, event: &KeyEvent) -> Option<DirectAction> {
+        let KeyCode::Char(c) = event.code else {
+            return None;
+        };
+        let lower = c.to_ascii_lowercase();
+        let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = event.modifiers.contains(KeyModifiers::ALT);
+        let shift = event.modifiers.contains(KeyModifiers::SHIFT);
+        self.direct_chords
+            .iter()
+            .find(|(_, ch)| ch.ctrl == ctrl && ch.alt == alt && ch.shift == shift && ch.ch == lower)
+            .map(|(act, _)| *act)
     }
 
     fn handle_prefix_key(
@@ -891,9 +963,9 @@ impl InputRouter {
                     session_filter: None,
                     selected_block_id: initial_bid,
                 };
-                InputAction::Host(HostCommand::HydrateAllForGoto)
+                InputAction::HydrateAllForGoto
             }
-            KeyCode::Char('a') if no_ctrl_alt => InputAction::Host(HostCommand::JumpNextAttention),
+            KeyCode::Char('a') if no_ctrl_alt => InputAction::JumpNextAttention,
             KeyCode::Char('x') if no_ctrl_alt => {
                 if let Some(target) = snap.target.as_ref() {
                     self.request_close_block(target.block_id.clone(), &target.block_label, snap)
@@ -1062,6 +1134,13 @@ impl InputRouter {
                     *selected_session_id = Some(snap.sessions[next].session_id.clone());
                 }
                 InputAction::ModeChanged
+            }
+            KeyCode::Tab if no_ctrl_alt => {
+                if snap.host_groups.len() > 1 {
+                    InputAction::ToggleHostCollapse(snap.host_id.clone())
+                } else {
+                    InputAction::None
+                }
             }
             KeyCode::Enter => {
                 let chosen = snap.sessions.get(cur_idx).map(|s| s.session_id.clone());
@@ -1620,13 +1699,14 @@ impl InputRouter {
                 }
                 KeyCode::Enter => {
                     if let Some(chosen) = entries.get(cur_idx) {
-                        let cmd = HostCommand::JumpTo {
+                        let act = InputAction::JumpToHost {
+                            host_id: chosen.host_id.clone(),
                             session_id: chosen.session_id.clone(),
                             window_id: chosen.window_id.clone(),
                             block_id: chosen.block_id.clone(),
                         };
                         self.mode = UiMode::Terminal;
-                        return InputAction::Host(cmd);
+                        return act;
                     }
                     *searching = false;
                 }
@@ -1673,13 +1753,14 @@ impl InputRouter {
             }
             KeyCode::Enter => {
                 if let Some(chosen) = entries.get(cur_idx) {
-                    let cmd = HostCommand::JumpTo {
+                    let act = InputAction::JumpToHost {
+                        host_id: chosen.host_id.clone(),
                         session_id: chosen.session_id.clone(),
                         window_id: chosen.window_id.clone(),
                         block_id: chosen.block_id.clone(),
                     };
                     self.mode = UiMode::Terminal;
-                    return InputAction::Host(cmd);
+                    return act;
                 }
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -2546,6 +2627,8 @@ mod tests {
         ];
         snap.goto_entries = vec![
             GotoEntry {
+                host_id: "local".into(),
+                host_label: "local".into(),
                 session_id: "s1".into(),
                 session_label: "work".into(),
                 window_id: "w1".into(),
@@ -2563,6 +2646,8 @@ mod tests {
                 is_active: true,
             },
             GotoEntry {
+                host_id: "local".into(),
+                host_label: "local".into(),
                 session_id: "s2".into(),
                 session_label: "side".into(),
                 window_id: "w2".into(),
@@ -2600,16 +2685,18 @@ mod tests {
             &snap,
         );
         match router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap) {
-            InputAction::Host(HostCommand::JumpTo {
+            InputAction::JumpToHost {
+                host_id,
                 session_id,
                 window_id,
                 block_id,
-            }) => {
+            } => {
+                assert_eq!(host_id, "local");
                 assert_eq!(session_id, "s2");
                 assert_eq!(window_id, "w2");
                 assert_eq!(block_id, "b2");
             }
-            other => panic!("expected JumpTo, got {other:?}"),
+            other => panic!("expected JumpToHost, got {other:?}"),
         }
     }
 

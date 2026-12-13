@@ -26,6 +26,49 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 pub type Socket = WebSocketStream<tokio_tungstenite::MaybeTlsStream<Box<dyn Io>>>;
 pub type ControlClient = AsyncRexClient<DetachedTransport>;
 
+/// Normalize an endpoint string from `hosts.list` (`unix://`, `/path`, `ws://`, `wss://`,
+/// `http://`, `https://`, or bare Tailscale/DNS hostname like `studio.tail1234.ts.net`) into a
+/// connectable endpoint string for `open_socket`. Returns `None` for unsupported schemes (e.g.
+/// bare `ssh://` until an SSH tunnel is forwarded).
+pub fn normalize_host_endpoint(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with("unix://") {
+        let path = s.strip_prefix("unix://").unwrap_or("");
+        return Path::new(path).exists().then(|| s.to_owned());
+    }
+    if s.starts_with('/') {
+        return Path::new(s).exists().then(|| format!("unix://{s}"));
+    }
+    if s.starts_with("ws://")
+        || s.starts_with("wss://")
+        || s.starts_with("http://")
+        || s.starts_with("https://")
+    {
+        return Some(s.to_owned());
+    }
+    if s.contains("://") {
+        return None;
+    }
+    // Bare hostname or host:port (e.g., Tailscale MagicDNS / HTTPS Rex server).
+    Some(format!("wss://{s}"))
+}
+
+/// Heuristic detection for remote authentication / pairing failures so the UI can surface clear
+/// `rex server pairing open` / `confirm` guidance instead of a generic reconnect loop.
+pub fn is_pairing_or_auth_error(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}").to_ascii_lowercase();
+    msg.contains("401")
+        || msg.contains("403")
+        || msg.contains("unauthorized")
+        || msg.contains("forbidden")
+        || msg.contains("pairing")
+        || msg.contains("unpaired")
+        || msg.contains("authentication")
+}
+
 /// Resolve the Rex endpoint from CLI override, config default, `REX_SERVER`, or default local Unix socket.
 pub fn resolve_endpoint(explicit: Option<&str>, config_default: &str) -> String {
     let raw = explicit

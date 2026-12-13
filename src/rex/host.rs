@@ -2,7 +2,8 @@ use crate::{
     clipboard,
     rex::{
         activity::{
-            BlockEvent, GotoEntry, StatusRecord, parse_block_event, parse_process_body,
+            BlockEvent, GotoEntry, ProgramState, StatusRecord, parse_block_event,
+            parse_process_body,
         },
         input_queue::InputQueue,
         prompt::{MIN_PROMPT_API, RexPrompt, RexPromptAnswer, parse_prompt_requested},
@@ -23,6 +24,8 @@ use rexrs::api::{
     client::{Keymap, Reply, ReplyError, UndoClose},
     data::Connect as DataConnect,
     focus_history::Reverse as FocusHistoryReverseReq,
+    hosts::List as HostsList,
+    server::Status as ServerStatus,
     session::{
         Attach, Bootstrap, BootstrapDataTicket, Bounds, CloseWindow, Create, CreateInitialWindow,
         DescribeBlock, Destroy, DisownBlock, FloatBlock, FocusBlock, List as SessionList,
@@ -86,15 +89,45 @@ pub enum ConnectionStatus {
     Connected,
     Stale,
     Reconnecting(String),
+    NeedsPairing(String),
     NoServer(String),
+}
+
+/// Remote host entry discovered via `hosts.list` on the primary Rex server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredHost {
+    pub id: String,
+    pub label: String,
+    pub endpoints: Vec<String>,
+    pub host_id: Option<String>,
+}
+
+/// Sidebar host group item (populated by `HostManager` in multi-host mode or single-entry in
+/// single-host mode).
+#[derive(Clone, Debug)]
+pub struct HostGroupItem {
+    pub host_id: String,
+    pub label: String,
+    pub endpoint: String,
+    pub status: ConnectionStatus,
+    pub active: bool,
+    pub collapsed: bool,
+    pub sessions: Vec<SessionItem>,
+    pub state: ProgramState,
+    pub attention_count: usize,
 }
 
 /// Owned snapshot delivered from the per-host `LocalSet` thread to the Render OS thread over a
 /// latest-wins watch channel. Frames are wrapped in `Arc` to avoid deep-cloning cell grids.
 #[derive(Clone, Debug)]
 pub struct HostSnapshot {
+    pub host_id: String,
+    pub host_label: String,
     pub endpoint: String,
+    pub server_host_id: Option<String>,
     pub status: ConnectionStatus,
+    pub discovered_hosts: Vec<DiscoveredHost>,
+    pub host_groups: Vec<HostGroupItem>,
     pub sessions: Vec<SessionItem>,
     pub windows: Vec<WindowTab>,
     pub layout_root: Option<ViewLayoutNode>,
@@ -128,9 +161,18 @@ pub struct HostSnapshot {
 
 impl HostSnapshot {
     pub fn initial(endpoint: String) -> Self {
+        Self::initial_for_host("local".to_owned(), "local".to_owned(), endpoint)
+    }
+
+    pub fn initial_for_host(host_id: String, host_label: String, endpoint: String) -> Self {
         Self {
+            host_id,
+            host_label,
             endpoint,
+            server_host_id: None,
             status: ConnectionStatus::Connecting,
+            discovered_hosts: Vec::new(),
+            host_groups: Vec::new(),
             sessions: Vec::new(),
             windows: Vec::new(),
             layout_root: None,
@@ -326,8 +368,11 @@ pub enum HostCommand {
 
 #[derive(Clone, Debug)]
 pub struct HostConfig {
+    pub host_id: String,
+    pub host_label: String,
     pub endpoint: String,
     pub autostart: bool,
+    pub discover_hosts: bool,
     pub preferred_session: Option<String>,
     pub preferred_window: Option<String>,
     pub prefix_spec: String,
@@ -346,18 +391,32 @@ pub struct HostHandle {
 
 impl HostHandle {
     pub fn spawn(config: HostConfig) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (snapshot_tx, snapshot_rx) =
-            watch::channel(HostSnapshot::initial(config.endpoint.clone()));
+        Self::spawn_with_wake(config, None)
+    }
 
+    pub fn spawn_with_wake(
+        config: HostConfig,
+        wake_tx: Option<mpsc::UnboundedSender<String>>,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (snapshot_tx, snapshot_rx) = watch::channel(HostSnapshot::initial_for_host(
+            config.host_id.clone(),
+            config.host_label.clone(),
+            config.endpoint.clone(),
+        ));
+
+        let thread_name = format!("rtui-host-{}", config.host_label.chars().take(12).collect::<String>());
         let join = thread::Builder::new()
-            .name("rtui-host".to_owned())
+            .name(thread_name)
             .spawn(move || {
                 if let Err(err) = install_thread_local_kitty_decoder() {
                     let mut snap = snapshot_tx.borrow().clone();
                     snap.status =
                         ConnectionStatus::NoServer(format!("Kitty decoder init failed: {err:#}"));
                     let _ = snapshot_tx.send(snap);
+                    if let Some(ref w) = wake_tx {
+                        let _ = w.send(config.host_id.clone());
+                    }
                     return;
                 }
                 let rt = match tokio::runtime::Builder::new_current_thread()
@@ -370,11 +429,14 @@ impl HostHandle {
                         snap.status =
                             ConnectionStatus::NoServer(format!("tokio runtime failed: {err:#}"));
                         let _ = snapshot_tx.send(snap);
+                        if let Some(ref w) = wake_tx {
+                            let _ = w.send(config.host_id.clone());
+                        }
                         return;
                     }
                 };
                 let local = LocalSet::new();
-                rt.block_on(local.run_until(run_host_loop(config, cmd_rx, snapshot_tx)));
+                rt.block_on(local.run_until(run_host_loop(config, cmd_rx, snapshot_tx, wake_tx)));
             })
             .expect("failed to spawn rtui-host thread");
 
@@ -503,6 +565,7 @@ async fn run_host_loop(
     config: HostConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<HostCommand>,
     snapshot_tx: watch::Sender<HostSnapshot>,
+    wake_tx: Option<mpsc::UnboundedSender<String>>,
 ) {
     let mut backoff = Duration::from_millis(250);
     let mut reconnect_token: Option<String> = None;
@@ -515,17 +578,21 @@ async fn run_host_loop(
     loop {
         publish_status(
             &snapshot_tx,
+            &config.host_id,
             &config.endpoint,
             ConnectionStatus::Connecting,
             &mut frame_seq,
+            wake_tx.as_ref(),
         );
 
         if let Err(err) = transport::ensure_local_server(&config.endpoint, config.autostart).await {
             publish_status(
                 &snapshot_tx,
+                &config.host_id,
                 &config.endpoint,
                 ConnectionStatus::NoServer(format!("{err:#}")),
                 &mut frame_seq,
+                wake_tx.as_ref(),
             );
             loop {
                 match cmd_rx.recv().await {
@@ -568,6 +635,7 @@ async fn run_host_loop(
                     client,
                     &mut cmd_rx,
                     &snapshot_tx,
+                    wake_tx.as_ref(),
                     &mut desired_viewports,
                     &mut frame_seq,
                     &mut notification_seq,
@@ -579,11 +647,18 @@ async fn run_host_loop(
                 }
             }
             Err(err) => {
+                let status = if transport::is_pairing_or_auth_error(&err) {
+                    ConnectionStatus::NeedsPairing(format!("{err:#}"))
+                } else {
+                    ConnectionStatus::Reconnecting(format!("{err:#}"))
+                };
                 publish_status(
                     &snapshot_tx,
+                    &config.host_id,
                     &config.endpoint,
-                    ConnectionStatus::Reconnecting(format!("{err:#}")),
+                    status,
                     &mut frame_seq,
+                    wake_tx.as_ref(),
                 );
             }
         }
@@ -614,9 +689,11 @@ async fn run_host_loop(
 
 fn publish_status(
     snapshot_tx: &watch::Sender<HostSnapshot>,
+    host_id: &str,
     endpoint: &str,
     status: ConnectionStatus,
     frame_seq: &mut u64,
+    wake_tx: Option<&mpsc::UnboundedSender<String>>,
 ) {
     *frame_seq += 1;
     let mut snap = snapshot_tx.borrow().clone();
@@ -624,6 +701,9 @@ fn publish_status(
     snap.status = status;
     snap.frame_seq = *frame_seq;
     let _ = snapshot_tx.send(snap);
+    if let Some(w) = wake_tx {
+        let _ = w.send(host_id.to_owned());
+    }
 }
 
 async fn call_timed<M: rexrs::api::Method>(
@@ -646,8 +726,12 @@ async fn call_with_seq_timed<M: rexrs::api::Method>(
         .map_err(Into::into)
 }
 
-#[derive(Default)]
 struct SideChannels {
+    host_id: String,
+    host_label: String,
+    server_host_id: Option<String>,
+    discovered_hosts: Vec<DiscoveredHost>,
+    wake_tx: Option<mpsc::UnboundedSender<String>>,
     notifications: VecDeque<(u64, String, Instant)>,
     clipboard: VecDeque<(u64, String, Instant)>,
     active_prompt: Option<RexPrompt>,
@@ -659,6 +743,7 @@ async fn run_connected_session(
     mut client: ControlClient,
     cmd_rx: &mut mpsc::UnboundedReceiver<HostCommand>,
     snapshot_tx: &watch::Sender<HostSnapshot>,
+    wake_tx: Option<&mpsc::UnboundedSender<String>>,
     desired_viewports: &mut DesiredViewports,
     frame_seq: &mut u64,
     notification_seq: &mut u64,
@@ -677,7 +762,16 @@ async fn run_connected_session(
     let mut is_stale = false;
     let mut shadowed_bindings: Vec<String> = Vec::new();
     let mut notice: Option<(String, Instant)> = None;
-    let mut channels = SideChannels::default();
+    let mut channels = SideChannels {
+        host_id: config.host_id.clone(),
+        host_label: config.host_label.clone(),
+        server_host_id: None,
+        discovered_hosts: Vec::new(),
+        wake_tx: wake_tx.cloned(),
+        notifications: VecDeque::new(),
+        clipboard: VecDeque::new(),
+        active_prompt: None,
+    };
     let mut pending_border_resizes: HashMap<BorderKey, PendingBorderResize> = HashMap::new();
     let mut border_resize_at: Option<Instant> = None;
     let mut pending_mouse_motion: HashMap<String, Value> = HashMap::new();
@@ -704,9 +798,11 @@ async fn run_connected_session(
         Err(err) => {
             publish_status(
                 snapshot_tx,
+                &config.host_id,
                 &config.endpoint,
                 ConnectionStatus::Reconnecting(format!("bootstrap failed: {err:#}")),
                 frame_seq,
+                wake_tx,
             );
             return false;
         }
@@ -801,9 +897,16 @@ async fn run_connected_session(
         frame_seq,
     );
 
-    // Fetch server keymap and queue background `SessionView` fetches (NEVER `Attach` background
-    // sessions, keeping rtui out of their ownership handoff queue per DESIGN §3).
+    // Fetch server keymap, server.status (for local host_id deduplication), hosts.list (when
+    // multi-host discovery is enabled), and queue background `SessionView` fetches (NEVER `Attach`
+    // background sessions, keeping rtui out of their ownership handoff queue per DESIGN §3).
     refresh_shadowed_bindings(&mut client, &config.prefix_spec, &mut shadowed_bindings).await;
+    if let Ok(st) = call_timed(&mut client, ServerStatus::new()).await {
+        channels.server_host_id = st.host_id;
+    }
+    if config.discover_hosts {
+        refresh_discovered_hosts(&mut client, &mut channels.discovered_hosts).await;
+    }
     for s in &state.sessions {
         if !state.views.contains_key(&s.session_id) {
             bg_view_queue.push_back(s.session_id.clone());
@@ -957,9 +1060,11 @@ async fn run_connected_session(
                         input_queue.clear_on_disconnect();
                         publish_status(
                             snapshot_tx,
+                            &config.host_id,
                             &config.endpoint,
                             ConnectionStatus::Reconnecting(format!("{err:#}")),
                             frame_seq,
+                            wake_tx,
                         );
                         return false;
                     }
@@ -2866,6 +2971,9 @@ async fn handle_control_event(
         "keymap_changed" => {
             refresh_shadowed_bindings(client, prefix_spec, shadowed_bindings).await;
         }
+        "hosts_changed" => {
+            refresh_discovered_hosts(client, &mut channels.discovered_hosts).await;
+        }
         "block_event" => {
             let now = Instant::now();
             if let Some((block_id, block_ev)) = parse_block_event(&ev.payload, now) {
@@ -3416,10 +3524,39 @@ fn publish_snapshot(
         .as_ref()
         .and_then(|t| stream_errors.get(&t.block_id).cloned());
 
-    let _ = snapshot_tx.send(HostSnapshot {
+    let mut goto_entries = state.goto_entries(now);
+    for entry in &mut goto_entries {
+        entry.host_id = channels.host_id.clone();
+        entry.host_label = channels.host_label.clone();
+    }
+    let sessions = state.session_items(now);
+    let host_state = sessions
+        .iter()
+        .map(|s| s.state)
+        .max()
+        .unwrap_or(ProgramState::Idle);
+    let host_attention: usize = sessions.iter().map(|s| s.attention_count).sum();
+    let host_groups = vec![HostGroupItem {
+        host_id: channels.host_id.clone(),
+        label: channels.host_label.clone(),
         endpoint: endpoint.to_owned(),
+        status: status.clone(),
+        active: true,
+        collapsed: false,
+        sessions: sessions.clone(),
+        state: host_state,
+        attention_count: host_attention,
+    }];
+
+    let _ = snapshot_tx.send(HostSnapshot {
+        host_id: channels.host_id.clone(),
+        host_label: channels.host_label.clone(),
+        endpoint: endpoint.to_owned(),
+        server_host_id: channels.server_host_id.clone(),
         status,
-        sessions: state.session_items(now),
+        discovered_hosts: channels.discovered_hosts.clone(),
+        host_groups,
+        sessions,
         windows: state.window_tabs(now),
         layout_root: state.active_layout_root(),
         zoomed_block_id: state.active_zoomed_block_id(),
@@ -3436,7 +3573,7 @@ fn publish_snapshot(
         stream_error: err_for_target,
         input_stalled,
         shadowed_bindings: shadowed_bindings.to_vec(),
-        goto_entries: state.goto_entries(now),
+        goto_entries,
         recent_notifications: channels.notifications.clone(),
         recent_clipboard: channels.clipboard.clone(),
         active_prompt: channels.active_prompt.clone(),
@@ -3444,6 +3581,38 @@ fn publish_snapshot(
         view_revision: state.active_view_revision(),
         frame_seq: *frame_seq,
     });
+    if let Some(ref w) = channels.wake_tx {
+        let _ = w.send(channels.host_id.clone());
+    }
+}
+
+async fn refresh_discovered_hosts(
+    client: &mut ControlClient,
+    discovered: &mut Vec<DiscoveredHost>,
+) {
+    let Ok(resp) = call_timed(client, HostsList::new()).await else {
+        return;
+    };
+    *discovered = resp
+        .hosts
+        .into_iter()
+        .filter_map(|h| {
+            let label = h.label.trim().to_owned();
+            if label.is_empty() || h.endpoints.is_empty() {
+                return None;
+            }
+            let id = h
+                .id
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("host:{}", label.to_ascii_lowercase()));
+            Some(DiscoveredHost {
+                id,
+                label,
+                endpoints: h.endpoints,
+                host_id: h.host_id,
+            })
+        })
+        .collect();
 }
 
 /// Extract text for a yank operation, using Rex `com.superlogical.terminal.format` (`area` on

@@ -7,7 +7,7 @@ use rtui::{
     input::keys::key_event_to_rex_payload,
     rex::{
         activity::{BlockedKind, ProgramState, TerminalProgress},
-        host::{ConnectionStatus, HostCommand, HostConfig, HostHandle},
+        host::{ConnectionStatus, HostCommand, HostConfig, HostHandle, YankScope},
         transport::{ControlClient, connect_control, default_local_endpoint, default_socket_path},
     },
 };
@@ -58,8 +58,11 @@ async fn live_rex_vertical_slice_roundtrip() {
 
 async fn run_roundtrip(endpoint: &str, session_id: &str) -> Result<(), String> {
     let mut host = HostHandle::spawn(HostConfig {
+        host_id: "local".to_owned(),
+        host_label: "local".to_owned(),
         endpoint: endpoint.to_owned(),
         autostart: false,
+        discover_hosts: false,
         preferred_session: Some(session_id.to_owned()),
         preferred_window: None,
         prefix_spec: "ctrl+b".to_owned(),
@@ -194,8 +197,11 @@ async fn live_rex_multipane_split_zoom_and_tabs() {
 
 async fn run_m2_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
     let mut host = HostHandle::spawn(HostConfig {
+        host_id: "local".to_owned(),
+        host_label: "local".to_owned(),
         endpoint: endpoint.to_owned(),
         autostart: false,
+        discover_hosts: false,
         preferred_session: Some(session_id.to_owned()),
         preferred_window: None,
         prefix_spec: "ctrl+b".to_owned(),
@@ -383,8 +389,11 @@ async fn live_rex_osc7501_activity_rollup_and_attention_jump() {
 
 async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
     let mut host = HostHandle::spawn(HostConfig {
+        host_id: "local".to_owned(),
+        host_label: "local".to_owned(),
         endpoint: endpoint.to_owned(),
         autostart: false,
+        discover_hosts: false,
         preferred_session: Some(session_id.to_owned()),
         preferred_window: None,
         prefix_spec: "ctrl+b".to_owned(),
@@ -513,5 +522,213 @@ async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
     if !jumped {
         return Err("JumpNextAttention did not jump back to blocked pane".into());
     }
+    Ok(())
+}
+
+/// Live Milestone 4 test: verifies `Yank(Screen)` produces clipboard output, `FloatBlock` moves
+/// a pane into a floating layer (`floating_layers`), `SetLayerState(minimized)` toggles
+/// minimization, `ResizeLayer` updates bounds, and `FocusHistoryReverse` runs cleanly.
+#[tokio::test]
+async fn live_rex_m4_yank_floating_layers_and_focus_history() {
+    let sock = default_socket_path();
+    if !sock.exists() {
+        return;
+    }
+    let endpoint = default_local_endpoint();
+    let Ok(mut admin) = connect_control(&endpoint, "rtui-m4-admin", None).await else {
+        return;
+    };
+
+    let mut create = Create::new();
+    create.label = Some("rtui-m4-test".to_owned());
+    create.initial_windows = vec![CreateInitialWindow::new().layout(Layout::shell())];
+    let created = admin.call(create).await.expect("create m4 test session");
+    let session_id = created.session_id;
+
+    let res = run_m4_flow(&endpoint, &session_id).await;
+    let cleanup = attach_and_destroy(admin, &session_id).await;
+    cleanup.unwrap();
+    res.unwrap();
+}
+
+async fn run_m4_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
+    let mut host = HostHandle::spawn(HostConfig {
+        host_id: "local".to_owned(),
+        host_label: "local".to_owned(),
+        endpoint: endpoint.to_owned(),
+        autostart: false,
+        discover_hosts: true,
+        preferred_session: Some(session_id.to_owned()),
+        preferred_window: None,
+        prefix_spec: "ctrl+b".to_owned(),
+        done_badge_ttl_secs: 3600,
+        osc52_clipboard: true,
+        osc52_max_bytes: 65_536,
+        client_label: "rtui-m4-test".to_owned(),
+    });
+
+    // Wait for initial pane.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let snap = host.latest();
+        if snap.status == ConnectionStatus::Connected && snap.frame.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let snap0 = host.latest();
+    let b1 = snap0
+        .target
+        .as_ref()
+        .ok_or_else(|| "missing initial target".to_owned())?
+        .block_id
+        .clone();
+
+    // Emit known marker and yank visible screen -> must populate `recent_clipboard`.
+    host.send(HostCommand::Paste("printf '%s_%s\\n' M4 YANK".to_owned()));
+    let enter =
+        key_event_to_rex_payload(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false)
+            .unwrap();
+    host.send(HostCommand::Key(enter));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if host.latest().frame.as_deref().is_some_and(|f| {
+            f.cells.iter().any(|row| {
+                row.iter()
+                    .map(|c| c.text.as_str())
+                    .collect::<String>()
+                    .contains("M4_YANK")
+            })
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    host.send(HostCommand::Yank {
+        block_id: b1.clone(),
+        scope: YankScope::Screen,
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut yanked_ok = false;
+    while Instant::now() < deadline {
+        if host
+            .latest()
+            .recent_clipboard
+            .iter()
+            .any(|(_, text, _)| text.contains("M4_YANK"))
+        {
+            yanked_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    if !yanked_ok {
+        host.shutdown();
+        return Err("expected Yank(Screen) to populate recent_clipboard with M4_YANK".into());
+    }
+
+    // Split so tiled layer still has a visible pane when we minimize the floated pane.
+    host.send(HostCommand::Split {
+        direction: SplitDirection::Horizontal,
+        side: Side::After,
+    });
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        if host.latest().panes.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let b2 = host
+        .latest()
+        .target
+        .as_ref()
+        .ok_or_else(|| "missing target after split".to_owned())?
+        .block_id
+        .clone();
+
+    // Float b2 -> expect 1 visible floating layer.
+    host.send(HostCommand::FloatBlock {
+        block_id: b2.clone(),
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut layer_id: Option<String> = None;
+    while Instant::now() < deadline {
+        if let Some(l) = host.latest().floating_layers.first() {
+            layer_id = Some(l.layer_id.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let Some(lid) = layer_id else {
+        host.shutdown();
+        return Err("expected FloatBlock to create a floating layer".into());
+    };
+
+    // Minimize -> restore floating layer.
+    host.send(HostCommand::SetLayerState {
+        layer_id: lid.clone(),
+        minimized: true,
+        focus: false,
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if host
+            .latest()
+            .floating_layers
+            .iter()
+            .any(|l| l.layer_id == lid && l.minimized)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    if !host
+        .latest()
+        .floating_layers
+        .iter()
+        .any(|l| l.layer_id == lid && l.minimized)
+    {
+        host.shutdown();
+        return Err("expected SetLayerState(minimized=true) to minimize floating layer".into());
+    }
+
+    host.send(HostCommand::SetLayerState {
+        layer_id: lid.clone(),
+        minimized: false,
+        focus: true,
+    });
+    host.send(HostCommand::ResizeLayer {
+        layer_id: lid.clone(),
+        bounds: [0.2, 0.2, 0.5, 0.5],
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if host.latest().floating_layers.iter().any(|l| {
+            l.layer_id == lid && !l.minimized && (l.bounds[0] - 0.2).abs() < 0.02
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let final_layer = host
+        .latest()
+        .floating_layers
+        .into_iter()
+        .find(|l| l.layer_id == lid);
+    if !final_layer
+        .as_ref()
+        .is_some_and(|l| !l.minimized && (l.bounds[0] - 0.2).abs() < 0.02)
+    {
+        host.shutdown();
+        return Err(format!(
+            "expected restored & resized floating layer, got {final_layer:?}"
+        ));
+    }
+
+    // FocusHistoryReverse should execute cleanly without error/crash.
+    host.send(HostCommand::FocusHistoryReverse);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    host.shutdown();
     Ok(())
 }

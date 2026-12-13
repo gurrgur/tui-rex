@@ -143,6 +143,18 @@ pub fn draw_workspace(
 
     let mut pane_cursor: Option<OuterCursor> = None;
     match &snap.status {
+        ConnectionStatus::NeedsPairing(err) => {
+            draw_notice(
+                f,
+                layout.viewport_rect,
+                "Pairing Required",
+                &format!(
+                    "Host `{}` requires device pairing.\n\n{}\n\nOn the remote host, run:\n  rex server pairing open\nThen confirm the request with:\n  rex server pairing confirm <device_id>\n\nPress `r` to retry or select another host in the sidebar.",
+                    sanitize_label(&snap.host_label, 48),
+                    sanitize_label(err, 200),
+                ),
+            );
+        }
         ConnectionStatus::NoServer(err) => {
             draw_notice(
                 f,

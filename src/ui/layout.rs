@@ -64,13 +64,21 @@ pub struct TabSlot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidebarHostSlot {
+    pub host_id: String,
+    pub rect: Rect,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SidebarRowSlot {
+    pub host_id: String,
     pub session_id: String,
     pub rect: Rect,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GotoRowSlot {
+    pub host_id: String,
     pub session_id: String,
     pub window_id: String,
     pub block_id: String,
@@ -123,6 +131,7 @@ pub struct ComputedLayout {
     /// Clickable tab-bar chips for minimized floating layers.
     pub minimized_layer_chips: Vec<MinimizedLayerChipSlot>,
     pub tabs: Vec<TabSlot>,
+    pub sidebar_hosts: Vec<SidebarHostSlot>,
     pub sidebar_rows: Vec<SidebarRowSlot>,
     pub goto_rows: Vec<GotoRowSlot>,
     pub context_menu_rect: Option<Rect>,

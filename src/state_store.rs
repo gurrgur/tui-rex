@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 #[serde(default)]
 pub struct UiStateStore {
     pub last_endpoint: Option<String>,
+    pub last_host_id: Option<String>,
     pub last_session_id: Option<String>,
     pub last_window_id: Option<String>,
     pub sidebar_visible: Option<bool>,
@@ -72,6 +73,7 @@ mod tests {
 
         let st = UiStateStore {
             last_endpoint: Some("unix:///tmp/rex.sock".into()),
+            last_host_id: Some("local".into()),
             last_session_id: Some("session:1".into()),
             last_window_id: Some("window:2".into()),
             sidebar_visible: Some(false),

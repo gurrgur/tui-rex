@@ -84,6 +84,13 @@ pub fn draw_tab_bar(
             " RECONNECTING ".to_owned(),
             Style::default().fg(Color::Black).bg(Color::Yellow),
         )),
+        ConnectionStatus::NeedsPairing(_) => chips.push((
+            " PAIR ".to_owned(),
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        )),
         ConnectionStatus::NoServer(_) => chips.push((
             " OFFLINE ".to_owned(),
             Style::default().fg(Color::White).bg(Color::Red),

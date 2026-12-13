@@ -292,6 +292,7 @@ fn draw_goto_overlay(
                     let is_sel = *idx == clamped_sel;
                     let row_rect = Rect::new(inner.x, y, inner.width, 1);
                     layout.goto_rows.push(GotoRowSlot {
+                        host_id: entry.host_id.clone(),
                         session_id: entry.session_id.clone(),
                         window_id: entry.window_id.clone(),
                         block_id: entry.block_id.clone(),
@@ -374,10 +375,17 @@ fn draw_goto_overlay(
             .as_deref()
             .map(|m| format!(" · {m}"))
             .unwrap_or_default();
-        format!(
-            "{} · {} · {}{msg}",
-            sel.session_label, sel.window_label, cwd
-        )
+        if snap.host_groups.len() > 1 {
+            format!(
+                "{} · {} · {} · {}{msg}",
+                sel.host_label, sel.session_label, sel.window_label, cwd
+            )
+        } else {
+            format!(
+                "{} · {} · {}{msg}",
+                sel.session_label, sel.window_label, cwd
+            )
+        }
     } else {
         "Enter: jump · Esc: close".to_owned()
     };

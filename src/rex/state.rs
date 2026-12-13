@@ -870,6 +870,8 @@ impl HostState {
                             .or_else(|| summary.title.clone())
                             .unwrap_or_else(|| short_id(&bid));
                         out.push(GotoEntry {
+                            host_id: String::new(),
+                            host_label: String::new(),
                             session_id: sid.clone(),
                             session_label: session_label.clone(),
                             window_id: wid.clone(),

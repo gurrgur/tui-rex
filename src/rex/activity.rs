@@ -808,6 +808,8 @@ impl GotoFilter {
 /// Flattened block row for the Goto picker (`prefix+g`) and `prefix+a` attention queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GotoEntry {
+    pub host_id: String,
+    pub host_label: String,
     pub session_id: String,
     pub session_label: String,
     pub window_id: String,
@@ -833,7 +835,8 @@ impl GotoEntry {
         if q.is_empty() {
             return Some(0);
         }
-        let fields: [String; 7] = [
+        let fields: [String; 8] = [
+            self.host_label.to_lowercase(),
             self.session_label.to_lowercase(),
             self.window_label.to_lowercase(),
             self.block_label.to_lowercase(),
@@ -1018,6 +1021,8 @@ mod tests {
     #[test]
     fn goto_match_score_does_not_match_across_field_boundaries() {
         let entry = GotoEntry {
+            host_id: "local".into(),
+            host_label: "local".into(),
             session_id: "s1".into(),
             session_label: "alpha".into(),
             window_id: "w1".into(),

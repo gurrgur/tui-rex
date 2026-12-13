@@ -121,11 +121,12 @@ impl MouseController {
                             .find(|r| rect_contains(r.rect, col, row))
                         {
                             router.close_overlay();
-                            actions.push(InputAction::Host(HostCommand::JumpTo {
+                            actions.push(InputAction::JumpToHost {
+                                host_id: row_hit.host_id.clone(),
                                 session_id: row_hit.session_id.clone(),
                                 window_id: row_hit.window_id.clone(),
                                 block_id: row_hit.block_id.clone(),
-                            }));
+                            });
                         }
                     }
                     _ => {}
@@ -215,15 +216,27 @@ impl MouseController {
                 return MouseOutcome::None;
             }
 
-            // 2. Sidebar session row click.
+            // 2a. Sidebar host group header click -> collapse/expand host.
+            if let Some(host_hit) = layout
+                .sidebar_hosts
+                .iter()
+                .find(|h| rect_contains(h.rect, col, row))
+            {
+                return MouseOutcome::Actions(vec![InputAction::ToggleHostCollapse(
+                    host_hit.host_id.clone(),
+                )]);
+            }
+
+            // 2b. Sidebar session row click (supports cross-host switching).
             if let Some(hit) = layout
                 .sidebar_rows
                 .iter()
                 .find(|r| rect_contains(r.rect, col, row))
             {
-                return MouseOutcome::Actions(vec![InputAction::Host(HostCommand::SelectSession(
-                    hit.session_id.clone(),
-                ))]);
+                return MouseOutcome::Actions(vec![InputAction::SelectHostSession {
+                    host_id: hit.host_id.clone(),
+                    session_id: hit.session_id.clone(),
+                }]);
             }
 
             // 3. Top tab bar `+` button or tab pill click.
