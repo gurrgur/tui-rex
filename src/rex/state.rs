@@ -159,6 +159,7 @@ pub struct SessionItem {
 pub struct WindowTab {
     pub window_id: String,
     pub label: String,
+    pub named: bool,
     pub active: bool,
     pub zoomed: bool,
     pub pane_count: usize,
@@ -783,13 +784,9 @@ impl HostState {
         let active_wid = self.active_window_id.as_deref();
         view.windows
             .iter()
-            .filter_map(|w| {
+            .zip(self.window_titles(view, now))
+            .filter_map(|(w, (label, named))| {
                 let wid = w.window_id.clone()?;
-                let label = w
-                    .label
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| short_id(&wid));
                 let pane_count: usize = w.layers.iter().map(|l| l.blocks.len()).sum();
                 let summaries: Vec<_> = w
                     .layers
@@ -818,6 +815,7 @@ impl HostState {
                     active: active_wid == Some(wid.as_str()),
                     window_id: wid,
                     label,
+                    named,
                     zoomed,
                     pane_count,
                     state: rollup.state,
@@ -892,6 +890,53 @@ impl HostState {
         map
     }
 
+    fn window_titles(&self, view: &ViewResponse, now: Instant) -> Vec<(String, bool)> {
+        let titles: Vec<_> = view.windows.iter().map(|window| {
+            if let Some(label) = manual_window_label(window) {
+                return (label.to_owned(), None, true);
+            }
+            // Server block order, not focus order; a focus change must not rename the tab.
+            let summaries: Vec<_> = tiled_layer(window).into_iter()
+                .flat_map(|l| &l.blocks)
+                .filter_map(|b| b.block_id.as_deref())
+                .map(|id| self.activity.summary(id, now))
+                .collect();
+            let paths = summaries.iter().filter_map(|p| p.cwd.as_deref());
+            if let Some(path) = tab_directory(paths) {
+                let label = path.rsplit('/').next().unwrap_or(path).to_owned();
+                return (label, Some(path.to_owned()), false);
+            }
+            let name = summaries.iter().find_map(|p| {
+                p.app_name.as_deref().filter(|s| !s.trim().is_empty())
+                    .or_else(|| p.process_name.as_deref().filter(|s| !s.trim().is_empty()))
+            });
+            (name.unwrap_or("Tab").to_owned(), None, false)
+        }).collect();
+        titles.iter().enumerate().map(|(index, (label, path, named))| {
+            let collision = |candidate: &str| titles.iter().enumerate().any(|(i, (other, other_path, _))| {
+                if i == index { return false; }
+                candidate == other || other_path.as_deref().is_some_and(|p| {
+                    p == candidate || p.strip_suffix(candidate).is_some_and(|prefix| prefix.ends_with('/'))
+                })
+            });
+            if !named && collision(label) {
+                if let Some(path) = path {
+                    let parts = path.trim_start_matches('/');
+                    for (i, _) in parts.rmatch_indices('/') {
+                        let parent = &parts[..i];
+                        let start = parent.rfind('/').map_or(0, |j| j + 1);
+                        let candidate = &parts[start..];
+                        if !collision(candidate) {
+                            return (candidate.to_owned(), false);
+                        }
+                    }
+                }
+                return (format!("{label} #{}", index + 1), false);
+            }
+            (label.clone(), *named)
+        }).collect()
+    }
+
     /// Build the global Goto picker inventory (every block across tiled and floating layers of all
     /// sessions, grouped by session order so split and floating panes are never hidden).
     pub fn goto_entries(&self, now: Instant) -> Vec<GotoEntry> {
@@ -902,15 +947,10 @@ impl HostState {
             let Some(view) = self.views.get(&sid) else {
                 continue;
             };
-            for win in &view.windows {
+            for (win, (window_label, _)) in view.windows.iter().zip(self.window_titles(view, now)) {
                 let Some(wid) = win.window_id.clone() else {
                     continue;
                 };
-                let window_label = win
-                    .label
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| short_id(&wid));
                 for layer in &win.layers {
                     for b in &layer.blocks {
                         let Some(bid) = b.block_id.clone() else {
@@ -1174,6 +1214,35 @@ fn first_visible_block_in_window(win: &Window) -> Option<&LayerBlock> {
         .next()
 }
 
+fn manual_window_label(window: &Window) -> Option<&str> {
+    let label = window.label.as_deref()?.trim();
+    // Rex stamps shell windows with "Shell" and a cleared name with "Window <short ID>".
+    let generated = label == "Shell" || label.strip_prefix("Window ").is_some_and(|suffix| {
+        suffix.len() >= 6 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            && window.window_id.as_deref().is_some_and(|id| id.contains(suffix))
+    });
+    (!label.is_empty() && !generated).then_some(label)
+}
+
+/// Find a shared workspace directory without probing the server filesystem.
+fn tab_directory<'a>(paths: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    use std::path::Path;
+
+    let mut paths = paths.map(|p| p.trim_end_matches('/')).filter(|p| !p.is_empty() && *p != "~");
+    let first = paths.next()?;
+    let mut common = Path::new(first);
+    for path in paths {
+        while !Path::new(path).starts_with(common) {
+            let Some(parent) = common.parent() else { return Some(first) };
+            common = parent;
+        }
+    }
+    let useful = common.file_name().is_some()
+        && !matches!(common.to_str(), Some("~" | "/home" | "/Users"))
+        && !matches!(common.parent().and_then(Path::to_str), Some("/home" | "/Users"));
+    common.to_str().filter(|_| useful).or(Some(first))
+}
+
 fn pane_display_label<'a>(
     label: Option<&'a str>,
     creator: Option<&str>,
@@ -1222,6 +1291,48 @@ mod tests {
         assert!(floors.accept_block_read("b1", "status", 95));
         assert!(!floors.accept_block_report("b1", "status", 95));
         assert!(floors.accept_block_report("b1", "status", 96));
+    }
+
+    #[test]
+    fn tab_names_use_shared_cwd_disambiguation_and_manual_overrides() {
+        let now = Instant::now();
+        let mut state = HostState::new(3600);
+        let window = |id: &str, label: Option<&str>, blocks: &[&str]| Window {
+            window_id: Some(id.into()),
+            label: label.map(str::to_owned),
+            layers: vec![Layer {
+                kind: "tiled".into(),
+                blocks: blocks.iter().map(|id| LayerBlock {
+                    block_id: Some((*id).into()),
+                    ..Default::default()
+                }).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let view = ViewResponse {
+            windows: vec![
+                window("w1", Some("Shell"), &["b1", "b2"]),
+                window("window:89abcdef", Some("Window 89abcdef"), &["b3"]),
+                window("w3", Some("Review"), &["b4"]),
+                window("w4", None, &["b5"]),
+                window("w5", None, &[]),
+            ],
+            ..Default::default()
+        };
+        for (block, pwd) in [("b1", "/home/me/work/rtui/src"), ("b2", "/home/me/work/rtui/tests"), ("b3", "/home/me/scratch/rtui"), ("b4", "/home/me/work/ignored")] {
+            state.activity.hydrate_pwd(block, Some(pwd.into()));
+        }
+        state.activity.hydrate_status("b5", &[(String::new(), StatusRecord::parse(&json!({"app":"pi", "state":"working"}), true, now))]);
+        state.apply_view("s1", view, 1);
+        state.active_session_id = Some("s1".into());
+        let tabs = state.window_tabs(now);
+        assert_eq!(tabs.iter().map(|w| (w.label.as_str(), w.named)).collect::<Vec<_>>(), [
+            ("work/rtui", false), ("scratch/rtui", false), ("Review", true), ("pi", false), ("Tab", false),
+        ]);
+        let entries = state.goto_entries(now);
+        assert!(entries.iter().any(|e| e.block_id == "b2" && e.window_label == "work/rtui"));
+        assert_eq!(tab_directory(["/home/me/one", "/home/me/two"].into_iter()), Some("/home/me/one"));
     }
 
     #[test]

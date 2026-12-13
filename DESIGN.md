@@ -142,7 +142,7 @@ Rex Server (1+ hosts)
 
 2. **Top Tab Strip** (1 row):
    - Active session's Rex windows in server order (`1..9` index prefix, configurable).
-   - Each tab pill shows its sanitized label (or derived foreground process / directory title), highest-priority status cue, and compact OSC 9;4 progress glyph when active.
+   - Tabs show a custom name or an automatic title from the tiled panes' shared working directory, first available directory, or app/process. Colliding automatic titles add parent directories where possible. `Rename Tab` with a blank name restores automatic naming. Tabs retain activity markers; progress and zoom stay in the pane header and status bar.
    - Trailing `+` creates a window (`session.new_window`).
    - (Moved to the status bar, right-aligned before `⌘ Commands`.) Chips in fixed order: active mode (`RESIZE`, `COPY`, `PALETTE`, …), server-backed zoom chip (`ZOOM`, derived solely from `window.tiled_zoomed_block_id`), waiting `rex.ui` prompt chip, input-stall notice, and connection health (`STALE` / `RECONNECTING` / `OFFLINE`).
 

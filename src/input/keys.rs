@@ -43,7 +43,7 @@ impl PromptKind {
         match self {
             Self::NewSession { .. } => "New Session (optional label)",
             Self::RenameSession { .. } => "Rename Session",
-            Self::RenameWindow { .. } => "Rename Tab",
+            Self::RenameWindow { .. } => "Rename Tab (blank: auto)",
         }
     }
 }
@@ -736,8 +736,9 @@ impl InputRouter {
             },
             Command::TabRename => match (window, window_pos) {
                 (Some(window_id), Some(pos)) => {
-                    let label = snap.windows[pos].label.clone();
-                    self.open_prompt(PromptKind::RenameWindow { window_id }, &label)
+                    let tab = &snap.windows[pos];
+                    let label = if tab.named { &tab.label } else { "" };
+                    self.open_prompt(PromptKind::RenameWindow { window_id }, label)
                 }
                 _ => InputAction::ModeChanged,
             },
@@ -2241,6 +2242,7 @@ mod tests {
         crate::rex::state::WindowTab {
             window_id: id.into(),
             label: id.into(),
+            named: true,
             active,
             zoomed: false,
             pane_count: 1,

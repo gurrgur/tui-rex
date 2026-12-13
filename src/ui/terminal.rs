@@ -924,12 +924,18 @@ fn draw_status_bar(
     }
     let area = Rect::new(area.x, area.y, right - area.x, 1);
     let mut spans = Vec::new();
+    let active_tab = snap.windows.iter().find(|w| w.active);
     let title = match snap.target.as_ref() {
         Some(t) => format!(
             " {} · {} · {} ",
             sanitize_label(&t.session_label, 20),
-            sanitize_label(&t.window_label, 20),
+            sanitize_label(active_tab.map_or("Tab", |w| w.label.as_str()), 24),
             sanitize_label(&pane_label(snap, &t.block_id), 20),
+        ),
+        None if active_tab.is_some() => format!(
+            " {} · {} ",
+            sanitize_label(snap.active_session_label.as_deref().unwrap_or("Session"), 20),
+            sanitize_label(active_tab.map_or("Tab", |w| w.label.as_str()), 24),
         ),
         None => format!(
             " {} ",

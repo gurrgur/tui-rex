@@ -1512,6 +1512,7 @@ mod tests {
         let tab = |id: &str, active| crate::rex::state::WindowTab {
             window_id: id.into(),
             label: id.into(),
+            named: true,
             active,
             zoomed: false,
             pane_count: 2,

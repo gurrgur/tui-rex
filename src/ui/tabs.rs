@@ -88,8 +88,7 @@ pub fn status_chips(snap: &HostSnapshot, mode: &UiMode) -> Vec<(String, Style)> 
     chips
 }
 
-/// Draw the 1-row top tab strip (windows in server order with per-tab rolled-up activity glyph +
-/// OSC 9;4 progress, `[+]` button, and right-aligned minimized-layer chips).
+/// Draw tabs in server order with their activity markers, close buttons, and the new-tab button.
 pub fn draw_tab_bar(
     f: &mut RatatuiFrame<'_>,
     snap: &HostSnapshot,
@@ -154,13 +153,8 @@ pub fn draw_tab_bar(
         } else {
             String::new()
         };
-        let prog_suffix = win
-            .progress
-            .map(|p| format!(" {}", p.short_label()))
-            .unwrap_or_default();
-        let zoom_mark = if win.zoomed { " [Z]" } else { "" };
-        let clean_name = sanitize_label(&win.label, 16);
-        let base = format!(" {prefix}{clean_name}{state_suffix}{prog_suffix}{zoom_mark} ");
+        let clean_name = sanitize_label(&win.label, 24);
+        let base = format!(" {prefix}{clean_name}{state_suffix} ");
         let base_w = display_width(&base) as u16;
         let close_glyph = icons.button(HeaderButton::Close, false);
         let pill = format!("{base}{close_glyph} ");
@@ -266,6 +260,7 @@ mod tests {
         let tab = |id: &str, state| WindowTab {
             window_id: id.into(),
             label: id.into(),
+            named: true,
             active: id == "a",
             zoomed: false,
             pane_count: 1,
@@ -303,6 +298,7 @@ mod tests {
         let tab = |id: &str| WindowTab {
             window_id: id.into(),
             label: id.into(),
+            named: true,
             active: id == "a",
             zoomed: false,
             pane_count: 1,
