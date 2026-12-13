@@ -179,7 +179,7 @@ enum PaletteEntry {
 
 - **The whole title area is the move handle.** There is no separate move button.
 - **Icon set:**
-  - `ui.icons = "nerd" | "unicode" | "ascii"`, default `nerd`. This is a deliberate choice; the reviewer preferred a Unicode default.
+  - `ui.icons = "nerd" | "unicode" | "ascii"`, default `nerd`.
   - A terminal cannot report font coverage. Remote and SSH users without a Nerd Font set `unicode`, which the README says.
 - **Widths:** label widths are measured with `unicode-width`, and labels are clipped before the buttons. The rectangles used for drawing and for hit-testing come from the same function, so they cannot drift apart. Each glyph is assumed to be 1 cell plus 1 space of padding.
 - **Narrow headers:** buttons fold away in this order: split down, split right, maximize, then menu. Close stays when the header is at least 4 cells wide. Every folded action is always present in the pane menu, so it is never unreachable, even with headers hidden.
@@ -248,6 +248,11 @@ press on draggable ──► Pending{source IDs, origin, hit}
 | sidebar session, same host | move the pane to that session | **blocked on rex**: needs a cross-session `transfer_block` |
 
 - **Floating layers:** dragging a floating layer's header moves the layer (the current title-bar move, `mouse.rs:267-312`). Floating layers cannot be dropped into the tiling. "Dock Pane" in the menu does that via `move_block`, anchored to the tab's focused tiled block.
+- **Full windows are greyed out.** A tab, or a pane inside it, whose window can't take another block shows as an invalid target, with the hint `can't drop here: tab is full`.
+  - The rex API doesn't expose the blocks-per-window limit; the docs only mention it, at `session.rs:2150` and `2426`.
+  - Until rex exposes it, rtui learns it: when `move_block` or `split` returns `conflict` for window W, it records W's current block count as that host's limit. Windows at or above the limit are then greyed out.
+  - The learned limit is discarded on reconnect.
+  - Upstream request: report the block and window limits in the server or session info.
 - **Server behaviour:** `move_block` closes a window it empties, removes a floating layer it empties, and moves focus with the block (`session.rs:2133`). The UI just follows the next snapshot.
 - **While the two rex calls are missing:**
   - The two blocked targets show as invalid during the drag.
@@ -308,12 +313,12 @@ If any of these calls is rejected (conflict or not found), the result is a notic
 | 6 | **Drag lifecycle.** Pending, threshold, cancel and revalidation; click-on-release for tabs, sessions and headers | 5 |
 | 7 | **Tab and session drags.** Reorder, transfer and insertion markers | 6 |
 | 8 | **Pane header drag.** Drop zones, swap, `move_block` within the session, floating layer move, double-click separator reset | 6 |
-| 9 | **Cross-session and new-tab pane moves.** Upstream request: `move_block` to a new window and `session.transfer_block` | rex API, 8 |
+| 9 | **Cross-session and new-tab pane moves.** Upstream requests: `move_block` to a new window, `session.transfer_block`, and exposing the block and window limits | rex API, 8 |
 
 Steps 0–4 are the keyboard redesign. Steps 5–8 are the mouse redesign. Step 9 is gated on rex.
 
-## 8. Open Questions
+## 8. Decisions
 
-1. Should `ctrl+shift+w` close the pane or the tab? This proposal says pane.
-2. Should the default icon set be `nerd` or `unicode`? This proposal says `nerd`, to match the requester's setup.
-3. When a dropped pane's `move_block` would exceed the target window's block limit (`conflict`), should rtui pre-check this and mark the target invalid during the drag, or only report it after the drop? This proposal says report after the drop, since the limit isn't in the snapshot.
+- `ctrl+shift+w` closes the **pane**. Closing a tab is available from the palette and the tab menu.
+- The default icon set is **Nerd Font**. `unicode` and `ascii` are opt-in.
+- Full windows are **greyed out during a drag** (§5.4), using the learned limit until rex exposes it.
