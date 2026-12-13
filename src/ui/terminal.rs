@@ -126,7 +126,10 @@ pub fn draw_workspace(
         .as_ref()
         .and_then(|w| snap.window_layouts.get(w));
     let mut layout = match peek_root {
-        Some(root) => compute_layout_with_layers(total, cfg.chrome, Some(root), None, None, &[], None),
+        Some(root) => ComputedLayout {
+            peeked: true,
+            ..compute_layout_with_layers(total, cfg.chrome, Some(root), None, None, &[], None)
+        },
         None => compute_layout_with_layers(
             total,
             cfg.chrome,
@@ -217,6 +220,12 @@ pub fn draw_workspace(
                     let label = pane_label(snap, &pane.block_id);
                     draw_pane_header(f, hdr, pane, info, &label, frame, is_focused, any_zoomed, cfg.icons);
                 }
+                // Peeked panes usually have no stream: a labelled placeholder, not "Restoring".
+                if layout.peeked && frame.is_none() {
+                    let label = pane_label(snap, &pane.block_id);
+                    draw_notice(f, pane.content_rect, &sanitize_label(&label, 40), "drop on an edge to place the pane here");
+                    continue;
+                }
                 let copy_cursor = match mode {
                     UiMode::Copy {
                         block_id,
@@ -264,7 +273,7 @@ pub fn draw_workspace(
     if layout.status_bar_rect.height > 0 {
         draw_status_bar(f, &mut layout, snap, mode, cfg);
     }
-    draw_pointer(f, &cfg.pointer);
+    draw_pointer(f, &cfg.pointer, cfg.truecolor);
 
     // Overlays draw last and own the outer cursor (e.g., Prompt input bar).
     let overlay_cursor = draw_overlay(f, total, mode, snap, &mut layout);
@@ -424,7 +433,7 @@ fn pane_label(snap: &HostSnapshot, block_id: &str) -> String {
 }
 
 /// Hover highlight and drag preview, drawn over the workspace (below overlays).
-fn draw_pointer(f: &mut RatatuiFrame<'_>, pointer: &PointerUi) {
+fn draw_pointer(f: &mut RatatuiFrame<'_>, pointer: &PointerUi, truecolor: bool) {
     let buf = f.buffer_mut();
     let area = *buf.area();
     let clip = |r: Rect| r.intersection(area);
@@ -448,7 +457,7 @@ fn draw_pointer(f: &mut RatatuiFrame<'_>, pointer: &PointerUi) {
                     cell.set_symbol(if r.width == 1 { "┃" } else { "━" })
                         .set_style(Style::default().fg(color).add_modifier(Modifier::BOLD));
                 } else {
-                    cell.set_bg(if *valid { Color::Rgb(0, 70, 90) } else { Color::Rgb(90, 20, 20) });
+                    cell.set_bg(rgb_to_color(if *valid { 0x00465a } else { 0x5a1414 }, truecolor));
                 }
             }
         }

@@ -249,7 +249,7 @@ press on draggable ──► Pending{source IDs, origin, hit}
 | tab pill, hovered for 400 ms | **peek** at that tab (below), then drop on its panes with the normal zones | available (`move_block` works across windows) |
 | tab pill, released directly | `move_block` beside that tab's focused block | available |
 | tab-bar `+` | move the pane into a new tab | **blocked on rex**: needs `move_block` to a new window |
-| sidebar session, hovered | peek at that session (same mechanism) | **blocked on rex**: needs a cross-session `transfer_block`. Until then the row is greyed and doesn't open |
+| sidebar session, hovered | peek at that session (same mechanism) | **blocked on rex**: needs a cross-session `transfer_block`. Until then hovering the row shows it as invalid and it doesn't open |
 
 **Peeking at another tab during a drag (spring-loading):**
 - Hovering a tab pill for 400 ms switches the viewport to that tab, **locally only**. The 400 ms dwell avoids flicker when the pointer just passes over the tab bar.
@@ -259,10 +259,10 @@ press on draggable ──► Pending{source IDs, origin, hit}
 - **Where focus ends up:** dropping sends only `move_block`. The server moves focus with the block, and activates the target window, only if the dragged block had focus (`session.rs:2133`). Otherwise the viewport snaps back to the active tab after the drop.
 - **Cancelling** (`Esc`, right-click, or releasing outside any target) drops the peek. Nothing is sent to the server.
 - **The source tab stays reachable:** hovering it peeks back. If moving the pane would empty the source window, that window closes on drop (server behaviour). The pill gets a `closes` hint while the drag hovers elsewhere.
-- **Full tabs:** the pill is greyed and doesn't peek (the grey-out rule below).
+- **Full tabs:** hovering the pill shows it as an invalid target and it doesn't peek (rule below).
 
 - **Floating layers:** dragging a floating layer's header moves the layer (the current title-bar move, `mouse.rs:267-312`). Floating layers cannot be dropped into the tiling. "Dock Pane" in the menu does that via `move_block`, anchored to the tab's focused tiled block.
-- **Full windows are greyed out.** A tab, or a pane inside it, whose window can't take another block shows as an invalid target, with the hint `can't drop here: tab is full`.
+- **Full windows are invalid targets.** As implemented, they are marked when hovered (red preview), not dimmed in advance. A tab, or a pane inside it, whose window can't take another block shows as an invalid target, with the hint `can't drop here: tab is full`.
   - The rex API doesn't expose the blocks-per-window limit; the docs only mention it, at `session.rs:2150` and `2426`.
   - Until rex exposes it, rtui learns it: when `move_block` or `split` returns `conflict` for window W, it records W's current block count as that host's limit. Windows at or above the limit are then greyed out.
   - The learned limit is discarded on reconnect.
@@ -335,4 +335,4 @@ Steps 0–4 are the keyboard redesign. Steps 5–8 are the mouse redesign. Step 
 
 - `ctrl+shift+w` closes the **pane**. Closing a tab is available from the palette and the tab menu.
 - The default icon set is **Nerd Font**. `unicode` and `ascii` are opt-in.
-- Full windows are **greyed out during a drag** (§5.4), using the learned limit until rex exposes it.
+- Full windows are **invalid drop targets** during a drag, marked on hover (§5.4), using the learned limit until rex exposes it. The learned limit ignores `conflict`s on one-block windows and is dropped as soon as any window exceeds it.

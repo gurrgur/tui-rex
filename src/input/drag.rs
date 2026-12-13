@@ -14,9 +14,85 @@ pub const DRAG_THRESHOLD: u16 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DragSource {
-    Tab { window_id: String },
-    Session { host_id: String, session_id: String },
-    Pane { block_id: String },
+    Tab {
+        host_id: String,
+        session_id: String,
+        window_id: String,
+    },
+    Session {
+        host_id: String,
+        session_id: String,
+    },
+    Pane {
+        host_id: String,
+        session_id: String,
+        block_id: String,
+    },
+}
+
+fn active_session(snap: &HostSnapshot) -> Option<&str> {
+    snap.sessions
+        .iter()
+        .find(|s| s.active)
+        .map(|s| s.session_id.as_str())
+}
+
+impl DragSource {
+    /// Tab or pane under the pointer, captured with the host and session it lives in.
+    pub fn tab(snap: &HostSnapshot, window_id: &str) -> Option<Self> {
+        Some(Self::Tab {
+            host_id: snap.host_id.clone(),
+            session_id: active_session(snap)?.to_owned(),
+            window_id: window_id.to_owned(),
+        })
+    }
+
+    pub fn pane(snap: &HostSnapshot, block_id: &str) -> Option<Self> {
+        Some(Self::Pane {
+            host_id: snap.host_id.clone(),
+            session_id: active_session(snap)?.to_owned(),
+            block_id: block_id.to_owned(),
+        })
+    }
+
+    /// The source still exists where it was picked up (same host, session, and id present).
+    pub fn is_current(&self, snap: &HostSnapshot) -> bool {
+        match self {
+            Self::Tab {
+                host_id,
+                session_id,
+                window_id,
+            } => {
+                *host_id == snap.host_id
+                    && active_session(snap) == Some(session_id.as_str())
+                    && snap.windows.iter().any(|w| w.window_id == *window_id)
+            }
+            Self::Pane {
+                host_id,
+                session_id,
+                block_id,
+            } => {
+                *host_id == snap.host_id
+                    && active_session(snap) == Some(session_id.as_str())
+                    && (snap.panes.contains_key(block_id)
+                        || snap
+                            .target
+                            .as_ref()
+                            .is_some_and(|t| t.block_id == *block_id))
+            }
+            Self::Session {
+                host_id,
+                session_id,
+            } => {
+                snap.host_groups
+                    .iter()
+                    .filter(|g| g.host_id == *host_id)
+                    .any(|g| g.sessions.iter().any(|s| s.session_id == *session_id))
+                    || (*host_id == snap.host_id
+                        && snap.sessions.iter().any(|s| s.session_id == *session_id))
+            }
+        }
+    }
 }
 
 /// Where a pane drop lands relative to the target pane.
@@ -130,13 +206,16 @@ pub fn resolve(
     row: u16,
     peek: Option<&str>,
 ) -> Option<DropTarget> {
+    if !source.is_current(snap) {
+        return None;
+    }
     match source {
-        DragSource::Tab { window_id } => resolve_tab(window_id, layout, snap, col, row),
+        DragSource::Tab { window_id, .. } => resolve_tab(window_id, layout, snap, col, row),
         DragSource::Session {
             host_id,
             session_id,
         } => resolve_session(host_id, session_id, layout, col, row),
-        DragSource::Pane { block_id } => resolve_pane(block_id, layout, snap, col, row, peek),
+        DragSource::Pane { block_id, .. } => resolve_pane(block_id, layout, snap, col, row, peek),
     }
 }
 
@@ -155,7 +234,7 @@ fn resolve_tab(
             .position(|t| col < t.rect.x + t.rect.width / 2)
             .unwrap_or(layout.tabs.len());
         let marker_x = match layout.tabs.get(idx) {
-            Some(t) => t.rect.x.saturating_sub(1),
+            Some(t) => t.rect.x.saturating_sub(1).max(layout.tab_bar_rect.x),
             None => layout.tabs.last().map_or(0, |t| t.rect.x + t.rect.width),
         };
         let marker = Rect::new(marker_x, layout.tab_bar_rect.y, 1, 1);
@@ -222,6 +301,26 @@ fn resolve_session(
         .collect();
     let sidebar = layout.sidebar_rect?;
     if !rect_contains(sidebar, col, row) || rows.is_empty() {
+        return None;
+    }
+    let other_host = layout
+        .sidebar_rows
+        .iter()
+        .find(|r| r.host_id != host_id && rect_contains(r.rect, col, row))
+        .map(|r| r.rect)
+        .or_else(|| {
+            layout
+                .sidebar_hosts
+                .iter()
+                .find(|h| h.host_id != host_id && rect_contains(h.rect, col, row))
+                .map(|h| h.rect)
+        });
+    if let Some(r) = other_host {
+        return invalid(r, "sessions can't move between hosts");
+    }
+    // Only the band of the source host's rows (plus one row below its last) is a target.
+    let (first, last) = (rows.first()?.rect, rows.last()?.rect);
+    if row < first.y || row > last.y + 1 {
         return None;
     }
     // Insert before the row under the pointer, or at the end below the last row.
@@ -344,7 +443,11 @@ fn resolve_pane(
     if peeking && peek.is_some_and(|w| window_full(snap, w)) {
         return invalid(pane.outer_rect, "tab is full");
     }
-    let zone = pane_zone(pane.outer_rect, col, row);
+    // Peeked panes have no swap: the centre (and small panes) insert to the right instead.
+    let zone = match pane_zone(pane.outer_rect, col, row) {
+        Zone::Center if peeking => Zone::Right,
+        z => z,
+    };
     let target = snap
         .panes
         .get(&pane.block_id)
@@ -357,12 +460,6 @@ fn resolve_pane(
         })
         .unwrap_or_else(|| "pane".to_owned());
     let (direction, side, label) = match zone {
-        Zone::Center if peeking => {
-            return invalid(
-                zone_rect(pane.outer_rect, zone),
-                "drop on an edge to move into this tab",
-            );
-        }
         Zone::Center => {
             return valid(
                 zone_rect(pane.outer_rect, zone),
@@ -427,7 +524,21 @@ mod tests {
                 rect: Rect::new(0, 1 + i as u16, 20, 1),
             });
         }
-        let snap = HostSnapshot::initial("unix:///tmp/r".into());
+        let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
+        snap.host_id = "local".into();
+        for sid in ["s1", "s2", "s3"] {
+            snap.sessions.push(crate::rex::state::SessionItem {
+                session_id: sid.into(),
+                label: sid.into(),
+                active: sid == "s1",
+                state: crate::rex::activity::ProgramState::Idle,
+                attention_state: None,
+                blocked_kind: None,
+                progress: None,
+                unseen_bell: false,
+                attention_count: 0,
+            });
+        }
         let src = DragSource::Session {
             host_id: "local".into(),
             session_id: "s3".into(),
@@ -450,7 +561,7 @@ mod tests {
             host_id: "local".into(),
             session_id: "s1".into(),
         };
-        let t = resolve(&first, &layout, &snap, 3, 8, None).expect("to the end");
+        let t = resolve(&first, &layout, &snap, 3, 4, None).expect("to the end");
         assert!(matches!(
             t.action,
             Some(InputAction::HostTo {

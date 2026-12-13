@@ -238,9 +238,7 @@ async fn run_input_loop(
             }
             () = drag_tick(mouse.deadline()) => {
                 mouse.tick(std::time::Instant::now());
-                if let Some(pointer) = mouse.take_pointer() {
-                    mailbox.set_pointer(pointer);
-                }
+                flush_pointer(&mut mouse, &mailbox);
             }
             ev = events.next() => {
                 let Some(Ok(ev)) = ev else {
@@ -255,6 +253,7 @@ async fn run_input_loop(
             _ = sighup.recv() => break,
             _ = sigtstp.recv() => {
                 mouse.cancel_drag();
+                flush_pointer(&mut mouse, &mailbox);
                 mailbox.pause_and_wait();
                 restore_outer_terminal();
                 unsafe {
@@ -283,9 +282,7 @@ async fn run_input_loop(
             }
             () = drag_tick(mouse.deadline()) => {
                 mouse.tick(std::time::Instant::now());
-                if let Some(pointer) = mouse.take_pointer() {
-                    mailbox.set_pointer(pointer);
-                }
+                flush_pointer(&mut mouse, &mailbox);
             }
             ev = events.next() => {
                 let Some(Ok(ev)) = ev else {
@@ -308,6 +305,7 @@ fn apply_snapshot(
     manager: &HostManager,
     mailbox: &RenderMailbox,
 ) {
+    mouse.on_snapshot(snap);
     if let Some(cmds) = router.check_copy_screen_epoch(snap) {
         mouse.cancel_drag();
         mailbox.set_mode(router.mode().clone());
@@ -321,7 +319,15 @@ fn apply_snapshot(
     if router.sync_rex_prompt(snap) {
         mailbox.set_mode(router.mode().clone());
     }
+    flush_pointer(mouse, mailbox);
     mailbox.push_snapshot(snap.clone());
+}
+
+/// Send changed hover/drag feedback to the render thread.
+fn flush_pointer(mouse: &mut MouseController, mailbox: &RenderMailbox) {
+    if let Some(pointer) = mouse.take_pointer() {
+        mailbox.set_pointer(pointer);
+    }
 }
 
 /// Returns `true` when the user requested clean detach.
@@ -336,13 +342,16 @@ fn handle_crossterm_event(
 ) -> bool {
     match ev {
         // Esc cancels a tab/session/pane drag instead of reaching the pane.
+        // Any key during a tab/session/pane drag cancels it; Esc is consumed.
         Event::Key(key) if mouse.is_dragging() && key.code == crossterm::event::KeyCode::Esc => {
             mouse.cancel_drag();
-            if let Some(pointer) = mouse.take_pointer() {
-                mailbox.set_pointer(pointer);
-            }
+            flush_pointer(mouse, mailbox);
         }
         Event::Key(key) => {
+            if mouse.is_dragging() {
+                mouse.cancel_drag();
+            }
+            flush_pointer(mouse, mailbox);
             let in_no_server = matches!(
                 current_snap.status,
                 ConnectionStatus::NoServer(_) | ConnectionStatus::NeedsPairing(_)
@@ -370,9 +379,7 @@ fn handle_crossterm_event(
                     }
                 }
             }
-            if let Some(pointer) = mouse.take_pointer() {
-                mailbox.set_pointer(pointer);
-            }
+            flush_pointer(mouse, mailbox);
         }
         Event::Paste(text) => {
             let act = router.handle_paste(&text);
@@ -382,9 +389,7 @@ fn handle_crossterm_event(
         }
         Event::Resize(_, _) => {
             mouse.cancel_drag();
-            if let Some(pointer) = mouse.take_pointer() {
-                mailbox.set_pointer(pointer);
-            }
+            flush_pointer(mouse, mailbox);
             mailbox.request_full_repaint();
         }
         _ => {}
@@ -449,21 +454,24 @@ fn dispatch_action(
             }
         }
         InputAction::FocusDirection(dir) => {
-            if let Some(target) = current_snap.target.as_ref() {
-                let layout = mailbox.last_layout();
-                if let Some(neighbor) = find_neighbor_block(&layout.panes, &target.block_id, dir) {
-                    manager.send_active(HostCommand::FocusBlock {
-                        block_id: neighbor,
-                        take_ownership: true,
-                    });
-                }
+            let layout = mailbox.last_layout();
+            if !layout.peeked
+                && let Some(target) = current_snap.target.as_ref()
+                && let Some(neighbor) = find_neighbor_block(&layout.panes, &target.block_id, dir)
+            {
+                manager.send_active(HostCommand::FocusBlock {
+                    block_id: neighbor,
+                    take_ownership: true,
+                });
             }
         }
         InputAction::SwapDirection { block_id, dir } => {
             let source = block_id.or_else(|| current_snap.target.as_ref().map(|t| t.block_id.clone()));
             if let Some(source) = source {
                 let layout = mailbox.last_layout();
-                if let Some(other) = find_neighbor_block(&layout.panes, &source, dir) {
+                if !layout.peeked
+                    && let Some(other) = find_neighbor_block(&layout.panes, &source, dir)
+                {
                     manager.send_active(HostCommand::SwapBlocks {
                         block_id: source,
                         other_block_id: other,

@@ -636,6 +636,18 @@ impl HostState {
             .collect()
     }
 
+    /// Window containing `block_id` (any session).
+    pub fn window_id_of(&self, block_id: &str) -> Option<String> {
+        self.views.values().flat_map(|v| v.windows.iter()).find_map(|w| {
+            w.layers
+                .iter()
+                .flat_map(|l| l.blocks.iter())
+                .any(|b| b.block_id.as_deref() == Some(block_id))
+                .then(|| w.window_id.clone())
+                .flatten()
+        })
+    }
+
     /// Number of blocks in the window containing `block_id` (any session).
     pub fn window_block_count_of(&self, block_id: &str) -> Option<usize> {
         self.views.values().flat_map(|v| v.windows.iter()).find_map(|w| {

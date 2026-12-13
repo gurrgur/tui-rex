@@ -2215,7 +2215,10 @@ async fn run_connected_session(
                                     pending_resize_at = Some(Instant::now());
                                 }
                                 Err(err) => {
-                                    learn_block_limit(&mut state, &err, &anchor_block_id);
+                                    // Moving within one window adds no block: not a limit.
+                                    if state.window_id_of(&block_id) != state.window_id_of(&anchor_block_id) {
+                                        learn_block_limit(&mut state, &err, &anchor_block_id);
+                                    }
                                     set_notice(&mut notice, format!("Move failed: {err:#}"));
                                 }
                             }
@@ -3908,7 +3911,7 @@ fn publish_snapshot(
         windows: state.window_tabs(now),
         layout_root: state.active_layout_root(),
         window_layouts: state.window_layouts(),
-        block_limit: state.block_limit,
+        block_limit: effective_block_limit(state),
         zoomed_block_id: state.active_zoomed_block_id(),
         floating_zoomed_block_id: state.active_floating_zoomed_block_id(),
         floating_layers: state.active_floating_layers(),
@@ -4191,15 +4194,30 @@ async fn refresh_shadowed_bindings(
 }
 
 /// The API doesn't expose the blocks-per-window limit; a `conflict` while adding a block beside
-/// `anchor` teaches it (REDESIGN.md §5.4) so drags can grey out full tabs.
+/// `anchor` teaches it (REDESIGN.md §5.4) so drags can grey out full tabs. A guess: a window of
+/// one block hitting `conflict` is something else, and any window seen above the limit
+/// disproves it (`effective_block_limit`).
 fn learn_block_limit(state: &mut HostState, err: &anyhow::Error, anchor: &str) {
     let conflict = err
         .downcast_ref::<rexrs::Error>()
         .and_then(|e| e.api())
         .is_some_and(|a| a.code() == "conflict");
-    if conflict && let Some(count) = state.window_block_count_of(anchor) {
+    if conflict && let Some(count) = state.window_block_count_of(anchor).filter(|c| *c >= 2) {
         state.block_limit = Some(state.block_limit.map_or(count, |l| l.min(count)));
     }
+}
+
+/// The learned limit, ignored once any window holds more blocks than it (it was wrong).
+fn effective_block_limit(state: &HostState) -> Option<usize> {
+    let limit = state.block_limit?;
+    let max = state
+        .views
+        .values()
+        .flat_map(|v| v.windows.iter())
+        .map(|w| w.layers.iter().map(|l| l.blocks.len()).sum::<usize>())
+        .max()
+        .unwrap_or(0);
+    (max <= limit).then_some(limit)
 }
 
 /// How to undo a close, for notices ("ctrl+shift+u" or the palette).

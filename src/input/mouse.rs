@@ -80,8 +80,10 @@ pub struct MouseController {
     /// Hover/drag feedback for the render thread; `pointer_dirty` = not yet sent.
     pointer: PointerUi,
     pointer_dirty: bool,
-    /// Last left press `(when, col, row)`, for double-click detection.
-    last_click: Option<(Instant, u16, u16)>,
+    /// Last click `(when, target key)`, for double-click detection.
+    last_click: Option<(Instant, String)>,
+    /// `(host, view revision)` the hover was computed against.
+    last_view: Option<(String, u64)>,
 }
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -150,9 +152,9 @@ impl MouseController {
     }
 
     /// A press on a draggable item released without dragging: the item's click action.
-    fn click(&mut self, source: DragSource, origin: (u16, u16)) -> Vec<InputAction> {
+    fn click(&mut self, source: DragSource) -> Vec<InputAction> {
         match source {
-            DragSource::Tab { window_id } => {
+            DragSource::Tab { window_id, .. } => {
                 vec![InputAction::Host(HostCommand::SelectWindow(window_id))]
             }
             DragSource::Session {
@@ -162,12 +164,12 @@ impl MouseController {
                 host_id,
                 session_id,
             }],
-            DragSource::Pane { block_id } => {
+            DragSource::Pane { block_id, .. } => {
                 let mut acts = vec![InputAction::Host(HostCommand::FocusBlock {
                     block_id: block_id.clone(),
                     take_ownership: true,
                 })];
-                if self.is_double_click(origin.0, origin.1) {
+                if self.is_double_click(&format!("title:{block_id}")) {
                     acts.push(InputAction::Host(HostCommand::ToggleZoom {
                         block_id: Some(block_id),
                     }));
@@ -177,14 +179,35 @@ impl MouseController {
         }
     }
 
-    fn is_double_click(&mut self, col: u16, row: u16) -> bool {
+    /// Second click on the same `target` (e.g. `title:<block>`) within the window.
+    fn is_double_click(&mut self, target: &str) -> bool {
         let now = Instant::now();
         let double = self
             .last_click
-            .is_some_and(|(at, c, r)| (c, r) == (col, row) && now.duration_since(at) < DOUBLE_CLICK);
+            .as_ref()
+            .is_some_and(|(at, t)| t == target && now.duration_since(*at) < DOUBLE_CLICK);
         // A double click consumes the pair, so a third click starts over.
-        self.last_click = (!double).then_some((now, col, row));
+        self.last_click = (!double).then(|| (now, target.to_owned()));
         double
+    }
+
+    /// Drop hover and any drag whose source vanished or moved host/session (call per snapshot).
+    /// Hover rects belong to the old layout, so they go whenever the view changes.
+    pub fn on_snapshot(&mut self, snap: &HostSnapshot) {
+        let view = (snap.host_id.clone(), snap.view_revision);
+        if self.last_view.as_ref() != Some(&view) {
+            self.last_view = Some(view);
+            self.set_hover(None);
+        }
+        let stale = match &self.drag {
+            Some(ActiveDrag::Pending { source, .. } | ActiveDrag::Dragging { source, .. }) => {
+                !source.is_current(snap)
+            }
+            _ => false,
+        };
+        if stale {
+            self.cancel_drag();
+        }
     }
 
     pub fn handle_mouse(
@@ -197,6 +220,10 @@ impl MouseController {
         let col = event.column;
         let row = event.row;
 
+        // The last frame still shows a peeked tab (drag just ended): its panes aren't real.
+        if layout.peeked && !self.is_dragging() && matches!(event.kind, MouseEventKind::Down(_)) {
+            return MouseOutcome::None;
+        }
         if router.mode().is_overlay() {
             self.set_hover(None);
         } else if matches!(event.kind, MouseEventKind::Moved) {
@@ -398,10 +425,13 @@ impl MouseController {
                 return MouseOutcome::Actions(vec![InputAction::Host(HostCommand::NewWindow)]);
             }
             if let Some(tab) = layout.tabs.iter().find(|t| rect_contains(t.rect, col, row)) {
+                let Some(source) = DragSource::tab(snap, &tab.window_id) else {
+                    return MouseOutcome::Actions(vec![InputAction::Host(
+                        HostCommand::SelectWindow(tab.window_id.clone()),
+                    )]);
+                };
                 self.drag = Some(ActiveDrag::Pending {
-                    source: DragSource::Tab {
-                        window_id: tab.window_id.clone(),
-                    },
+                    source,
                     origin: (col, row),
                 });
                 return MouseOutcome::None;
@@ -467,7 +497,8 @@ impl MouseController {
 
             // 4. Split divider drag.
             if let Some(div) = layout.divider_at(col, row) {
-                if self.is_double_click(col, row) {
+                let key = format!("divider:{}:{}", div.before_block_id, div.after_block_id);
+                if self.is_double_click(&key) {
                     return MouseOutcome::Actions(vec![InputAction::Host(HostCommand::ResizePane {
                         direction: div.direction,
                         before_block_id: div.before_block_id.clone(),
@@ -559,23 +590,34 @@ impl MouseController {
                     }
                 });
             }
+            // Only tiled panes drag; floating (or zoomed-floating) panes just focus.
+            let floating_lid = snap
+                .panes
+                .get(&pane.block_id)
+                .and_then(|p| p.floating_layer_id.clone());
+            let tiled = layout.floating_layer_at(col, row).is_none()
+                && floating_lid.is_none()
+                && snap.floating_zoomed_block_id.as_deref() != Some(pane.block_id.as_str());
             if pane.title_rect.is_some_and(|r| rect_contains(r, col, row))
-                && layout.floating_layer_at(col, row).is_none()
+                && tiled
+                && let Some(source) = DragSource::pane(snap, &pane.block_id)
             {
                 self.drag = Some(ActiveDrag::Pending {
-                    source: DragSource::Pane {
-                        block_id: pane.block_id.clone(),
-                    },
+                    source,
                     origin: (col, row),
                 });
                 return MouseOutcome::None;
             }
             if pane.title_rect.is_some_and(|r| rect_contains(r, col, row)) {
-                let double = self.is_double_click(col, row);
-                let mut acts = vec![InputAction::Host(HostCommand::FocusBlock {
+                let double = self.is_double_click(&format!("title:{}", pane.block_id));
+                let mut acts = Vec::new();
+                if let Some(layer_id) = floating_lid {
+                    acts.push(InputAction::Host(HostCommand::RaiseLayer { layer_id }));
+                }
+                acts.push(InputAction::Host(HostCommand::FocusBlock {
                     block_id: pane.block_id.clone(),
                     take_ownership: true,
-                })];
+                }));
                 if double {
                     acts.push(InputAction::Host(HostCommand::ToggleZoom {
                         block_id: Some(pane.block_id.clone()),
@@ -876,7 +918,7 @@ impl MouseController {
         snap: &HostSnapshot,
     ) -> MouseOutcome {
         match self.drag.take() {
-            Some(ActiveDrag::Pending { source, origin }) => MouseOutcome::Actions(self.click(source, origin)),
+            Some(ActiveDrag::Pending { source, .. }) => MouseOutcome::Actions(self.click(source)),
             Some(ActiveDrag::Dragging { source, peek, .. }) => {
                 self.set_pointer(PointerUi::default());
                 // Revalidate against the current layout and snapshot; a vanished source or
@@ -1245,6 +1287,17 @@ mod tests {
             is_terminal: true,
             owner: None,
         });
+        snap.sessions = vec![crate::rex::state::SessionItem {
+                session_id: "s1".into(),
+                label: "s1".into(),
+                active: true,
+                state: crate::rex::activity::ProgramState::Idle,
+                attention_state: None,
+                blocked_kind: None,
+                progress: None,
+                unseen_bell: false,
+                attention_count: 0,
+            }];
         (layout, snap)
     }
 
@@ -1438,6 +1491,38 @@ mod tests {
             )),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn drags_cancel_when_source_vanishes_and_floating_or_peeked_panes_do_not_drag() {
+        let (layout, snap) = two_pane_layout();
+        let mut router = InputRouter::new("never".into(), false);
+        let mut mouse = MouseController::default();
+        let title = layout.panes[0].title_rect.unwrap();
+        let press = left(MouseEventKind::Down(MouseButton::Left), title.x + 1, title.y);
+        mouse.handle_mouse(press, &layout, &snap, &mut router);
+        mouse.handle_mouse(left(MouseEventKind::Drag(MouseButton::Left), 60, 10), &layout, &snap, &mut router);
+        assert!(mouse.is_dragging());
+        // The source pane closes: the next snapshot cancels the drag and clears the preview.
+        let mut gone = snap.clone();
+        gone.target = None;
+        mouse.on_snapshot(&gone);
+        assert!(!mouse.is_dragging());
+        assert_eq!(mouse.take_pointer(), Some(PointerUi::default()));
+
+        // A zoomed floating pane focuses on title press instead of starting a drag.
+        let mut floating = snap.clone();
+        floating.floating_zoomed_block_id = Some("b1".into());
+        assert!(matches!(mouse.handle_mouse(press, &layout, &floating, &mut router), MouseOutcome::Actions(_)));
+        assert!(!mouse.is_dragging());
+
+        // A press on a frame still showing a peeked tab is ignored.
+        let peeked = ComputedLayout {
+            peeked: true,
+            ..layout.clone()
+        };
+        assert!(matches!(mouse.handle_mouse(press, &peeked, &snap, &mut router), MouseOutcome::None));
+        assert!(!mouse.is_dragging());
     }
 
     #[test]

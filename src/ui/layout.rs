@@ -194,6 +194,8 @@ pub struct ComputedLayout {
     /// First visible row of the palette / context menu in this frame (fed back to the router so
     /// hovering never re-scrolls the list under the pointer).
     pub overlay_scroll: usize,
+    /// Drawn from a peeked tab during a pane drag: pane slots are not the active window's.
+    pub peeked: bool,
     pub context_menu_rect: Option<Rect>,
     pub context_menu_rows: Vec<ContextMenuRowSlot>,
 }

@@ -465,8 +465,9 @@ impl RenderThread {
                     }
 
                     if let Some(lay) = computed {
+                        // A peeked tab's panes are not on screen for real: never resize them.
                         let pane_rects = lay.all_pane_viewports();
-                        if pane_rects != last_pane_rects && !pane_rects.is_empty() {
+                        if !lay.peeked && pane_rects != last_pane_rects && !pane_rects.is_empty() {
                             last_pane_rects = pane_rects.clone();
                             on_pane_viewports(pane_rects);
                         }
