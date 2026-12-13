@@ -1,6 +1,6 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rexrs::api::{
-    Layout,
+    Direction as SplitDirection, Layout, Side,
     session::{Create, CreateInitialWindow, Destroy},
 };
 use rtui::{
@@ -51,6 +51,8 @@ async fn run_roundtrip(endpoint: &str, session_id: &str) -> Result<(), String> {
         endpoint: endpoint.to_owned(),
         autostart: false,
         preferred_session: Some(session_id.to_owned()),
+        preferred_window: None,
+        prefix_spec: "ctrl+b".to_owned(),
         client_label: "rtui-m1-test".to_owned(),
     });
 
@@ -148,6 +150,137 @@ async fn run_roundtrip(endpoint: &str, session_id: &str) -> Result<(), String> {
             "expected server resize APC to set Frame to 66x18 (got {:?})",
             final_snap.frame.map(|f| (f.cols, f.rows))
         ));
+    }
+    Ok(())
+}
+
+/// Live Milestone 2 test: verifies split creation streams BOTH panes concurrently, zoom toggles
+/// `zoomed_block_id`, new tab + close + undo restore cleanly.
+#[tokio::test]
+async fn live_rex_multipane_split_zoom_and_tabs() {
+    let sock = default_socket_path();
+    if !sock.exists() {
+        return;
+    }
+    let endpoint = default_local_endpoint();
+    let Ok(mut admin) = connect_control(&endpoint, "rtui-m2-admin", None).await else {
+        return;
+    };
+
+    let mut create = Create::new();
+    create.label = Some("rtui-m2-test".to_owned());
+    create.initial_windows = vec![CreateInitialWindow::new().layout(Layout::shell())];
+    let created = admin.call(create).await.expect("create m2 test session");
+    let session_id = created.session_id;
+
+    let res = run_m2_flow(&endpoint, &session_id).await;
+
+    let _ = admin.call(Destroy::new(&session_id)).await;
+    let _ = admin.close().await;
+    res.unwrap();
+}
+
+async fn run_m2_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
+    let mut host = HostHandle::spawn(HostConfig {
+        endpoint: endpoint.to_owned(),
+        autostart: false,
+        preferred_session: Some(session_id.to_owned()),
+        preferred_window: None,
+        prefix_spec: "ctrl+b".to_owned(),
+        client_label: "rtui-m2-test".to_owned(),
+    });
+
+    // Wait for initial single-pane snapshot.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let snap = host.latest();
+        if snap.status == ConnectionStatus::Connected && snap.frames.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if host.latest().frames.len() != 1 {
+        host.shutdown();
+        return Err("expected 1 hydrated frame before split".into());
+    }
+
+    // Split right -> expect 2 panes and 2 concurrently streamed frames.
+    host.send(HostCommand::Split {
+        direction: SplitDirection::Horizontal,
+        side: Side::After,
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let snap = host.latest();
+        if snap.panes.len() == 2 && snap.frames.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let after_split = host.latest();
+    if after_split.panes.len() != 2 || after_split.frames.len() != 2 {
+        host.shutdown();
+        return Err(format!(
+            "expected 2 panes & 2 frames after split, got panes={} frames={}",
+            after_split.panes.len(),
+            after_split.frames.len()
+        ));
+    }
+
+    // Zoom focused pane -> server sets zoomed_block_id.
+    host.send(HostCommand::ToggleZoom { block_id: None });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if host.latest().zoomed_block_id.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    if host.latest().zoomed_block_id.is_none() {
+        host.shutdown();
+        return Err("expected server zoomed_block_id after ToggleZoom".into());
+    }
+    host.send(HostCommand::ToggleZoom { block_id: None });
+
+    // Create a second tab, verify 2 windows, close it, then undo_close back to 2 windows.
+    host.send(HostCommand::NewWindow);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if host.latest().windows.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    if host.latest().windows.len() != 2 {
+        host.shutdown();
+        return Err("expected 2 windows after NewWindow".into());
+    }
+
+    host.send(HostCommand::CloseWindow { window_id: None });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if host.latest().windows.len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    if host.latest().windows.len() != 1 {
+        host.shutdown();
+        return Err("expected 1 window after CloseWindow".into());
+    }
+
+    host.send(HostCommand::UndoClose);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if host.latest().windows.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let final_windows = host.latest().windows.len();
+    host.shutdown();
+    if final_windows != 2 {
+        return Err(format!("expected 2 windows after UndoClose, got {final_windows}"));
     }
     Ok(())
 }

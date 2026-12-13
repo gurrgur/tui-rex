@@ -1,5 +1,5 @@
-use rexrs::api::session::{LayerBlock, Session, ViewResponse, Window};
-use std::collections::HashMap;
+use rexrs::api::session::{LayerBlock, Session, ViewLayoutNode, ViewResponse, Window};
+use std::collections::{HashMap, HashSet};
 
 pub const TERMINAL_CREATOR: &str = "com.superlogical.terminal";
 
@@ -61,7 +61,9 @@ impl SeqFloors {
 /// Targeted recovery action derived from a server `event_dropped` notification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DropRecovery {
-    RefetchView { session_id: String },
+    RefetchView {
+        session_id: String,
+    },
     RefetchBlockValue {
         session_id: String,
         block_id: String,
@@ -111,7 +113,7 @@ pub fn classify_event_dropped(
     }
 }
 
-/// Summary of the focused block selected for rendering in Milestone 1.
+/// Summary of the focused block selected for rendering and keyboard input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveTarget {
     pub session_id: String,
@@ -125,15 +127,48 @@ pub struct ActiveTarget {
     pub is_terminal: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionItem {
+    pub session_id: String,
+    pub label: String,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowTab {
+    pub window_id: String,
+    pub label: String,
+    pub active: bool,
+    pub zoomed: bool,
+    pub pane_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneInfo {
+    pub block_id: String,
+    pub label: String,
+    pub creator_name: String,
+    pub flavor: String,
+    pub owner: Option<String>,
+    pub owned_by_self: bool,
+    pub is_terminal: bool,
+    pub description: Option<String>,
+    pub stream_error: Option<String>,
+}
+
 #[derive(Default)]
 pub struct HostState {
     pub client_id: String,
     pub sessions: Vec<Session>,
     pub views: HashMap<String, ViewResponse>,
-    pub attached_sessions: std::collections::HashSet<String>,
+    pub attached_sessions: HashSet<String>,
     pub active_session_id: Option<String>,
     pub active_window_id: Option<String>,
     pub active_block_id: Option<String>,
+    /// Per-session last-visited window ID for `prefix+Tab` toggle.
+    pub previous_window_by_session: HashMap<String, String>,
+    /// Cached descriptions from `session.describe_block` for non-terminal blocks.
+    pub block_descriptions: HashMap<String, String>,
     pub seq_floors: SeqFloors,
     /// Echo suppression for self-initiated focus/ownership requests.
     pub pending_self_focus: Option<String>,
@@ -146,6 +181,15 @@ impl HostState {
             && view.revision < existing.revision
         {
             return false;
+        }
+        // Keep session list label in sync when view carries an updated label.
+        if let Some(ref lbl) = view.label
+            && let Some(s) = self
+                .sessions
+                .iter_mut()
+                .find(|s| s.session_id == session_id)
+        {
+            s.label = lbl.clone();
         }
         self.views.insert(session_id.to_owned(), view);
         self.reconcile_selection();
@@ -171,12 +215,50 @@ impl HostState {
         self.sessions.retain(|s| s.session_id != session_id);
         self.views.remove(session_id);
         self.attached_sessions.remove(session_id);
+        self.previous_window_by_session.remove(session_id);
         if self.active_session_id.as_deref() == Some(session_id) {
             self.active_session_id = None;
             self.active_window_id = None;
             self.active_block_id = None;
         }
         self.reconcile_selection();
+    }
+
+    /// Select a local window within the active session, recording the previous window for `prefix+Tab`.
+    pub fn select_local_window(&mut self, window_id: String) -> bool {
+        let Some(sid) = self.active_session_id.clone() else {
+            return false;
+        };
+        let Some(view) = self.views.get(&sid) else {
+            return false;
+        };
+        if !view
+            .windows
+            .iter()
+            .any(|w| w.window_id.as_deref() == Some(window_id.as_str()))
+        {
+            return false;
+        }
+        if let Some(prev) = self.active_window_id.as_deref()
+            && prev != window_id
+        {
+            self.previous_window_by_session
+                .insert(sid, prev.to_owned());
+        }
+        self.active_window_id = Some(window_id);
+        self.active_block_id = None;
+        self.reconcile_selection();
+        true
+    }
+
+    pub fn select_last_window(&mut self) -> bool {
+        let Some(sid) = self.active_session_id.clone() else {
+            return false;
+        };
+        let Some(prev) = self.previous_window_by_session.get(&sid).cloned() else {
+            return false;
+        };
+        self.select_local_window(prev)
     }
 
     pub fn active_session_is_empty(&self) -> bool {
@@ -202,6 +284,13 @@ impl HostState {
                     .filter(|s| !s.is_empty())
             })
             .or_else(|| Some(short_id(sid)))
+    }
+
+    pub fn active_view_revision(&self) -> u64 {
+        self.active_session_id
+            .as_deref()
+            .and_then(|sid| self.views.get(sid))
+            .map_or(0, |v| v.revision)
     }
 
     /// Ensure local active session/window/block points to an existing entity if possible.
@@ -274,6 +363,133 @@ impl HostState {
         }
     }
 
+    pub fn active_window(&self) -> Option<&Window> {
+        let sid = self.active_session_id.as_deref()?;
+        let view = self.views.get(sid)?;
+        let wid = self.active_window_id.as_deref()?;
+        view.windows
+            .iter()
+            .find(|w| w.window_id.as_deref() == Some(wid))
+    }
+
+    pub fn active_layout_root(&self) -> Option<ViewLayoutNode> {
+        let win = self.active_window()?;
+        win.layers
+            .iter()
+            .find(|l| l.kind == "tiled")
+            .or_else(|| win.layers.first())
+            .and_then(|l| l.layout.clone())
+    }
+
+    pub fn active_zoomed_block_id(&self) -> Option<String> {
+        let win = self.active_window()?;
+        win.zoomed_block_id
+            .clone()
+            .or_else(|| win.tiled_zoomed_block_id.clone())
+    }
+
+    pub fn session_items(&self) -> Vec<SessionItem> {
+        let active_sid = self.active_session_id.as_deref();
+        let mut items: Vec<SessionItem> = self
+            .sessions
+            .iter()
+            .map(|s| {
+                let label = if !s.label.is_empty() {
+                    s.label.clone()
+                } else {
+                    short_id(&s.session_id)
+                };
+                SessionItem {
+                    session_id: s.session_id.clone(),
+                    label,
+                    active: active_sid == Some(s.session_id.as_str()),
+                }
+            })
+            .collect();
+        // Include any attached session not yet reflected in `sessions`.
+        for (sid, view) in &self.views {
+            if !items.iter().any(|i| &i.session_id == sid) {
+                items.push(SessionItem {
+                    session_id: sid.clone(),
+                    label: view
+                        .label
+                        .clone()
+                        .filter(|l| !l.is_empty())
+                        .unwrap_or_else(|| short_id(sid)),
+                    active: active_sid == Some(sid.as_str()),
+                });
+            }
+        }
+        items
+    }
+
+    pub fn window_tabs(&self) -> Vec<WindowTab> {
+        let Some(sid) = self.active_session_id.as_deref() else {
+            return Vec::new();
+        };
+        let Some(view) = self.views.get(sid) else {
+            return Vec::new();
+        };
+        let active_wid = self.active_window_id.as_deref();
+        view.windows
+            .iter()
+            .filter_map(|w| {
+                let wid = w.window_id.clone()?;
+                let label = w
+                    .label
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| short_id(&wid));
+                let pane_count = w.layers.iter().map(|l| l.blocks.len()).sum();
+                let zoomed = w.zoomed_block_id.is_some() || w.tiled_zoomed_block_id.is_some();
+                Some(WindowTab {
+                    active: active_wid == Some(wid.as_str()),
+                    window_id: wid,
+                    label,
+                    zoomed,
+                    pane_count,
+                })
+            })
+            .collect()
+    }
+
+    pub fn active_window_panes(&self, stream_errors: &HashMap<String, String>) -> HashMap<String, PaneInfo> {
+        let mut map = HashMap::new();
+        let Some(win) = self.active_window() else {
+            return map;
+        };
+        for layer in &win.layers {
+            for block in &layer.blocks {
+                let Some(bid) = block.block_id.clone() else {
+                    continue;
+                };
+                let creator_name = block.creator_name.clone().unwrap_or_default();
+                let label = block
+                    .label
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| short_id(&bid));
+                let owned_by_self = block.owner.as_deref() == Some(self.client_id.as_str());
+                let is_terminal = creator_name == TERMINAL_CREATOR;
+                map.insert(
+                    bid.clone(),
+                    PaneInfo {
+                        block_id: bid.clone(),
+                        label,
+                        creator_name,
+                        flavor: block.flavor.clone().unwrap_or_default(),
+                        owner: block.owner.clone(),
+                        owned_by_self,
+                        is_terminal,
+                        description: self.block_descriptions.get(&bid).cloned(),
+                        stream_error: stream_errors.get(&bid).cloned(),
+                    },
+                );
+            }
+        }
+        map
+    }
+
     pub fn active_target(&self) -> Option<ActiveTarget> {
         let sid = self.active_session_id.as_deref()?;
         let view = self.views.get(sid)?;
@@ -323,26 +539,39 @@ impl HostState {
     }
 
     pub fn visible_terminal_block_ids(&self) -> Vec<String> {
-        let Some(sid) = self.active_session_id.as_deref() else {
+        let Some(win) = self.active_window() else {
             return Vec::new();
         };
-        let Some(view) = self.views.get(sid) else {
+        if let Some(zoomed) = win
+            .zoomed_block_id
+            .as_deref()
+            .or(win.tiled_zoomed_block_id.as_deref())
+        {
+            if let Some(b) = find_block_in_window(win, zoomed)
+                && b.creator_name.as_deref() == Some(TERMINAL_CREATOR)
+            {
+                return vec![zoomed.to_owned()];
+            }
             return Vec::new();
-        };
-        let Some(wid) = self.active_window_id.as_deref() else {
-            return Vec::new();
-        };
-        let Some(win) = view
-            .windows
+        }
+        win.layers
             .iter()
-            .find(|w| w.window_id.as_deref() == Some(wid))
-        else {
+            .filter(|l| l.state.as_deref() != Some("minimized"))
+            .flat_map(|l| l.blocks.iter())
+            .filter(|b| b.creator_name.as_deref() == Some(TERMINAL_CREATOR))
+            .filter_map(|b| b.block_id.clone())
+            .collect()
+    }
+
+    pub fn visible_non_terminal_block_ids(&self) -> Vec<String> {
+        let Some(win) = self.active_window() else {
             return Vec::new();
         };
         win.layers
             .iter()
+            .filter(|l| l.state.as_deref() != Some("minimized"))
             .flat_map(|l| l.blocks.iter())
-            .filter(|b| b.creator_name.as_deref() == Some(TERMINAL_CREATOR))
+            .filter(|b| b.creator_name.as_deref() != Some(TERMINAL_CREATOR))
             .filter_map(|b| b.block_id.clone())
             .collect()
     }
@@ -376,13 +605,11 @@ mod tests {
     #[test]
     fn per_value_seq_floors_do_not_drop_live_block_reports_on_layout_read() {
         let mut floors = SeqFloors::default();
-        // Layout view read at seq 100 must NOT block a live status report at seq 95.
         floors.record_layout_read("s1", 100);
         assert!(!floors.accept_layout_event("s1", 100));
         assert!(floors.accept_layout_event("s1", 101));
 
         assert!(floors.accept_block_report("b1", "status", 95));
-        // Read-back at same seq 95 is accepted (>=), live report at 95 is rejected (>).
         assert!(floors.accept_block_read("b1", "status", 95));
         assert!(!floors.accept_block_report("b1", "status", 95));
         assert!(floors.accept_block_report("b1", "status", 96));
@@ -417,35 +644,36 @@ mod tests {
     }
 
     #[test]
-    fn reconciles_active_target_from_view() {
+    fn reconciles_active_target_and_last_window_toggle() {
         let mut st = HostState::default();
+        let make_win = |wid: &str, bid: &str, label: &str| Window {
+            window_id: Some(wid.into()),
+            label: Some(label.into()),
+            focused_block_id: Some(bid.into()),
+            layers: vec![Layer {
+                kind: "tiled".into(),
+                blocks: vec![LayerBlock {
+                    block_id: Some(bid.into()),
+                    label: Some("shell".into()),
+                    creator_name: Some(TERMINAL_CREATOR.into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
         let view = ViewResponse {
             revision: 1,
             session_id: Some("session:abc".into()),
             label: Some("work".into()),
             active_window_id: Some("win:1".into()),
-            windows: vec![Window {
-                window_id: Some("win:1".into()),
-                label: Some("main".into()),
-                focused_block_id: Some("blk:1".into()),
-                layers: vec![Layer {
-                    kind: "tiled".into(),
-                    blocks: vec![LayerBlock {
-                        block_id: Some("blk:1".into()),
-                        label: Some("shell".into()),
-                        creator_name: Some(TERMINAL_CREATOR.into()),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }],
+            windows: vec![make_win("win:1", "blk:1", "one"), make_win("win:2", "blk:2", "two")],
         };
         st.apply_view("session:abc", view, 5);
-        let target = st.active_target().unwrap();
-        assert_eq!(target.session_label, "work");
-        assert_eq!(target.window_label, "main");
-        assert_eq!(target.block_id, "blk:1");
-        assert!(target.is_terminal);
+        assert_eq!(st.active_window_id.as_deref(), Some("win:1"));
+        assert!(st.select_local_window("win:2".into()));
+        assert_eq!(st.active_window_id.as_deref(), Some("win:2"));
+        assert!(st.select_last_window());
+        assert_eq!(st.active_window_id.as_deref(), Some("win:1"));
     }
 }

@@ -60,6 +60,8 @@ fn main() -> Result<()> {
         endpoint,
         autostart: cfg.connection.autostart,
         preferred_session: cli.session,
+        preferred_window: None,
+        prefix_spec: cfg.keys.prefix.clone(),
         client_label,
     });
     let mut render = RenderThread::spawn(host.latest(), cfg.keys.prefix.clone(), truecolor)?;

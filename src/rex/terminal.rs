@@ -152,6 +152,15 @@ impl TerminalStream {
         self.terminal.is_some()
     }
 
+    /// Scroll the local `ghostty_vt` viewport into scrollback (`delta < 0` scrolls up, `> 0` down).
+    pub fn scroll_viewport(&mut self, delta: isize) -> bool {
+        let Some(terminal) = self.terminal.as_mut() else {
+            return false;
+        };
+        terminal.scroll_viewport(ghostty_vt::terminal::ScrollViewport::Delta(delta));
+        true
+    }
+
     /// Returns `true` if the pane is currently holding output inside DEC mode 2026 (`SYNC_OUTPUT`)
     /// within the 1-second safety cap. Once the cap expires, clears the mode so the frame draws.
     pub fn render_held(&mut self, now: Instant) -> Result<bool> {
