@@ -85,6 +85,30 @@ impl MouseController {
                     }
                     _ => {}
                 }
+            } else if matches!(router.mode(), UiMode::Goto { .. }) {
+                match event.kind {
+                    MouseEventKind::ScrollUp if router.scroll_goto(-1, snap) => {
+                        actions.push(InputAction::ModeChanged);
+                    }
+                    MouseEventKind::ScrollDown if router.scroll_goto(1, snap) => {
+                        actions.push(InputAction::ModeChanged);
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let Some(row_hit) = layout
+                            .goto_rows
+                            .iter()
+                            .find(|r| rect_contains(r.rect, col, row))
+                        {
+                            router.close_overlay();
+                            actions.push(InputAction::Host(HostCommand::JumpTo {
+                                session_id: row_hit.session_id.clone(),
+                                window_id: row_hit.window_id.clone(),
+                                block_id: row_hit.block_id.clone(),
+                            }));
+                        }
+                    }
+                    _ => {}
+                }
             }
             return if actions.is_empty() {
                 MouseOutcome::None

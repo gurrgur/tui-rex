@@ -65,6 +65,14 @@ pub struct SidebarRowSlot {
     pub rect: Rect,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GotoRowSlot {
+    pub session_id: String,
+    pub window_id: String,
+    pub block_id: String,
+    pub rect: Rect,
+}
+
 /// Complete, shared screen geometry consumed by BOTH rendering (`ui/`) and mouse hit-testing
 /// (`input/mouse.rs`), guaranteeing pixel/cell-exact agreement between visuals and clicks.
 #[derive(Clone, Debug, Default)]
@@ -80,6 +88,7 @@ pub struct ComputedLayout {
     pub dividers: Vec<DividerSlot>,
     pub tabs: Vec<TabSlot>,
     pub sidebar_rows: Vec<SidebarRowSlot>,
+    pub goto_rows: Vec<GotoRowSlot>,
 }
 
 impl ComputedLayout {

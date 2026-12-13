@@ -1,6 +1,9 @@
 use crate::{
     config::PrefixKey,
-    rex::host::{HostCommand, HostSnapshot},
+    rex::{
+        activity::{GotoEntry, GotoFilter},
+        host::{HostCommand, HostSnapshot},
+    },
     ui::{layout::NavDirection, overlays::help_line_count, terminal::sanitize_label},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -41,6 +44,14 @@ pub enum UiMode {
         scroll: usize,
         searching: bool,
     },
+    Goto {
+        query: String,
+        searching: bool,
+        filter: GotoFilter,
+        session_filter: Option<String>,
+        selected: usize,
+        scroll: usize,
+    },
     Prompt {
         kind: PromptKind,
         input: String,
@@ -57,7 +68,7 @@ impl UiMode {
     pub fn is_overlay(&self) -> bool {
         matches!(
             self,
-            Self::Help { .. } | Self::Prompt { .. } | Self::Confirm { .. }
+            Self::Help { .. } | Self::Goto { .. } | Self::Prompt { .. } | Self::Confirm { .. }
         )
     }
 
@@ -65,11 +76,28 @@ impl UiMode {
         match self {
             Self::Prefix => Some("PREFIX"),
             Self::Help { .. } => Some("HELP"),
+            Self::Goto { .. } => Some("GOTO"),
             Self::Prompt { .. } => Some("PROMPT"),
             Self::Confirm { .. } => Some("CONFIRM"),
             Self::Terminal => None,
         }
     }
+}
+
+/// Filter `snap.goto_entries` using the Goto picker's current query, state filter, and optional
+/// session filter (shared between keyboard navigation and overlay rendering).
+pub fn filtered_goto_entries<'a>(
+    snap: &'a HostSnapshot,
+    query: &str,
+    filter: GotoFilter,
+    session_filter: Option<&str>,
+) -> Vec<&'a GotoEntry> {
+    snap.goto_entries
+        .iter()
+        .filter(|e| filter.matches(e.state))
+        .filter(|e| session_filter.is_none_or(|sid| e.session_id == sid))
+        .filter(|e| e.matches_query(query))
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -131,8 +159,37 @@ impl InputRouter {
         false
     }
 
+    pub fn scroll_goto(&mut self, delta: isize, snap: &HostSnapshot) -> bool {
+        if let UiMode::Goto {
+            query,
+            filter,
+            session_filter,
+            selected,
+            ..
+        } = &mut self.mode
+        {
+            let count = filtered_goto_entries(snap, query, *filter, session_filter.as_deref()).len();
+            if count == 0 {
+                return false;
+            }
+            if delta < 0 {
+                *selected = selected.saturating_sub(delta.unsigned_abs());
+            } else {
+                *selected = selected.saturating_add(delta as usize).min(count - 1);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn close_overlay(&mut self) {
+        if self.mode.is_overlay() {
+            self.mode = UiMode::Terminal;
+        }
+    }
+
     /// Handle pasted text according to active mode: Terminal forwards paste to Rex; Prompt inserts
-    /// single-line sanitized text at cursor; Help search appends to filter.
+    /// single-line sanitized text at cursor; Help/Goto search appends to query.
     pub fn handle_paste(&mut self, text: &str) -> InputAction {
         match &mut self.mode {
             UiMode::Terminal => InputAction::Host(HostCommand::Paste(text.to_owned())),
@@ -159,24 +216,44 @@ impl InputRouter {
                 *scroll = 0;
                 InputAction::ModeChanged
             }
+            UiMode::Goto {
+                query,
+                selected,
+                scroll,
+                searching: true,
+                ..
+            } => {
+                let clean = sanitize_label(text, 64);
+                if clean.is_empty() {
+                    return InputAction::None;
+                }
+                query.push_str(&clean);
+                *selected = 0;
+                *scroll = 0;
+                InputAction::ModeChanged
+            }
             _ => InputAction::None,
         }
     }
 
     /// Initiate closing a specific captured block ID, honoring `close_confirm` (`never` /
-    /// `if_running` skips prompt when the pane's process has already exited / `always`).
+    /// `if_running` skips prompt when the pane's shell is idle or has exited / `always`).
     pub fn request_close_block(
         &mut self,
         block_id: String,
         label: &str,
         snap: &HostSnapshot,
     ) -> InputAction {
-        let already_exited = snap
-            .frames
+        let idle_or_exited = snap
+            .panes
             .get(&block_id)
-            .is_some_and(|f| f.exit_code.is_some());
+            .is_some_and(|p| p.shell_idle || p.exited)
+            || snap
+                .frames
+                .get(&block_id)
+                .is_some_and(|f| f.exit_code.is_some());
         if self.close_confirm == "never"
-            || (self.close_confirm == "if_running" && already_exited)
+            || (self.close_confirm == "if_running" && idle_or_exited)
         {
             return InputAction::Host(HostCommand::CloseBlock {
                 block_id: Some(block_id),
@@ -221,6 +298,7 @@ impl InputRouter {
             UiMode::Terminal => self.handle_terminal_key(event, norm_code),
             UiMode::Prefix => self.handle_prefix_key(event, norm_code, snap),
             UiMode::Help { .. } => self.handle_help_key(event, snap),
+            UiMode::Goto { .. } => self.handle_goto_key(event, snap),
             UiMode::Prompt { .. } => self.handle_prompt_key(event),
             UiMode::Confirm { .. } => self.handle_confirm_key(event),
         }
@@ -312,6 +390,23 @@ impl InputRouter {
                 let idx = (d as u8 - b'1') as usize;
                 InputAction::Host(HostCommand::SelectWindowIndex(idx))
             }
+            KeyCode::Char('g') if no_ctrl_alt => {
+                let initial_sel = snap
+                    .goto_entries
+                    .iter()
+                    .position(|e| e.is_active)
+                    .unwrap_or(0);
+                self.mode = UiMode::Goto {
+                    query: String::new(),
+                    searching: false,
+                    filter: GotoFilter::All,
+                    session_filter: None,
+                    selected: initial_sel,
+                    scroll: 0,
+                };
+                InputAction::ModeChanged
+            }
+            KeyCode::Char('a') if no_ctrl_alt => InputAction::Host(HostCommand::JumpNextAttention),
             KeyCode::Char('x') if no_ctrl_alt => {
                 if let Some(target) = snap.target.as_ref() {
                     self.request_close_block(target.block_id.clone(), &target.block_label, snap)
@@ -322,14 +417,17 @@ impl InputRouter {
             KeyCode::Char('X') if no_ctrl_alt => {
                 if let Some(tab) = snap.windows.iter().find(|w| w.active) {
                     let wid = tab.window_id.clone();
-                    let all_exited = !snap.panes.is_empty()
-                        && snap.panes.keys().all(|bid| {
-                            snap.frames
-                                .get(bid)
-                                .is_some_and(|f| f.exit_code.is_some())
+                    let all_idle_or_exited = !snap.panes.is_empty()
+                        && snap.panes.iter().all(|(bid, pane)| {
+                            pane.shell_idle
+                                || pane.exited
+                                || snap
+                                    .frames
+                                    .get(bid)
+                                    .is_some_and(|f| f.exit_code.is_some())
                         });
                     if self.close_confirm == "never"
-                        || (self.close_confirm == "if_running" && all_exited)
+                        || (self.close_confirm == "if_running" && all_idle_or_exited)
                     {
                         return InputAction::Host(HostCommand::CloseWindow {
                             window_id: Some(wid),
@@ -477,6 +575,202 @@ impl InputRouter {
             KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
             KeyCode::PageDown => *scroll = scroll.saturating_add(8).min(max_lines),
             KeyCode::PageUp => *scroll = scroll.saturating_sub(8),
+            _ => {}
+        }
+        InputAction::ModeChanged
+    }
+
+    fn handle_goto_key(&mut self, event: KeyEvent, snap: &HostSnapshot) -> InputAction {
+        let UiMode::Goto {
+            query,
+            searching,
+            filter,
+            session_filter,
+            selected,
+            scroll,
+        } = &mut self.mode
+        else {
+            return InputAction::None;
+        };
+
+        let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
+        if *searching {
+            match event.code {
+                KeyCode::Esc => {
+                    if !query.is_empty() {
+                        query.clear();
+                        *selected = 0;
+                        *scroll = 0;
+                    } else {
+                        *searching = false;
+                    }
+                }
+                KeyCode::Enter => {
+                    let entries =
+                        filtered_goto_entries(snap, query, *filter, session_filter.as_deref());
+                    if let Some(chosen) = entries.get((*selected).min(entries.len().saturating_sub(1))) {
+                        let cmd = HostCommand::JumpTo {
+                            session_id: chosen.session_id.clone(),
+                            window_id: chosen.window_id.clone(),
+                            block_id: chosen.block_id.clone(),
+                        };
+                        self.mode = UiMode::Terminal;
+                        return InputAction::Host(cmd);
+                    }
+                    *searching = false;
+                }
+                KeyCode::Up => {
+                    *selected = selected.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    let count =
+                        filtered_goto_entries(snap, query, *filter, session_filter.as_deref()).len();
+                    if count > 0 {
+                        *selected = (*selected + 1).min(count - 1);
+                    }
+                }
+                KeyCode::Backspace => {
+                    query.pop();
+                    *selected = 0;
+                    *scroll = 0;
+                }
+                KeyCode::Char('u') if ctrl => {
+                    query.clear();
+                    *selected = 0;
+                    *scroll = 0;
+                }
+                KeyCode::Char(c) if !ctrl => {
+                    query.push(c);
+                    *selected = 0;
+                    *scroll = 0;
+                }
+                _ => {}
+            }
+            return InputAction::ModeChanged;
+        }
+
+        let entries = filtered_goto_entries(snap, query, *filter, session_filter.as_deref());
+        let count = entries.len();
+        if count > 0 && *selected >= count {
+            *selected = count - 1;
+        }
+
+        match event.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                if !query.is_empty() && event.code == KeyCode::Esc {
+                    query.clear();
+                    *selected = 0;
+                    *scroll = 0;
+                } else {
+                    self.mode = UiMode::Terminal;
+                }
+            }
+            KeyCode::Char('/') => {
+                *searching = true;
+            }
+            KeyCode::Enter => {
+                if let Some(chosen) = entries.get(*selected) {
+                    let cmd = HostCommand::JumpTo {
+                        session_id: chosen.session_id.clone(),
+                        window_id: chosen.window_id.clone(),
+                        block_id: chosen.block_id.clone(),
+                    };
+                    self.mode = UiMode::Terminal;
+                    return InputAction::Host(cmd);
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if count > 0 {
+                    *selected = (*selected + 1).min(count - 1);
+                }
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                *selected = selected.saturating_sub(1);
+            }
+            KeyCode::PageDown => {
+                if count > 0 {
+                    *selected = (*selected + 8).min(count - 1);
+                }
+            }
+            KeyCode::PageUp => {
+                *selected = selected.saturating_sub(8);
+            }
+            // Left/Right jump to the first row of the previous/next session section without wrapping.
+            KeyCode::Left => {
+                if let Some(cur) = entries.get(*selected) {
+                    let cur_sid = &cur.session_id;
+                    if let Some(prev_end) = entries[..*selected]
+                        .iter()
+                        .rposition(|e| &e.session_id != cur_sid)
+                    {
+                        let prev_sid = &entries[prev_end].session_id;
+                        let section_start = entries[..=prev_end]
+                            .iter()
+                            .position(|e| &e.session_id == prev_sid)
+                            .unwrap_or(prev_end);
+                        *selected = section_start;
+                    }
+                }
+            }
+            KeyCode::Right => {
+                if let Some(cur) = entries.get(*selected) {
+                    let cur_sid = &cur.session_id;
+                    if let Some(rel) = entries[*selected + 1..]
+                        .iter()
+                        .position(|e| &e.session_id != cur_sid)
+                    {
+                        *selected = *selected + 1 + rel;
+                    }
+                }
+            }
+            // State quick-filters: b/e/w/d/i/a
+            KeyCode::Char('b') => {
+                *filter = GotoFilter::Blocked;
+                *selected = 0;
+                *scroll = 0;
+            }
+            KeyCode::Char('e') => {
+                *filter = GotoFilter::Error;
+                *selected = 0;
+                *scroll = 0;
+            }
+            KeyCode::Char('w') => {
+                *filter = GotoFilter::Working;
+                *selected = 0;
+                *scroll = 0;
+            }
+            KeyCode::Char('d') => {
+                *filter = GotoFilter::Done;
+                *selected = 0;
+                *scroll = 0;
+            }
+            KeyCode::Char('i') => {
+                *filter = GotoFilter::Idle;
+                *selected = 0;
+                *scroll = 0;
+            }
+            KeyCode::Char('a') => {
+                *filter = GotoFilter::All;
+                *selected = 0;
+                *scroll = 0;
+            }
+            // `s` cycles session filter (None -> s1 -> s2 -> ... -> None) for >10 sessions.
+            KeyCode::Char('s') => {
+                let sids: Vec<String> = snap
+                    .sessions
+                    .iter()
+                    .map(|s| s.session_id.clone())
+                    .collect();
+                *session_filter = match session_filter.as_deref() {
+                    None => sids.first().cloned(),
+                    Some(cur) => sids
+                        .iter()
+                        .position(|s| s == cur)
+                        .and_then(|pos| sids.get(pos + 1).cloned()),
+                };
+                *selected = 0;
+                *scroll = 0;
+            }
             _ => {}
         }
         InputAction::ModeChanged
@@ -973,6 +1267,100 @@ mod tests {
                 assert_eq!(label.as_deref(), Some("foobar"));
             }
             other => panic!("expected CreateSession, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn goto_picker_filters_section_jumps_and_emits_jump_to() {
+        let mut snap = empty_snap();
+        snap.sessions = vec![
+            crate::rex::state::SessionItem {
+                session_id: "s1".into(),
+                label: "work".into(),
+                active: true,
+                state: crate::rex::activity::ProgramState::Blocked,
+                blocked_kind: Some(crate::rex::activity::BlockedKind::Permission),
+                progress: None,
+                unseen_bell: false,
+                attention_count: 1,
+            },
+            crate::rex::state::SessionItem {
+                session_id: "s2".into(),
+                label: "side".into(),
+                active: false,
+                state: crate::rex::activity::ProgramState::Idle,
+                blocked_kind: None,
+                progress: None,
+                unseen_bell: false,
+                attention_count: 0,
+            },
+        ];
+        snap.goto_entries = vec![
+            GotoEntry {
+                session_id: "s1".into(),
+                session_label: "work".into(),
+                window_id: "w1".into(),
+                window_label: "agents".into(),
+                block_id: "b1".into(),
+                block_label: "claude".into(),
+                app_name: Some("claude".into()),
+                process_name: None,
+                title: None,
+                cwd: Some("/repo/a".into()),
+                state: crate::rex::activity::ProgramState::Blocked,
+                blocked_kind: Some(crate::rex::activity::BlockedKind::Permission),
+                status_msg: None,
+                unseen_bell: false,
+                is_active: true,
+            },
+            GotoEntry {
+                session_id: "s2".into(),
+                session_label: "side".into(),
+                window_id: "w2".into(),
+                window_label: "logs".into(),
+                block_id: "b2".into(),
+                block_label: "tail".into(),
+                app_name: None,
+                process_name: Some("tail".into()),
+                title: None,
+                cwd: Some("/repo/b".into()),
+                state: crate::rex::activity::ProgramState::Idle,
+                blocked_kind: None,
+                status_msg: None,
+                unseen_bell: false,
+                is_active: false,
+            },
+        ];
+
+        let mut router =
+            InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), false);
+        router.handle_key(
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            false,
+            &snap,
+        );
+        router.handle_key(
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            false,
+            &snap,
+        );
+        // Right jumps to next session section (`s2`, `b2`).
+        router.handle_key(
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            false,
+            &snap,
+        );
+        match router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap) {
+            InputAction::Host(HostCommand::JumpTo {
+                session_id,
+                window_id,
+                block_id,
+            }) => {
+                assert_eq!(session_id, "s2");
+                assert_eq!(window_id, "w2");
+                assert_eq!(block_id, "b2");
+            }
+            other => panic!("expected JumpTo, got {other:?}"),
         }
     }
 

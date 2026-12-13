@@ -1,6 +1,7 @@
 use crate::{
     input::keys::UiMode,
     rex::{
+        activity::ProgramState,
         host::{ConnectionStatus, HostSnapshot},
         state::PaneInfo,
         terminal::{CellWidthKind, CursorInfo, CursorShape, Frame},
@@ -203,7 +204,7 @@ pub fn draw_workspace(
     }
 
     // Overlays draw last and own the outer cursor (e.g., Prompt input bar).
-    let overlay_cursor = draw_overlay(f, total, mode, snap, &cfg.prefix_label);
+    let overlay_cursor = draw_overlay(f, total, mode, snap, &mut layout, &cfg.prefix_label);
     let final_cursor = if mode.is_overlay() {
         overlay_cursor
     } else {
@@ -281,13 +282,29 @@ fn draw_pane_header(
     zoomed: bool,
 ) {
     let buf = f.buffer_mut();
+    let state = info.map_or(ProgramState::Idle, |i| i.state);
     let style = if focused {
         Style::default()
             .fg(Color::Black)
             .bg(Color::Cyan)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Gray).bg(Color::DarkGray)
+        match state {
+            ProgramState::Blocked => Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+            ProgramState::Error => Style::default()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+            ProgramState::Done => Style::default()
+                .fg(Color::Black)
+                .bg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+            ProgramState::Working => Style::default().fg(Color::Cyan).bg(Color::DarkGray),
+            ProgramState::Idle => Style::default().fg(Color::Gray).bg(Color::DarkGray),
+        }
     };
     for x in area.x..area.x + area.width {
         if let Some(cell) = buf.cell_mut((x, area.y)) {
@@ -296,10 +313,21 @@ fn draw_pane_header(
         }
     }
 
-    let label = info
-        .map(|i| i.label.as_str())
-        .unwrap_or(&pane.block_id);
-    let mut title = format!(" {}", sanitize_label(label, 28));
+    let label = info.map(|i| i.label.as_str()).unwrap_or(&pane.block_id);
+    let mut title = format!(" {}", sanitize_label(label, 24));
+    if let Some(i) = info {
+        if i.state != ProgramState::Idle {
+            title.push_str(&format!(" · {}", i.state.label(i.blocked_kind)));
+        } else if i.unseen_bell {
+            title.push_str(" · bell");
+        }
+        if let Some(prog) = i.progress {
+            title.push_str(&format!(" {}", prog.short_label()));
+        }
+        if let Some(msg) = i.status_msg.as_deref() {
+            title.push_str(&format!(" — {}", sanitize_label(msg, 24)));
+        }
+    }
     if zoomed && focused {
         title.push_str(" [Zoomed]");
     }

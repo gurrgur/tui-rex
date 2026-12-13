@@ -1,5 +1,8 @@
 use crate::{
-    rex::host::HostSnapshot,
+    rex::{
+        activity::ProgramState,
+        host::HostSnapshot,
+    },
     ui::{
         layout::{ComputedLayout, SidebarRowSlot},
         terminal::sanitize_label,
@@ -11,8 +14,20 @@ use ratatui::{
     style::{Color, Modifier, Style},
 };
 
-/// Draw the collapsible left workspace sidebar and vertical border, populating
-/// `layout.sidebar_rows` so clicks map 1:1 to rendered session rows.
+/// Return `(glyph, color)` for a rolled-up agent/program state.
+pub fn state_badge(state: ProgramState, unseen_bell: bool) -> (&'static str, Color) {
+    match state {
+        ProgramState::Blocked => ("!", Color::Yellow),
+        ProgramState::Error => ("✖", Color::Red),
+        ProgramState::Working => ("◐", Color::Cyan),
+        ProgramState::Done => ("✓", Color::Green),
+        ProgramState::Idle if unseen_bell => ("♪", Color::Yellow),
+        ProgramState::Idle => ("·", Color::DarkGray),
+    }
+}
+
+/// Draw the collapsible left workspace sidebar and vertical border, showing per-session rolled-up
+/// agent status badges and attention counts, and populating `layout.sidebar_rows`.
 pub fn draw_sidebar(
     f: &mut RatatuiFrame<'_>,
     snap: &HostSnapshot,
@@ -24,7 +39,6 @@ pub fn draw_sidebar(
     };
     let buf = f.buffer_mut();
 
-    // Fill sidebar background cleanly.
     let bg_style = Style::default().fg(Color::Reset).bg(Color::Reset);
     for y in area.y..area.y + area.height {
         for x in area.x..area.x + area.width {
@@ -35,7 +49,6 @@ pub fn draw_sidebar(
         }
     }
 
-    // Header row (`Sessions`).
     let header_text = sanitize_label(
         &format!(" Sessions ({prefix_label} b)"),
         usize::from(area.width),
@@ -49,8 +62,6 @@ pub fn draw_sidebar(
             .add_modifier(Modifier::BOLD),
     );
 
-    // Session rows starting at y + 1.
-    let max_label_cols = usize::from(area.width.saturating_sub(3));
     for (row_y, s) in (area.y + 1..area.y + area.height).zip(snap.sessions.iter()) {
         let row_rect = Rect::new(area.x, row_y, area.width, 1);
         layout.sidebar_rows.push(SidebarRowSlot {
@@ -58,25 +69,62 @@ pub fn draw_sidebar(
             rect: row_rect,
         });
 
-        let style = if s.active {
+        let (glyph, glyph_color) = state_badge(s.state, s.unseen_bell);
+        let row_bg = if s.active { Color::Cyan } else { Color::Reset };
+        let base_style = if s.active {
             Style::default()
                 .fg(Color::Black)
-                .bg(Color::Cyan)
+                .bg(row_bg)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::White)
+            Style::default().fg(Color::White).bg(row_bg)
         };
         for x in row_rect.x..row_rect.x + row_rect.width {
             if let Some(cell) = buf.cell_mut((x, row_y)) {
-                cell.set_symbol(" ").set_style(style);
+                cell.set_symbol(" ").set_style(base_style);
             }
         }
-        let marker = if s.active { "▸" } else { "·" };
+
+        // Right-aligned status word or attention count (`blocked`, `working`, `done`, or `2!`).
+        let badge_text = if s.attention_count > 1 {
+            format!("{} {}", s.attention_count, s.state.short_word())
+        } else if !s.state.short_word().is_empty() {
+            s.state.short_word().to_owned()
+        } else if s.unseen_bell {
+            "bell".to_owned()
+        } else {
+            String::new()
+        };
+        let badge_w = if badge_text.is_empty() || area.width < 18 {
+            0
+        } else {
+            badge_text.len() + 1
+        };
+
+        let glyph_style = if s.active {
+            base_style
+        } else {
+            Style::default()
+                .fg(glyph_color)
+                .add_modifier(Modifier::BOLD)
+        };
+        buf.set_string(area.x + 1, row_y, glyph, glyph_style);
+
+        let max_label_cols = usize::from(area.width).saturating_sub(3 + badge_w);
         let label = sanitize_label(&s.label, max_label_cols);
-        buf.set_string(area.x + 1, row_y, format!("{marker} {label}"), style);
+        buf.set_string(area.x + 3, row_y, &label, base_style);
+
+        if badge_w > 0 {
+            let bx = area.x + area.width - badge_w as u16;
+            let badge_style = if s.active {
+                base_style
+            } else {
+                Style::default().fg(glyph_color)
+            };
+            buf.set_string(bx, row_y, &badge_text, badge_style);
+        }
     }
 
-    // Draw 1-cell vertical sidebar separator (draggable hit target).
     if let Some(border_x) = layout.sidebar_border_x {
         let border_style = Style::default().fg(Color::DarkGray);
         for y in area.y..area.y + area.height {

@@ -3,7 +3,7 @@ use crate::{
     rex::{host::HostSnapshot, terminal::CursorShape},
     ui::{
         layout::{ChromeLayoutConfig, ComputedLayout},
-        terminal::{OuterCursor, UiRenderConfig, draw_workspace},
+        terminal::{OuterCursor, UiRenderConfig, draw_workspace, sanitize_label},
     },
 };
 use anyhow::Result;
@@ -304,10 +304,12 @@ pub struct RenderThread {
 }
 
 impl RenderThread {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         initial: HostSnapshot,
         chrome: ChromeLayoutConfig,
         tab_numbers: bool,
+        forward_notifications: bool,
         prefix_label: String,
         truecolor: bool,
         on_pane_viewports: impl Fn(HashMap<String, (u16, u16)>) + Send + 'static,
@@ -324,6 +326,7 @@ impl RenderThread {
                 };
                 let mut last_cursor_style: Option<(CursorShape, bool)> = None;
                 let mut last_pane_rects: HashMap<String, (u16, u16)> = HashMap::new();
+                let mut last_notified_seq: u64 = 0;
                 let (lock, cv) = &*worker_box.inner;
 
                 loop {
@@ -380,6 +383,17 @@ impl RenderThread {
                                 let _ = terminal.hide_cursor();
                             }
                             let _ = terminal.backend_mut().write_all(ESU);
+                            // Forward sanitized desktop notifications via outer OSC 9 (BEL/ESC/C0/C1 stripped).
+                            if forward_notifications
+                                && let Some((seq, ref body)) = snap.last_notification
+                                && seq > last_notified_seq
+                            {
+                                last_notified_seq = seq;
+                                let safe = sanitize_label(body, 200);
+                                if !safe.is_empty() {
+                                    let _ = write!(terminal.backend_mut(), "\x1b]9;{safe}\x07");
+                                }
+                            }
                             let _ = terminal.backend_mut().flush();
                         }
                     }

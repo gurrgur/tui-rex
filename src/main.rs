@@ -101,6 +101,7 @@ fn main() -> Result<()> {
         host.latest(),
         chrome,
         cfg.ui.tab_numbers,
+        cfg.ui.forward_notifications,
         cfg.keys.prefix.clone(),
         truecolor,
         move |rects| {

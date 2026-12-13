@@ -1,8 +1,12 @@
 use crate::{
     input::keys::UiMode,
-    rex::host::{ConnectionStatus, HostSnapshot},
+    rex::{
+        activity::ProgramState,
+        host::{ConnectionStatus, HostSnapshot},
+    },
     ui::{
         layout::{ComputedLayout, TabSlot},
+        sidebar::state_badge,
         terminal::sanitize_label,
     },
 };
@@ -12,8 +16,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
 };
 
-/// Draw the 1-row top tab strip (windows in server order + `[+]` button + right-aligned mode and
-/// health chips), populating `layout.tabs` and `layout.new_tab_btn`.
+/// Draw the 1-row top tab strip (windows in server order with per-tab rolled-up activity glyph +
+/// OSC 9;4 progress, `[+]` button, and right-aligned mode/zoom/health chips).
 pub fn draw_tab_bar(
     f: &mut RatatuiFrame<'_>,
     snap: &HostSnapshot,
@@ -34,7 +38,6 @@ pub fn draw_tab_bar(
         }
     }
 
-    // Build right-aligned status chips first so we know how much width remains for tabs.
     let mut chips: Vec<(String, Style)> = Vec::new();
     if let Some(chip) = mode.chip_label() {
         chips.push((
@@ -94,7 +97,6 @@ pub fn draw_tab_bar(
         right_edge = right_edge.saturating_sub(1);
     }
 
-    // Draw tab pills from left up to `right_edge - 4` (leaving space for ` + `).
     let mut x = area.x;
     let tab_limit = right_edge.saturating_sub(4);
     for (idx, win) in snap.windows.iter().enumerate() {
@@ -106,17 +108,28 @@ pub fn draw_tab_bar(
         } else {
             String::new()
         };
+        let state_suffix = if win.state != ProgramState::Idle || win.unseen_bell {
+            let (g, _) = state_badge(win.state, win.unseen_bell);
+            format!(" {g}")
+        } else {
+            String::new()
+        };
+        let prog_suffix = win
+            .progress
+            .map(|p| format!(" {}", p.short_label()))
+            .unwrap_or_default();
         let zoom_mark = if win.zoomed { " [Z]" } else { "" };
-        let clean_name = sanitize_label(&win.label, 18);
-        let pill = format!(" {prefix}{clean_name}{zoom_mark} ");
+        let clean_name = sanitize_label(&win.label, 16);
+        let pill = format!(" {prefix}{clean_name}{state_suffix}{prog_suffix}{zoom_mark} ");
         let pill_w = display_width(&pill) as u16;
+        let style = tab_style(win.active, win.state, win.unseen_bell);
+
         if x + pill_w > tab_limit {
             let avail = tab_limit.saturating_sub(x);
             if avail < 4 {
                 break;
             }
             let truncated = sanitize_label(&pill, usize::from(avail));
-            let style = tab_style(win.active);
             buf.set_string(x, area.y, &truncated, style);
             layout.tabs.push(TabSlot {
                 window_id: win.window_id.clone(),
@@ -125,7 +138,6 @@ pub fn draw_tab_bar(
             x += avail + 1;
             break;
         }
-        let style = tab_style(win.active);
         buf.set_string(x, area.y, &pill, style);
         layout.tabs.push(TabSlot {
             window_id: win.window_id.clone(),
@@ -134,7 +146,6 @@ pub fn draw_tab_bar(
         x += pill_w + 1;
     }
 
-    // Trailing `[+]` new-tab button.
     if x + 3 <= right_edge {
         let btn_rect = Rect::new(x, area.y, 3, 1);
         buf.set_string(
@@ -147,14 +158,29 @@ pub fn draw_tab_bar(
     }
 }
 
-fn tab_style(active: bool) -> Style {
+fn tab_style(active: bool, state: ProgramState, unseen_bell: bool) -> Style {
     if active {
-        Style::default()
+        return Style::default()
             .fg(Color::Black)
             .bg(Color::White)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::Gray).bg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD);
+    }
+    match state {
+        ProgramState::Blocked => Style::default()
+            .fg(Color::Black)
+            .bg(Color::Yellow)
+            .add_modifier(Modifier::BOLD),
+        ProgramState::Error => Style::default()
+            .fg(Color::White)
+            .bg(Color::Red)
+            .add_modifier(Modifier::BOLD),
+        ProgramState::Done => Style::default()
+            .fg(Color::Black)
+            .bg(Color::Green)
+            .add_modifier(Modifier::BOLD),
+        ProgramState::Working => Style::default().fg(Color::Cyan).bg(Color::DarkGray),
+        ProgramState::Idle if unseen_bell => Style::default().fg(Color::Yellow).bg(Color::DarkGray),
+        ProgramState::Idle => Style::default().fg(Color::Gray).bg(Color::DarkGray),
     }
 }
 

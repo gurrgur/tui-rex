@@ -1,7 +1,15 @@
 use crate::{
-    input::keys::UiMode,
-    rex::{host::HostSnapshot, terminal::CursorShape},
-    ui::terminal::{OuterCursor, sanitize_label},
+    input::keys::{UiMode, filtered_goto_entries},
+    rex::{
+        activity::{GotoFilter, ProgramState},
+        host::HostSnapshot,
+        terminal::CursorShape,
+    },
+    ui::{
+        layout::{ComputedLayout, GotoRowSlot},
+        sidebar::state_badge,
+        terminal::{OuterCursor, sanitize_label},
+    },
 };
 use ratatui::{
     Frame as RatatuiFrame,
@@ -12,6 +20,8 @@ use ratatui::{
 };
 
 const HELP_ENTRIES: &[(&str, &str)] = &[
+    ("g", "Open Goto picker (all panes & agents)"),
+    ("a", "Jump to next pane needing attention"),
     ("c", "New tab (window)"),
     ("v / -", "Split pane right / below"),
     ("h / j / k / l", "Focus pane left / down / up / right"),
@@ -31,7 +41,7 @@ const HELP_ENTRIES: &[(&str, &str)] = &[
 /// Return total rendered line count in the Help overlay for scroll clamping.
 pub fn help_line_count(filter: &str, snap: &HostSnapshot) -> usize {
     let needle = filter.to_ascii_lowercase();
-    let mut count = 2; // filter header + blank line
+    let mut count = 2;
     if !snap.shadowed_bindings.is_empty() {
         count += 2 + snap.shadowed_bindings.len();
     }
@@ -46,13 +56,14 @@ pub fn help_line_count(filter: &str, snap: &HostSnapshot) -> usize {
     count
 }
 
-/// Draw any active modal overlay (`Help`, `Prompt`, `Confirm`) centered over `total`.
-/// Returns an `OuterCursor` when a text input prompt is active so the real terminal cursor tracks it.
+/// Draw any active modal overlay (`Help`, `Goto`, `Prompt`, `Confirm`) centered over `total`.
+/// Populates `layout.goto_rows` when Goto is active and returns an `OuterCursor` for text prompts.
 pub fn draw_overlay(
     f: &mut RatatuiFrame<'_>,
     total: Rect,
     mode: &UiMode,
     snap: &HostSnapshot,
+    layout: &mut ComputedLayout,
     prefix_label: &str,
 ) -> Option<OuterCursor> {
     match mode {
@@ -62,6 +73,27 @@ pub fn draw_overlay(
             searching,
         } => {
             draw_help_overlay(f, total, filter, *scroll, *searching, snap, prefix_label);
+            None
+        }
+        UiMode::Goto {
+            query,
+            searching,
+            filter,
+            session_filter,
+            selected,
+            ..
+        } => {
+            draw_goto_overlay(
+                f,
+                total,
+                query,
+                *searching,
+                *filter,
+                session_filter.as_deref(),
+                *selected,
+                snap,
+                layout,
+            );
             None
         }
         UiMode::Prompt {
@@ -89,6 +121,230 @@ fn centered_rect(total: Rect, width: u16, height: u16) -> Rect {
     let x = total.x + total.width.saturating_sub(w) / 2;
     let y = total.y + total.height.saturating_sub(h) / 2;
     Rect::new(x, y, w, h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_goto_overlay(
+    f: &mut RatatuiFrame<'_>,
+    total: Rect,
+    query: &str,
+    searching: bool,
+    filter: GotoFilter,
+    session_filter: Option<&str>,
+    selected: usize,
+    snap: &HostSnapshot,
+    layout: &mut ComputedLayout,
+) {
+    let w = (total.width * 4 / 5).clamp(52, 92);
+    let h = (total.height * 4 / 5).clamp(12, 28);
+    let area = centered_rect(total, w, h);
+    f.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Go To Pane / Agent ")
+        .border_style(Style::default().fg(Color::Cyan));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if inner.width < 10 || inner.height < 5 {
+        return;
+    }
+
+    let entries = filtered_goto_entries(snap, query, filter, session_filter);
+    let clamped_sel = if entries.is_empty() {
+        0
+    } else {
+        selected.min(entries.len() - 1)
+    };
+
+    let buf = f.buffer_mut();
+    let iw = usize::from(inner.width);
+
+    // Row 0: Search & state filter bar.
+    let sess_tag = session_filter
+        .and_then(|sid| snap.sessions.iter().find(|s| s.session_id == sid))
+        .map(|s| format!(" · session:{}", sanitize_label(&s.label, 14)))
+        .unwrap_or_default();
+    let bar_text = if searching {
+        format!(
+            "Search: /{}_  [filter: {}]{sess_tag}",
+            sanitize_label(query, 28),
+            filter.label()
+        )
+    } else if !query.is_empty() {
+        format!(
+            "Query: `{}`  [filter: {}]{sess_tag}  (/ edit, b/e/w/d/i/a, s)",
+            sanitize_label(query, 20),
+            filter.label()
+        )
+    } else {
+        format!(
+            "Filter: [{}]{sess_tag}  (/ search · b/e/w/d/i/a state · s session · ←/→ group)",
+            filter.label()
+        )
+    };
+    buf.set_string(
+        inner.x,
+        inner.y,
+        sanitize_label(&bar_text, iw),
+        Style::default().fg(Color::Yellow),
+    );
+
+    // Reserve top 1 row for search bar and bottom 2 rows for divider + location footer.
+    let list_y = inner.y + 1;
+    let list_h = usize::from(inner.height.saturating_sub(3));
+    let footer_div_y = inner.y + inner.height - 2;
+    let footer_y = inner.y + inner.height - 1;
+
+    // Build flattened display rows (session headers + block entries).
+    enum DisplayRow<'a> {
+        Header(&'a str),
+        Entry {
+            idx: usize,
+            entry: &'a crate::rex::activity::GotoEntry,
+        },
+    }
+    let mut rows: Vec<DisplayRow<'_>> = Vec::new();
+    let mut last_sid: Option<&str> = None;
+    let mut selected_display_row: usize = 0;
+    for (idx, entry) in entries.iter().enumerate() {
+        if last_sid != Some(entry.session_id.as_str()) {
+            rows.push(DisplayRow::Header(&entry.session_label));
+            last_sid = Some(&entry.session_id);
+        }
+        if idx == clamped_sel {
+            selected_display_row = rows.len();
+        }
+        rows.push(DisplayRow::Entry { idx, entry });
+    }
+
+    if rows.is_empty() {
+        buf.set_string(
+            inner.x + 1,
+            list_y,
+            sanitize_label("No matching panes.", iw.saturating_sub(2)),
+            Style::default().fg(Color::DarkGray),
+        );
+    } else if list_h > 0 {
+        let scroll_top = if selected_display_row >= list_h {
+            selected_display_row + 1 - list_h
+        } else {
+            0
+        };
+        for (offset, row) in rows.iter().skip(scroll_top).take(list_h).enumerate() {
+            let y = list_y + offset as u16;
+            match row {
+                DisplayRow::Header(sess_name) => {
+                    let hdr = format!("▾ {}", sanitize_label(sess_name, iw.saturating_sub(2)));
+                    buf.set_string(
+                        inner.x,
+                        y,
+                        hdr,
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    );
+                }
+                DisplayRow::Entry { idx, entry } => {
+                    let is_sel = *idx == clamped_sel;
+                    let row_rect = Rect::new(inner.x, y, inner.width, 1);
+                    layout.goto_rows.push(GotoRowSlot {
+                        session_id: entry.session_id.clone(),
+                        window_id: entry.window_id.clone(),
+                        block_id: entry.block_id.clone(),
+                        rect: row_rect,
+                    });
+
+                    let (glyph, glyph_color) = state_badge(entry.state, entry.unseen_bell);
+                    let row_style = if is_sel {
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::White)
+                    };
+                    for x in row_rect.x..row_rect.x + row_rect.width {
+                        if let Some(cell) = buf.cell_mut((x, y)) {
+                            cell.set_symbol(" ").set_style(row_style);
+                        }
+                    }
+
+                    let glyph_style = if is_sel {
+                        row_style
+                    } else {
+                        Style::default()
+                            .fg(glyph_color)
+                            .add_modifier(Modifier::BOLD)
+                    };
+                    buf.set_string(inner.x + 2, y, glyph, glyph_style);
+
+                    let app_or_proc = entry
+                        .app_name
+                        .as_deref()
+                        .or(entry.process_name.as_deref())
+                        .unwrap_or("");
+                    let state_str = if entry.state != ProgramState::Idle {
+                        format!(" [{}]", entry.state.label(entry.blocked_kind))
+                    } else if entry.unseen_bell {
+                        " [bell]".to_owned()
+                    } else {
+                        String::new()
+                    };
+                    let active_mark = if entry.is_active { " *" } else { "" };
+                    let line_text = if !app_or_proc.is_empty() && app_or_proc != entry.block_label {
+                        format!(
+                            "{} ({}) · tab:{}{state_str}{active_mark}",
+                            sanitize_label(&entry.block_label, 22),
+                            sanitize_label(app_or_proc, 14),
+                            sanitize_label(&entry.window_label, 14),
+                        )
+                    } else {
+                        format!(
+                            "{} · tab:{}{state_str}{active_mark}",
+                            sanitize_label(&entry.block_label, 24),
+                            sanitize_label(&entry.window_label, 14),
+                        )
+                    };
+                    buf.set_string(
+                        inner.x + 4,
+                        y,
+                        sanitize_label(&line_text, iw.saturating_sub(4)),
+                        row_style,
+                    );
+                }
+            }
+        }
+    }
+
+    // Footer separator + selected entry's full location & status message.
+    for x in inner.x..inner.x + inner.width {
+        if let Some(cell) = buf.cell_mut((x, footer_div_y)) {
+            cell.set_symbol("─")
+                .set_style(Style::default().fg(Color::DarkGray));
+        }
+    }
+    let footer_text = if let Some(sel) = entries.get(clamped_sel) {
+        let cwd = sel.cwd.as_deref().unwrap_or("~");
+        let msg = sel
+            .status_msg
+            .as_deref()
+            .map(|m| format!(" · {m}"))
+            .unwrap_or_default();
+        format!(
+            "{} · {} · {}{msg}",
+            sel.session_label, sel.window_label, cwd
+        )
+    } else {
+        "Enter: jump · Esc: close".to_owned()
+    };
+    buf.set_string(
+        inner.x,
+        footer_y,
+        sanitize_label(&footer_text, iw),
+        Style::default().fg(Color::Gray),
+    );
 }
 
 fn draw_help_overlay(
@@ -176,9 +432,6 @@ fn draw_help_overlay(
     f.render_widget(widget, area);
 }
 
-/// Draw the Prompt overlay with cell-by-cell Ghostty `grapheme_width` horizontal scrolling on the
-/// input row only (leaving the hint line un-scrolled and keeping cursor position exact for wide
-/// CJK/emoji and combining marks).
 fn draw_prompt_overlay(
     f: &mut RatatuiFrame<'_>,
     total: Rect,
@@ -203,7 +456,6 @@ fn draw_prompt_overlay(
     let inner_w = usize::from(inner.width);
     let safe_cursor = cursor_byte.min(input.len());
 
-    // Split `input` into `(grapheme_str, col_width, start_byte)` using Ghostty's `grapheme_width`.
     let char_indices: Vec<(usize, char)> = input.char_indices().collect();
     let only_chars: Vec<char> = char_indices.iter().map(|&(_, c)| c).collect();
     let mut graphemes: Vec<(&str, usize, usize)> = Vec::new();
@@ -239,7 +491,6 @@ fn draw_prompt_overlay(
             continue;
         }
         if col_pos < scroll_x {
-            // Wide grapheme straddling left edge: skip.
             col_pos = next_col;
             continue;
         }
@@ -259,7 +510,6 @@ fn draw_prompt_overlay(
         col_pos = next_col;
     }
 
-    // Hint row on inner.y + 1 stays fixed (never horizontally scrolled).
     if inner.height >= 2 {
         let hint = sanitize_label("Enter: confirm · Esc: cancel", inner_w);
         buf.set_string(
