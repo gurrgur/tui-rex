@@ -1,6 +1,8 @@
 //! Step 0 of REDESIGN.md: pin down the rex server behaviour the mouse redesign relies on.
 //! Each assertion documents one server semantic; a failure means REDESIGN.md §5 needs revisiting.
-//! Skips (passes) when no local rex server is reachable.
+//!
+//! Always targets the local unix socket (never `REX_SERVER`), and skips when it is absent or
+//! refuses connections. Every created session is destroyed even when an assertion fails.
 
 use rexrs::api::{
     Direction, Layout, Side,
@@ -9,24 +11,89 @@ use rexrs::api::{
         TransferWindow, View, ViewLayoutNode, ViewResponse,
     },
 };
-use rtui::rex::transport::{ControlClient, connect_control, default_local_endpoint, default_socket_path};
+use rtui::rex::transport::{ControlClient, connect_control, default_socket_path};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::time::timeout;
 
-async fn connect(name: &str) -> Option<ControlClient> {
-    if !default_socket_path().exists() {
-        eprintln!("skipping: no local rex socket");
-        return None;
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+type Created = Arc<Mutex<Vec<String>>>;
+
+/// `Ok(None)` = no local server (skip); `Err` = server present but misbehaving (fail).
+async fn connect(name: &str) -> Result<Option<ControlClient>, String> {
+    let sock = default_socket_path();
+    if !sock.exists() {
+        return Ok(None);
     }
-    match connect_control(&default_local_endpoint(), name, None).await {
-        Ok(c) => Some(c),
-        Err(err) => {
-            eprintln!("skipping: cannot connect to local rex: {err:#}");
-            None
+    let endpoint = format!("unix://{}", sock.display());
+    match timeout(CALL_TIMEOUT, connect_control(&endpoint, name, None)).await {
+        Err(_) => Err(format!("connect to {endpoint} timed out")),
+        Ok(Ok(c)) => Ok(Some(c)),
+        Ok(Err(err)) => {
+            let refused = err.chain().any(|e| {
+                e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                    matches!(
+                        io.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    )
+                })
+            });
+            if refused { Ok(None) } else { Err(format!("connect to {endpoint}: {err:#}")) }
         }
     }
 }
 
-/// Creates a session whose single window holds two side-by-side shells.
-async fn two_pane_session(c: &mut ControlClient, label: &str) -> String {
+/// Runs `body` with a fresh client, then destroys every session it registered, whatever happened.
+async fn live<F, Fut>(name: &'static str, body: F)
+where
+    F: FnOnce(ControlClient, Created) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let Some(client) = connect(name).await.unwrap() else {
+        eprintln!("skipping {name}: no local rex server");
+        return;
+    };
+    let created = Created::default();
+    let outcome = tokio::spawn(timeout(BODY_TIMEOUT, body(client, created.clone()))).await;
+
+    let mut cleanup_errors = Vec::new();
+    let sessions = created.lock().unwrap().clone();
+    if !sessions.is_empty() {
+        match connect(&format!("{name}-cleanup")).await {
+            Ok(Some(mut admin)) => {
+                for sid in sessions {
+                    let res = timeout(CALL_TIMEOUT, async {
+                        let _ = admin.call(Attach::new(&sid)).await;
+                        admin.call(Destroy::new(&sid)).await
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => cleanup_errors.push(format!("destroy {sid}: {e}")),
+                        Err(_) => cleanup_errors.push(format!("destroy {sid}: timed out")),
+                    }
+                }
+            }
+            other => cleanup_errors.push(format!("cleanup connect failed: {:?}", other.err())),
+        }
+    }
+
+    match outcome {
+        Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
+        Err(join) => panic!("{name}: body task failed: {join}"),
+        Ok(Err(_)) => panic!("{name}: timed out after {BODY_TIMEOUT:?}"),
+        Ok(Ok(())) => {}
+    }
+    assert!(cleanup_errors.is_empty(), "cleanup failed: {cleanup_errors:?}");
+}
+
+/// Creates (and registers for cleanup) a session whose window holds two side-by-side shells.
+async fn two_pane_session(c: &mut ControlClient, created: &Created, label: &str) -> String {
     let mut create = Create::new();
     create.label = Some(label.to_owned());
     create.initial_windows = vec![CreateInitialWindow::new().layout(Layout::split(
@@ -35,6 +102,7 @@ async fn two_pane_session(c: &mut ControlClient, label: &str) -> String {
         Layout::shell(),
     ))];
     let sid = c.call(create).await.expect("create session").session_id;
+    created.lock().unwrap().push(sid.clone());
     c.call(Attach::new(&sid)).await.expect("attach");
     sid
 }
@@ -48,6 +116,16 @@ async fn new_window(c: &mut ControlClient, sid: &str) -> String {
 
 async fn view(c: &mut ControlClient, sid: &str) -> ViewResponse {
     c.call(View::new(sid)).await.expect("view")
+}
+
+async fn session_order(c: &mut ControlClient) -> Vec<String> {
+    c.call(List::new())
+        .await
+        .expect("list")
+        .sessions
+        .into_iter()
+        .map(|s| s.session_id)
+        .collect()
 }
 
 fn leaves(node: &ViewLayoutNode, out: &mut Vec<String>) {
@@ -77,156 +155,136 @@ fn windows(v: &ViewResponse) -> Vec<(String, Vec<String>)> {
         .collect()
 }
 
-fn api_code(err: &rexrs::Error) -> String {
-    err.api().map(|e| e.code().to_owned()).unwrap_or_else(|| format!("non-api: {err}"))
+fn blocks_of(v: &ViewResponse, win: &str) -> Vec<String> {
+    windows(v).into_iter().find(|(w, _)| w == win).map(|(_, b)| b).unwrap_or_default()
 }
 
-async fn destroy(c: &mut ControlClient, sid: &str) {
-    let _ = c.call(Attach::new(sid)).await;
-    let _ = c.call(Destroy::new(sid)).await;
+fn api_code<T>(res: rexrs::Result<T>) -> String {
+    match res {
+        Ok(_) => "ok".to_owned(),
+        Err(err) => err.api().map(|e| e.code().to_owned()).unwrap_or_else(|| format!("non-api: {err}")),
+    }
 }
 
-/// §5.4: a pane can be moved into another window of the same session; an unfocused move leaves
-/// the active window alone (peek relies on this); emptying a window closes it.
+/// §5.4: an unfocused pane moved into another window of the same session leaves the active
+/// window alone (drag peeking relies on this); emptying a window closes it.
 #[tokio::test]
-async fn move_block_across_windows_in_session() {
-    let Some(mut c) = connect("rtui-cap-move").await else { return };
-    let sid = two_pane_session(&mut c, "rtui-cap-move").await;
-    let result = async {
+async fn move_unfocused_block_across_windows() {
+    live("rtui-cap-move", |mut c, created| async move {
+        let sid = two_pane_session(&mut c, &created, "rtui-cap-move").await;
         let target_win = new_window(&mut c, &sid).await;
         let v = view(&mut c, &sid).await;
         let active_before = v.active_window_id.clone();
-        let wins = windows(&v);
-        let (src_win, src_blocks) = wins[0].clone();
+        let (src_win, src_blocks) = windows(&v)[0].clone();
         let focused = v.windows[0].focused_block_id.clone();
         let unfocused = src_blocks.iter().find(|b| Some(*b) != focused.as_ref()).unwrap().clone();
-        let anchor = wins.iter().find(|(w, _)| *w == target_win).unwrap().1[0].clone();
+        let anchor = blocks_of(&v, &target_win)[0].clone();
 
         let mut mv = MoveBlock::new(&sid, &unfocused, &anchor).direction(Direction::Vertical);
         mv.side = Some(Side::Before);
-        c.call(mv).await.map_err(|e| format!("move_block across windows: {e}"))?;
+        c.call(mv).await.expect("move_block across windows");
 
         let v = view(&mut c, &sid).await;
-        let wins = windows(&v);
-        let target = &wins.iter().find(|(w, _)| *w == target_win).unwrap().1;
-        assert_eq!(target, &vec![unfocused.clone(), anchor.clone()], "inserted before anchor");
+        assert_eq!(blocks_of(&v, &target_win), vec![unfocused.clone(), anchor.clone()], "inserted before anchor");
         assert_eq!(v.active_window_id, active_before, "unfocused move keeps active window");
 
-        // Moving the last remaining block out of the source window closes that window.
-        let last = wins.iter().find(|(w, _)| *w == src_win).unwrap().1[0].clone();
-        c.call(MoveBlock::new(&sid, &last, &anchor))
-            .await
-            .map_err(|e| format!("move last block: {e}"))?;
+        let last = blocks_of(&v, &src_win)[0].clone();
+        c.call(MoveBlock::new(&sid, &last, &anchor)).await.expect("move last block");
         let v = view(&mut c, &sid).await;
-        assert!(
-            windows(&v).iter().all(|(w, _)| *w != src_win),
-            "emptied source window is closed"
-        );
-        Ok::<_, String>(())
-    }
+        assert!(windows(&v).iter().all(|(w, _)| *w != src_win), "emptied source window is closed");
+    })
     .await;
-    destroy(&mut c, &sid).await;
-    result.unwrap();
+}
+
+/// §5.4: moving the focused pane activates the destination window and keeps it focused, even
+/// when the source window survives.
+#[tokio::test]
+async fn move_focused_block_activates_destination() {
+    live("rtui-cap-move-focused", |mut c, created| async move {
+        let sid = two_pane_session(&mut c, &created, "rtui-cap-move-focused").await;
+        let target_win = new_window(&mut c, &sid).await;
+        let v = view(&mut c, &sid).await;
+        let src_win = windows(&v)[0].0.clone();
+        let focused = v.windows[0].focused_block_id.clone().expect("source has focus");
+        assert_eq!(v.active_window_id.as_deref(), Some(src_win.as_str()));
+        let anchor = blocks_of(&v, &target_win)[0].clone();
+
+        c.call(MoveBlock::new(&sid, &focused, &anchor)).await.expect("move focused block");
+
+        let v = view(&mut c, &sid).await;
+        assert_eq!(v.active_window_id.as_deref(), Some(target_win.as_str()), "destination active");
+        let target = v.windows.iter().find(|w| w.window_id.as_deref() == Some(&target_win)).unwrap();
+        assert_eq!(target.focused_block_id.as_deref(), Some(focused.as_str()), "moved block focused");
+        assert_eq!(blocks_of(&v, &src_win).len(), 1, "source window survives with its other block");
+    })
+    .await;
 }
 
 /// §5.4: cross-session pane moves are not possible (blocked on `session.transfer_block`).
 #[tokio::test]
 async fn move_block_rejects_cross_session_anchor() {
-    let Some(mut c) = connect("rtui-cap-xsession").await else { return };
-    let a = two_pane_session(&mut c, "rtui-cap-xs-a").await;
-    let b = two_pane_session(&mut c, "rtui-cap-xs-b").await;
-    let result = async {
+    live("rtui-cap-xsession", |mut c, created| async move {
+        let a = two_pane_session(&mut c, &created, "rtui-cap-xs-a").await;
+        let b = two_pane_session(&mut c, &created, "rtui-cap-xs-b").await;
         let block = windows(&view(&mut c, &a).await)[0].1[0].clone();
         let anchor = windows(&view(&mut c, &b).await)[0].1[0].clone();
         for sid in [&a, &b] {
-            let err = c
-                .call(MoveBlock::new(sid, &block, &anchor))
-                .await
-                .err()
-                .ok_or_else(|| format!("move_block in {sid} unexpectedly succeeded across sessions"))?;
-            assert_eq!(api_code(&err), "not_found", "cross-session move_block via {sid}");
+            let code = api_code(c.call(MoveBlock::new(sid, &block, &anchor)).await);
+            assert_eq!(code, "not_found", "cross-session move_block via {sid}");
         }
-        Ok::<_, String>(())
-    }
+    })
     .await;
-    destroy(&mut c, &a).await;
-    destroy(&mut c, &b).await;
-    result.unwrap();
 }
 
 /// §5.4: the active window is shared session state, so drag peeking must stay client-local.
 #[tokio::test]
 async fn focus_window_is_shared_between_clients() {
-    let Some(mut c) = connect("rtui-cap-focus-a").await else { return };
-    let Some(mut other) = connect("rtui-cap-focus-b").await else { return };
-    let sid = two_pane_session(&mut c, "rtui-cap-focus").await;
-    let result = async {
-        other.call(Attach::new(&sid)).await.map_err(|e| format!("attach other: {e}"))?;
+    live("rtui-cap-focus", |mut c, created| async move {
+        let mut other = connect("rtui-cap-focus-b").await.unwrap().expect("second client");
+        let sid = two_pane_session(&mut c, &created, "rtui-cap-focus").await;
+        other.call(Attach::new(&sid)).await.expect("attach other");
         let win = new_window(&mut c, &sid).await;
-        c.call(FocusWindow::new(&sid, &win)).await.map_err(|e| format!("focus_window: {e}"))?;
+        c.call(FocusWindow::new(&sid, &win)).await.expect("focus_window");
         let seen = view(&mut other, &sid).await.active_window_id;
         assert_eq!(seen.as_deref(), Some(win.as_str()), "other client sees new active window");
-        Ok::<_, String>(())
-    }
+    })
     .await;
-    destroy(&mut c, &sid).await;
-    result.unwrap();
 }
 
 /// §5.6: transferring a session's last window leaves the source session alive and empty.
 #[tokio::test]
 async fn transfer_last_window_keeps_source_session() {
-    let Some(mut c) = connect("rtui-cap-transfer").await else { return };
-    let a = two_pane_session(&mut c, "rtui-cap-tr-a").await;
-    let b = two_pane_session(&mut c, "rtui-cap-tr-b").await;
-    let result = async {
+    live("rtui-cap-transfer", |mut c, created| async move {
+        let a = two_pane_session(&mut c, &created, "rtui-cap-tr-a").await;
+        let b = two_pane_session(&mut c, &created, "rtui-cap-tr-b").await;
         let win = windows(&view(&mut c, &a).await)[0].0.clone();
-        c.call(TransferWindow::new(&a, &win, &b))
-            .await
-            .map_err(|e| format!("transfer_window: {e}"))?;
-        let in_b = windows(&view(&mut c, &b).await).iter().any(|(w, _)| *w == win);
-        assert!(in_b, "window arrives in target session");
-        let sessions = c.call(List::new()).await.map_err(|e| format!("list: {e}"))?.sessions;
-        assert!(sessions.iter().any(|s| s.session_id == a), "source session survives");
+        c.call(TransferWindow::new(&a, &win, &b)).await.expect("transfer_window");
+        assert!(windows(&view(&mut c, &b).await).iter().any(|(w, _)| *w == win), "window arrives");
+        assert!(session_order(&mut c).await.contains(&a), "source session survives");
         assert!(windows(&view(&mut c, &a).await).is_empty(), "source session has no windows");
-        Ok::<_, String>(())
-    }
+    })
     .await;
-    destroy(&mut c, &a).await;
-    destroy(&mut c, &b).await;
-    result.unwrap();
 }
 
-/// §5.6: `session.move` inserts before `before_session_id` (global order) and rejects self-targets.
+/// §5.6: `session.move` inserts immediately before `before_session_id`, the order is global,
+/// the mover must be attached (`conflict` otherwise), and self-targets are `bad_request`.
 #[tokio::test]
-async fn session_move_inserts_before_and_rejects_self() {
-    let Some(mut c) = connect("rtui-cap-order").await else { return };
-    let a = two_pane_session(&mut c, "rtui-cap-ord-a").await;
-    let b = two_pane_session(&mut c, "rtui-cap-ord-b").await;
-    let result = async {
-        c.call(Move::new(&b).before_session_id(&a))
-            .await
-            .map_err(|e| format!("session.move: {e}"))?;
-        let order: Vec<String> = c
-            .call(List::new())
-            .await
-            .map_err(|e| format!("list: {e}"))?
-            .sessions
-            .into_iter()
-            .map(|s| s.session_id)
-            .filter(|s| *s == a || *s == b)
-            .collect();
-        assert_eq!(order, vec![b.clone(), a.clone()], "b now precedes a");
-        let err = c
-            .call(Move::new(&a).before_session_id(&a))
-            .await
-            .err()
-            .ok_or("self-targeted session.move unexpectedly succeeded")?;
-        assert_eq!(api_code(&err), "bad_request", "self-targeted session.move");
-        Ok::<_, String>(())
-    }
+async fn session_move_semantics() {
+    live("rtui-cap-order", |mut c, created| async move {
+        let a = two_pane_session(&mut c, &created, "rtui-cap-ord-a").await;
+        let _b = two_pane_session(&mut c, &created, "rtui-cap-ord-b").await;
+        let z = two_pane_session(&mut c, &created, "rtui-cap-ord-c").await;
+        c.call(Move::new(&z).before_session_id(&a)).await.expect("session.move");
+
+        let mut other = connect("rtui-cap-order-b").await.unwrap().expect("second client");
+        let order = session_order(&mut other).await;
+        let (iz, ia) = (order.iter().position(|s| *s == z), order.iter().position(|s| *s == a));
+        assert_eq!(iz.map(|i| i + 1), ia, "moved session sits directly before target, for all clients");
+
+        let code = api_code(other.call(Move::new(&a).before_session_id(&z)).await);
+        assert_eq!(code, "conflict", "unattached session.move");
+        let code = api_code(c.call(Move::new(&a).before_session_id(&a)).await);
+        assert_eq!(code, "bad_request", "self-targeted session.move");
+    })
     .await;
-    destroy(&mut c, &a).await;
-    destroy(&mut c, &b).await;
-    result.unwrap();
 }
