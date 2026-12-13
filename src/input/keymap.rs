@@ -67,6 +67,7 @@ impl Chord {
             "delete" | "del" => KeyCode::Delete,
             "backspace" => KeyCode::Backspace,
             "space" => KeyCode::Char(' '),
+            "plus" => KeyCode::Char('+'),
             "tab" => KeyCode::Tab,
             "enter" | "return" => KeyCode::Enter,
             "esc" | "escape" => KeyCode::Esc,
@@ -138,6 +139,7 @@ impl Chord {
         }
         parts.push(match self.code {
             KeyCode::Char(' ') => "space".into(),
+            KeyCode::Char('+') => "plus".into(),
             KeyCode::Char(c) => c.to_string(),
             KeyCode::F(n) => format!("f{n}"),
             KeyCode::PageUp => "pageup".into(),
@@ -190,10 +192,14 @@ impl Keymap {
             let Some(cmd) = Command::from_id(id) else {
                 bail!("[keys] unknown command `{name}`");
             };
+            // A later legacy/new spelling of the same command replaces the earlier one.
+            user_owner.retain(|_, owner| *owner != cmd);
             let mut chords = Vec::new();
+            let mut skipped_prefix = false;
             for spec in binding.specs() {
                 if spec.trim().to_ascii_lowercase().starts_with("prefix+") {
                     warnings.push(format!("[keys] `{spec}` ignored: rtui has no prefix key"));
+                    skipped_prefix = true;
                     continue;
                 }
                 let chord = Chord::parse(spec)?;
@@ -210,7 +216,10 @@ impl Keymap {
                 chords.push(chord);
             }
             user.retain(|(c, _)| *c != cmd);
-            user.push((cmd, chords));
+            // Only `prefix+…` entries: keep the defaults instead of unbinding.
+            if !(chords.is_empty() && skipped_prefix) {
+                user.push((cmd, chords));
+            }
         }
 
         let mut bindings = Vec::new();
@@ -374,11 +383,40 @@ mod tests {
             Keymap::from_config(&keys(&[("tab.new", &["t"])])).is_err(),
             "plain keys rejected"
         );
+
+        // A prefix-only legacy entry keeps the defaults; a legacy + new spelling of the same
+        // command keeps only the last one, without stale chord ownership.
+        let (km, _) = Keymap::from_config(&keys(&[("goto", &["prefix+g"])])).unwrap();
+        assert_eq!(
+            km.lookup(&ev(KeyCode::Char('G'), KeyModifiers::CONTROL)),
+            Some(Command::PaletteGoto)
+        );
+        let (km, _) = Keymap::from_config(&keys(&[
+            ("goto", &["alt+g"]),
+            ("palette.goto", &["alt+h"]),
+            ("tab.new", &["alt+g"]),
+        ]))
+        .unwrap();
+        assert_eq!(
+            km.lookup(&ev(KeyCode::Char('g'), KeyModifiers::ALT)),
+            Some(Command::TabNew)
+        );
+        assert_eq!(
+            km.lookup(&ev(KeyCode::Char('h'), KeyModifiers::ALT)),
+            Some(Command::PaletteGoto)
+        );
+        // BackTab is shift+tab.
+        let (km, _) = Keymap::from_config(&keys(&[("tab.prev", &["ctrl+shift+tab"])])).unwrap();
+        assert_eq!(
+            km.lookup(&ev(KeyCode::BackTab, KeyModifiers::CONTROL)),
+            Some(Command::TabPrev)
+        );
     }
 
     #[test]
     fn labels_round_trip() {
         for spec in [
+            "ctrl+plus",
             "ctrl+shift+t",
             "alt+shift+p",
             "ctrl+shift+pageup",
