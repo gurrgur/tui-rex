@@ -157,10 +157,6 @@ fn draw_dialog_buttons(f: &mut RatatuiFrame<'_>, area: Rect, label: &str, destru
     for x in area.x + 1..accept.right() {
         buf[(x, y)].reset();
     }
-    let hint = if destructive { "Enter/Y · Esc/N" } else { "Enter · Esc" };
-    if usize::from(cancel.x - area.x - 1) > crate::ui::tabs::display_width(hint) {
-        buf.set_string(area.x + 1, y, hint, Style::default().fg(Color::DarkGray));
-    }
     buf.set_string(cancel.x, y, " [Cancel] ", Style::default().fg(Color::White).bg(Color::DarkGray));
     buf.set_string(accept.x, y, format!(" [{label}] "), if destructive {
         Style::default().fg(Color::White).bg(Color::Indexed(88))
@@ -745,7 +741,7 @@ fn draw_rex_prompt_overlay(
 
             if matches.is_empty() {
                 let msg = if *allow_other && !filter.trim().is_empty() {
-                    format!("Press Enter to submit `{}`", sanitize_label(filter, 32))
+                    format!("Custom choice: `{}`", sanitize_label(filter, 32))
                 } else {
                     "No matching items.".to_owned()
                 };
@@ -795,10 +791,12 @@ fn draw_rex_prompt_overlay(
             let footer_y = inner.y + inner.height - 2;
             let footer = if let Some(rej) = prompt.rejection.as_deref() {
                 rej.to_owned()
+            } else if area.width < 24 {
+                "Enter: submit · Esc: cancel".to_owned()
             } else if *multiple {
-                "↑/↓: move · Space: toggle · Enter: submit · Esc: cancel".to_owned()
+                "Space: toggle selection".to_owned()
             } else {
-                "↑/↓: move · Enter: select · Esc: cancel".to_owned()
+                String::new()
             };
             buf.set_string(
                 inner.x,

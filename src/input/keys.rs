@@ -841,9 +841,7 @@ impl InputRouter {
         self.mode = UiMode::Confirm {
             action: ConfirmAction::CloseWindow { window_id },
             opened_at: Instant::now(),
-            message: format!(
-                "Close tab `{clean}` and all its panes? (y/Enter to confirm, n/Esc to cancel)"
-            ),
+            message: format!("Close tab `{clean}` and all its panes?"),
         };
         InputAction::ModeChanged
     }
@@ -867,9 +865,7 @@ impl InputRouter {
                 session_id,
             },
             opened_at: Instant::now(),
-            message: format!(
-                "Destroy session `{clean}` and all its tabs? (y/Enter to confirm, n/Esc to cancel)"
-            ),
+            message: format!("Destroy session `{clean}` and all its tabs?"),
         };
         InputAction::ModeChanged
     }
@@ -951,7 +947,7 @@ impl InputRouter {
         self.mode = UiMode::Confirm {
             action: ConfirmAction::CloseBlock { block_id },
             opened_at: Instant::now(),
-            message: format!("Close pane `{clean}`? (y/Enter to confirm, n/Esc to cancel)"),
+            message: format!("Close pane `{clean}`?"),
         };
         InputAction::ModeChanged
     }
