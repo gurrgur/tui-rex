@@ -859,8 +859,7 @@ impl HostState {
                     .filter(|s| !s.is_empty())
                     .or_else(|| summary.app_name.clone())
                     .or_else(|| summary.process_name.clone())
-                    .or_else(|| summary.title.clone())
-                    .unwrap_or_else(|| short_id(&bid));
+                    .unwrap_or_else(|| default_pane_label(Some(&creator_name)).into());
                 let owned_by_self = block.owner.as_deref() == Some(self.client_id.as_str());
                 let is_terminal = creator_name == TERMINAL_CREATOR;
                 map.insert(
@@ -925,8 +924,7 @@ impl HostState {
                             .filter(|s| !s.is_empty())
                             .or_else(|| summary.app_name.clone())
                             .or_else(|| summary.process_name.clone())
-                            .or_else(|| summary.title.clone())
-                            .unwrap_or_else(|| short_id(&bid));
+                            .unwrap_or_else(|| default_pane_label(b.creator_name.as_deref()).into());
                         out.push(GotoEntry {
                             host_id: String::new(),
                             host_label: String::new(),
@@ -1176,6 +1174,10 @@ fn first_visible_block_in_window(win: &Window) -> Option<&LayerBlock> {
         .filter(|l| is_floating_layer(l) && !is_layer_minimized(l))
         .flat_map(|l| l.blocks.iter())
         .next()
+}
+
+fn default_pane_label(creator: Option<&str>) -> &'static str {
+    if creator == Some(TERMINAL_CREATOR) { "Terminal" } else { "Pane" }
 }
 
 fn short_id(id: &str) -> String {

@@ -240,7 +240,7 @@ pub fn draw_workspace(
                 let frame = snap.frames.get(&pane.block_id).map(|arc| arc.as_ref());
                 if let Some(hdr) = pane.header_rect {
                     let label = pane_label(snap, &pane.block_id);
-                    draw_pane_header(f, hdr, pane, info, &label, frame, is_focused, any_zoomed, cfg.icons);
+                    draw_pane_header(f, hdr, pane, info, &label, is_focused, any_zoomed, cfg.icons);
                 }
                 // Peeked panes usually have no stream: a labelled placeholder, not "Restoring".
                 if layout.peeked && frame.is_none() {
@@ -361,7 +361,7 @@ fn draw_floating_layer(
         let frame = snap.frames.get(&pane.block_id).map(|arc| arc.as_ref());
         if let Some(hdr) = pane.header_rect {
             let label = pane_label(snap, &pane.block_id);
-            draw_pane_header(f, hdr, pane, info, &label, frame, is_focused, false, cfg.icons);
+            draw_pane_header(f, hdr, pane, info, &label, is_focused, false, cfg.icons);
         }
         let copy_cursor = match mode {
             UiMode::Copy {
@@ -443,7 +443,7 @@ fn draw_dividers(f: &mut RatatuiFrame<'_>, dividers: &[DividerSlot]) {
     }
 }
 
-/// Header label: the pane's label, else its goto entry (peeked tabs), else the block id.
+/// Header label: the pane's name, or its goto entry when peeking at another tab.
 fn pane_label(snap: &HostSnapshot, block_id: &str) -> String {
     snap.panes
         .get(block_id)
@@ -451,10 +451,10 @@ fn pane_label(snap: &HostSnapshot, block_id: &str) -> String {
         .or_else(|| {
             snap.goto_entries
                 .iter()
-                .find(|e| e.block_id == block_id)
+                .find(|e| e.host_id == snap.host_id && e.block_id == block_id)
                 .map(|e| e.block_label.clone())
         })
-        .unwrap_or_else(|| block_id.to_owned())
+        .unwrap_or_else(|| "Pane".to_owned())
 }
 
 /// Herdr-style scrollbar in the pane's reserved lane: a thin `▕` track with a thumb sized to the
@@ -547,6 +547,74 @@ fn draw_pointer(
     }
 }
 
+/// Keep two path components so panes in identically named directories are distinguishable.
+fn short_cwd(cwd: &str) -> &str {
+    let path = cwd.trim_end_matches('/');
+    if path.is_empty() {
+        return cwd;
+    }
+    let mut separators = path.rmatch_indices('/');
+    separators.next();
+    match separators.next() {
+        Some((index, _)) if index > 0 => &path[index + 1..],
+        _ => path,
+    }
+}
+
+/// Name and activity take priority over progress and location when space is tight.
+fn pane_title(label: &str, info: Option<&PaneInfo>, width: usize) -> (String, Option<(usize, Color)>) {
+    use crate::ui::tabs::display_width;
+
+    let padding = if width > 1 { " " } else { "" };
+    let available = width - padding.len();
+    let name = sanitize_label(label, available);
+    let name = if name.trim().is_empty() { "Pane" } else { &name };
+    let state = info.map_or(ProgramState::Idle, |p| p.state);
+    let bell = info.is_some_and(|p| p.unseen_bell);
+    let status = match state {
+        ProgramState::Blocked => Some(match info.and_then(|p| p.blocked_kind) {
+            Some(crate::rex::activity::BlockedKind::Permission) => "permission needed",
+            Some(crate::rex::activity::BlockedKind::Auth) => "auth needed",
+            Some(crate::rex::activity::BlockedKind::Question) => "awaiting answer",
+            None => "blocked",
+        }),
+        ProgramState::Error => Some("failed"),
+        ProgramState::Idle if bell => Some("bell"),
+        _ => None,
+    };
+    let (glyph, color) = state_badge(state, bell);
+    let activity_room = available.saturating_sub(display_width(name).min(8));
+    let activity = if let Some(text) = status.filter(|s| display_width(s) + 3 <= activity_room) {
+        format!(" · {text}")
+    } else if (status.is_some() || is_dot(state)) && available >= 3 {
+        format!(" {glyph}")
+    } else {
+        String::new()
+    };
+    let name_budget = available.saturating_sub(display_width(&activity));
+    let name = sanitize_label(name, name_budget);
+    let mut remaining = name_budget.saturating_sub(display_width(&name));
+    let progress = info.and_then(|p| p.progress).map(|p| format!(" {}", p.short_label()))
+        .filter(|s| display_width(s) <= remaining);
+    if let Some(s) = &progress {
+        remaining -= display_width(s);
+    }
+    let mut title = format!("{padding}{name}");
+    if let Some(cwd) = info.and_then(|p| p.cwd.as_deref()) {
+        let cwd = sanitize_label(short_cwd(cwd), 32);
+        if !cwd.is_empty() && display_width(&cwd) + 3 <= remaining {
+            title.push_str(" · ");
+            title.push_str(&cwd);
+        }
+    }
+    let dot = (activity.strip_prefix(' ') == Some(glyph)).then(|| (display_width(&title) + 1, color));
+    title.push_str(&activity);
+    if let Some(progress) = progress {
+        title.push_str(&progress);
+    }
+    (title, dot)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_pane_header(
     f: &mut RatatuiFrame<'_>,
@@ -554,7 +622,6 @@ fn draw_pane_header(
     pane: &PaneSlot,
     info: Option<&PaneInfo>,
     label: &str,
-    frame: Option<&Frame>,
     focused: bool,
     zoomed: bool,
     icons: IconSet,
@@ -588,42 +655,9 @@ fn draw_pane_header(
         }
     }
 
-    let mut title = format!(" {}", sanitize_label(label, 24));
-    if zoomed && focused {
-        title.push_str(" [Zoomed]");
-    }
-    if let Some(fr) = frame
-        && fr.scrollback_offset > 0
-    {
-        title.push_str(&format!(" [-{}]", fr.scrollback_offset));
-    }
-    if let Some(i) = info
-        && !i.owned_by_self
-        && let Some(fr) = frame
-    {
-        title.push_str(&format!(" ({}x{})", fr.cols, fr.rows));
-    }
-    // Working / done: a coloured dot (as on sessions and tabs) instead of the word.
-    let mut dot: Option<(usize, Color)> = None;
-    if let Some(i) = info {
-        if is_dot(i.state) {
-            let (glyph, color) = state_badge(i.state, false);
-            dot = Some((crate::ui::tabs::display_width(&title) + 1, color));
-            title.push_str(&format!(" {glyph}"));
-        } else if i.state != ProgramState::Idle {
-            title.push_str(&format!(" · {}", i.state.label(i.blocked_kind)));
-        } else if i.unseen_bell {
-            title.push_str(" · bell");
-        }
-        if let Some(prog) = i.progress {
-            title.push_str(&format!(" {}", prog.short_label()));
-        }
-        if let Some(msg) = i.status_msg.as_deref() {
-            title.push_str(&format!(" — {}", sanitize_label(msg, 24)));
-        }
-    }
     let max_title = usize::from(pane.title_rect.map_or(area.width, |r| r.width));
-    buf.set_string(area.x, area.y, sanitize_label(&title, max_title), style);
+    let (title, dot) = pane_title(label, info, max_title);
+    buf.set_string(area.x, area.y, title, style);
     if let Some((col, color)) = dot.filter(|(c, _)| *c < max_title)
         && let Some(cell) = buf.cell_mut((area.x + col as u16, area.y))
     {
@@ -895,7 +929,7 @@ fn draw_status_bar(
             " {} · {} · {} ",
             sanitize_label(&t.session_label, 20),
             sanitize_label(&t.window_label, 20),
-            sanitize_label(&t.block_label, 20),
+            sanitize_label(&pane_label(snap, &t.block_id), 20),
         ),
         None => format!(
             " {} ",
@@ -932,6 +966,13 @@ fn draw_status_bar(
                 .bg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         ));
+    } else if *mode == UiMode::Terminal
+        && let Some(message) = snap.target.as_ref()
+            .and_then(|t| snap.panes.get(&t.block_id))
+            .and_then(|p| p.status_msg.as_deref())
+            .filter(|m| !m.trim().is_empty())
+    {
+        spans.push(Span::styled(format!(" {} ", sanitize_label(message, 60)), Style::default().fg(Color::Gray)));
     } else if !snap.shadowed_bindings.is_empty() && *mode == UiMode::Terminal {
         spans.push(Span::styled(
             format!(
@@ -1003,6 +1044,42 @@ mod tests {
     };
     use ratatui::{Terminal, backend::TestBackend};
     use std::sync::Arc;
+
+    #[test]
+    fn pane_title_drops_location_before_name_or_activity() {
+        let mut info = PaneInfo {
+            block_id: "b1".into(),
+            label: "Claude Code".into(),
+            creator_name: String::new(),
+            flavor: String::new(),
+            owner: None,
+            owned_by_self: true,
+            is_terminal: true,
+            description: None,
+            stream_error: None,
+            state: ProgramState::Working,
+            blocked_kind: None,
+            app_name: None,
+            status_msg: Some("Verbose agent message".into()),
+            process_name: None,
+            title: None,
+            cwd: Some("/home/user/Workspace/rtui/src/".into()),
+            progress: None,
+            unseen_bell: false,
+            shell_idle: false,
+            exited: false,
+            floating_layer_id: None,
+        };
+        let (wide, _) = pane_title(&info.label, Some(&info), 48);
+        assert_eq!(wide, " Claude Code · rtui/src ●");
+        let (narrow, dot) = pane_title(&info.label, Some(&info), 14);
+        assert_eq!(narrow, " Claude Code ●");
+        assert_eq!(dot, Some((13, Color::Green)));
+        info.state = ProgramState::Blocked;
+        info.blocked_kind = Some(crate::rex::activity::BlockedKind::Permission);
+        assert_eq!(pane_title(&info.label, Some(&info), 48).0, " Claude Code · rtui/src · permission needed");
+        assert_eq!(pane_title(&info.label, Some(&info), 14).0, " Claude Code !");
+    }
 
     #[test]
     fn sanitize_strips_controls_separators_and_truncates_by_display_width() {
