@@ -1,3 +1,6 @@
+pub mod host;
+pub mod input_queue;
+pub mod state;
 pub mod terminal;
 pub mod transport;
 pub mod wire;
