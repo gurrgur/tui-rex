@@ -236,15 +236,6 @@ impl MouseController {
             self.set_hover(None);
         } else if matches!(event.kind, MouseEventKind::Moved) {
             self.set_hover(hover_target(layout, snap, col, row));
-            let tab = layout
-                .tabs
-                .iter()
-                .find(|t| rect_contains(t.rect, col, row))
-                .map(|t| t.window_id.clone());
-            if self.pointer.hover_tab != tab {
-                self.pointer.hover_tab = tab;
-                self.pointer_dirty = true;
-            }
         }
 
         // Modal overlay capture: emit a synthetic release if a PaneMouse drag was active so the
@@ -811,7 +802,6 @@ impl MouseController {
             }
             let pointer = PointerUi {
                 hover: None,
-                hover_tab: None,
                 drop: target.map(|t| t.preview),
                 peek_window: peek.clone(),
             };
@@ -1554,7 +1544,6 @@ mod tests {
         };
         mouse.handle_mouse(left(MouseEventKind::Moved, 11, 0), &layout, &snap, &mut router);
         let p = mouse.take_pointer().unwrap();
-        assert_eq!(p.hover_tab.as_deref(), Some("w2"));
         assert_eq!(p.hover.map(|(_, h)| h), Some("Close Tab · w2".into()));
         assert!(closes(mouse.handle_mouse(left(MouseEventKind::Down(MouseButton::Left), 11, 0), &layout, &snap, &mut router)));
         assert!(!mouse.is_dragging(), "the close tile never starts a tab drag");

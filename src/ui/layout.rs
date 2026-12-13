@@ -90,8 +90,6 @@ pub struct PointerUi {
     pub drop: Option<DropPreview>,
     /// Window drawn instead of the active one while a pane drag dwells on its tab (client-local).
     pub peek_window: Option<String>,
-    /// Tab pill under the pointer (shows its close button).
-    pub hover_tab: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,8 +119,7 @@ pub struct DividerSlot {
 pub struct TabSlot {
     pub window_id: String,
     pub rect: Rect,
-    /// The pill's close tile (`×` + space). Always reserved so widths don't shift; the glyph is
-    /// drawn only on the active and the hovered tab.
+    /// The pill's close tile (`×` + space), omitted on truncated tabs.
     pub close_btn: Option<Rect>,
 }
 

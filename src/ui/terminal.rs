@@ -164,7 +164,7 @@ pub fn draw_workspace(
     }
 
     draw_sidebar(f, snap, &mut layout);
-    draw_tab_bar(f, snap, &mut layout, cfg.tab_numbers, cfg.icons, cfg.pointer.hover_tab.as_deref());
+    draw_tab_bar(f, snap, &mut layout, cfg.tab_numbers, cfg.icons);
 
     let focused_block_id = snap.target.as_ref().map(|t| t.block_id.as_str());
 
@@ -1237,7 +1237,6 @@ mod pointer_tests {
                 label: "insert right of b2".into(),
             }),
             peek_window: Some("w2".into()),
-            hover_tab: None,
         };
         for (w, h) in [(100, 30), (40, 10), (12, 4), (1, 1)] {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();

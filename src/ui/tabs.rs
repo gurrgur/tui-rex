@@ -96,7 +96,6 @@ pub fn draw_tab_bar(
     layout: &mut ComputedLayout,
     tab_numbers: bool,
     icons: IconSet,
-    hover_tab: Option<&str>,
 ) {
     let area = layout.tab_bar_rect;
     if area.width == 0 || area.height == 0 {
@@ -163,13 +162,7 @@ pub fn draw_tab_bar(
         let clean_name = sanitize_label(&win.label, 16);
         let base = format!(" {prefix}{clean_name}{state_suffix}{prog_suffix}{zoom_mark} ");
         let base_w = display_width(&base) as u16;
-        // Close tile reserved on every pill; the glyph shows on the active and hovered tab.
-        let show_close = win.active || hover_tab == Some(win.window_id.as_str());
-        let close_glyph = if show_close {
-            icons.button(HeaderButton::Close, false)
-        } else {
-            " "
-        };
+        let close_glyph = icons.button(HeaderButton::Close, false);
         let pill = format!("{base}{close_glyph} ");
         let pill_w = base_w + 2;
         let style = tab_style(win.active, win.state, win.unseen_bell);
@@ -291,7 +284,7 @@ mod tests {
                 tab_bar_rect: Rect::new(0, 0, 60, 1),
                 ..Default::default()
             };
-            draw_tab_bar(f, &snap, &mut layout, false, IconSet::Unicode, None);
+            draw_tab_bar(f, &snap, &mut layout, false, IconSet::Unicode);
         })
         .unwrap();
         let dots: Vec<Color> = term
@@ -306,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn close_button_shows_on_active_and_hovered_tabs_with_stable_widths() {
+    fn close_buttons_show_on_active_and_inactive_tabs() {
         let tab = |id: &str| WindowTab {
             window_id: id.into(),
             label: id.into(),
@@ -322,23 +315,19 @@ mod tests {
         let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
         snap.status = ConnectionStatus::Connected;
         snap.windows = vec![tab("a"), tab("b"), tab("c")];
-        let render = |hover: Option<&str>| {
+        let render = || {
             let mut term = Terminal::new(TestBackend::new(60, 1)).unwrap();
             let mut layout = ComputedLayout {
                 tab_bar_rect: Rect::new(0, 0, 60, 1),
                 ..Default::default()
             };
-            term.draw(|f| draw_tab_bar(f, &snap, &mut layout, false, IconSet::Unicode, hover))
+            term.draw(|f| draw_tab_bar(f, &snap, &mut layout, false, IconSet::Unicode))
                 .unwrap();
             let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
             (text, layout.tabs)
         };
-        let (plain, tabs) = render(None);
-        assert_eq!(plain.matches('×').count(), 1, "{plain}");
-        assert!(plain.starts_with(" a × "), "{plain}");
-        let (hovered, hovered_tabs) = render(Some("b"));
-        assert_eq!(hovered.matches('×').count(), 2, "{hovered}");
-        assert_eq!(tabs, hovered_tabs, "hover never shifts tab geometry");
+        let (text, tabs) = render();
+        assert!(text.starts_with(" a ×   b ×   c × "), "{text}");
         assert!(tabs.iter().all(|t| t.close_btn.is_some()));
     }
 }
