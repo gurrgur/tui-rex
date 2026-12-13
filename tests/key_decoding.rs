@@ -138,19 +138,27 @@ fn fixtures() -> Vec<Fixture> {
 }
 
 /// Runs only inside the child spawned by `crossterm_decoding_matrix`: prints every key event
-/// read from the pty until a plain `~` arrives.
+/// read from the pty until the parent kills it.
 #[test]
 fn keyprobe_child() {
     if std::env::var_os(PROBE_ENV).is_none() {
         return;
     }
+    crossterm::terminal::enable_raw_mode().expect("enable raw mode");
     loop {
         if let Event::Key(k) = crossterm::event::read().expect("read event") {
-            if k.code == KeyCode::Char('~') && k.modifiers.is_empty() {
-                break;
-            }
             println!("EVT {k:?}");
         }
+    }
+}
+
+/// Kills and reaps the probe child however the parent test exits.
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -165,7 +173,7 @@ fn open_raw_pty() -> (File, File) {
             std::ptr::null(),
             std::ptr::null(),
         );
-        assert_eq!(rc, 0, "openpty failed");
+        assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
         // Raw before the child starts so no byte goes through the canonical line discipline.
         let mut t: libc::termios = std::mem::zeroed();
         assert_eq!(libc::tcgetattr(slave, &mut t), 0);
@@ -178,17 +186,17 @@ fn open_raw_pty() -> (File, File) {
 #[test]
 fn crossterm_decoding_matrix() {
     let (mut master, slave) = open_raw_pty();
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let mut child = ChildGuard(Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "keyprobe_child", "--nocapture", "--test-threads=1"])
         .env(PROBE_ENV, "1")
         .stdin(Stdio::from(slave))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn keyprobe child");
+        .expect("spawn keyprobe child"));
 
     let (tx, rx) = mpsc::channel();
-    let stdout = child.stdout.take().unwrap();
+    let stdout = child.0.stdout.take().unwrap();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             // libtest prints "test keyprobe_child ... " without a newline before the first event.
@@ -222,9 +230,7 @@ fn crossterm_decoding_matrix() {
             }
         }
     }
-    master.write_all(b"~").unwrap();
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
     assert!(failures.is_empty(), "decoding mismatches:\n{}", failures.join("\n"));
 }
 

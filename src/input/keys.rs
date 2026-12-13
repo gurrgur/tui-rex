@@ -2455,7 +2455,8 @@ impl InputRouter {
         let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
         let alt = event.modifiers.contains(KeyModifiers::ALT);
         let shift = event.modifiers.contains(KeyModifiers::SHIFT);
-        if ctrl != self.prefix.ctrl || alt != self.prefix.alt || shift {
+        let other = KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META;
+        if ctrl != self.prefix.ctrl || alt != self.prefix.alt || shift || event.modifiers.intersects(other) {
             return false;
         }
         matches!(event.code, KeyCode::Char(c) if c.to_ascii_lowercase() == self.prefix.ch)
@@ -2486,8 +2487,11 @@ pub fn chord_matches(chord: &DirectChord, event: &KeyEvent) -> bool {
         && chord.ch == c.to_ascii_lowercase()
 }
 
+/// Physical-key identity for press/release pairing: shift may be released before the key, so
+/// `!` and `1` (or `P` and `p`) must pair.
 fn normalize_key_code(code: KeyCode) -> KeyCode {
     match code {
+        KeyCode::Char(c) if c.is_ascii_graphic() => KeyCode::Char(char_to_w3c_code(c).1),
         KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
         other => other,
     }
@@ -3260,6 +3264,47 @@ mod tests {
         }
         // Prompt stays open in `pending: true` until server confirms or rejects!
         assert!(matches!(router.mode(), UiMode::RexPrompt { pending: true, .. }));
+    }
+
+    /// Kitty alternate-key events (`Char('P') + CONTROL`) must reach chords and panes with SHIFT.
+    #[test]
+    fn router_restores_shift_for_chords_prefix_and_forwarding() {
+        let snap = empty_snap();
+        let chord = DirectChord::parse_optional("ctrl+shift+g").unwrap().unwrap();
+        let mut router = InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), true)
+            .with_direct_chords(vec![(DirectAction::Goto, chord)]);
+        let ev = |c, kind| KeyEvent::new_with_kind(KeyCode::Char(c), KeyModifiers::CONTROL, kind);
+
+        assert!(matches!(
+            router.handle_key(ev('G', KeyEventKind::Press), false, &snap),
+            InputAction::HydrateAllForGoto
+        ));
+        router.mode = UiMode::Terminal;
+
+        // ctrl+shift+b is not the ctrl+b prefix; it goes to the pane with shift.
+        let InputAction::SendKey(p) = router.handle_key(ev('B', KeyEventKind::Press), false, &snap) else {
+            panic!("ctrl+shift+b should be forwarded");
+        };
+        assert_eq!(p["mods"], "shift+ctrl");
+        // Release arrives after shift-up as lowercase and still pairs with the forwarded press.
+        assert!(matches!(
+            router.handle_key(ev('b', KeyEventKind::Release), false, &snap),
+            InputAction::SendKey(_)
+        ));
+
+        let sup = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL | KeyModifiers::SUPER);
+        assert!(matches!(router.handle_key(sup, false, &snap), InputAction::SendKey(_)));
+        assert!(matches!(router.mode(), UiMode::Terminal));
+    }
+
+    #[test]
+    fn shifted_symbol_release_pairs_with_press() {
+        let snap = empty_snap();
+        let mut router = InputRouter::new(PrefixKey::parse("ctrl+b").unwrap(), "never".into(), true);
+        let press = KeyEvent::new_with_kind(KeyCode::Char('!'), KeyModifiers::SHIFT, KeyEventKind::Press);
+        let release = KeyEvent::new_with_kind(KeyCode::Char('1'), KeyModifiers::NONE, KeyEventKind::Release);
+        assert!(matches!(router.handle_key(press, false, &snap), InputAction::SendKey(_)));
+        assert!(matches!(router.handle_key(release, false, &snap), InputAction::SendKey(_)));
     }
 
     #[test]
