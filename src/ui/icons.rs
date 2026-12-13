@@ -1,5 +1,7 @@
-//! Pane-header button glyphs (REDESIGN.md §5.1). Nerd Font codepoints were checked against
-//! JetBrainsMono Nerd Font Mono; each glyph is assumed to be one cell wide.
+//! Pane-header button glyphs (REDESIGN.md §5.1). Every glyph was checked to fit, centred, inside
+//! one cell of both JetBrainsMono Nerd Font and Nerd Font Mono: the non-Mono variant draws many
+//! icons (e.g. the codicon split icons) wider than a cell and left-anchored, so they look
+//! off-centre. The split buttons therefore use JetBrains Mono's own box glyphs in every set.
 
 use crate::ui::layout::HeaderButton;
 
@@ -23,22 +25,17 @@ impl IconSet {
     pub fn button(self, b: HeaderButton, zoomed: bool) -> &'static str {
         use HeaderButton::*;
         match (self, b) {
-            (Self::Nerd, SplitRight) => "\u{eb56}", // nf-cod-split_horizontal
-            (Self::Nerd, SplitDown) => "\u{eb57}",  // nf-cod-split_vertical
-            (Self::Nerd, Zoom) if zoomed => "\u{eb4d}", // nf-cod-screen_normal
-            (Self::Nerd, Zoom) => "\u{eb4c}",       // nf-cod-screen_full
-            (Self::Nerd, Menu) => "\u{eb94}",       // nf-cod-menu
-            (Self::Nerd, Close) => "\u{ea76}",      // nf-cod-close
-            (Self::Unicode, SplitRight) => "◫",
-            (Self::Unicode, SplitDown) => "⊟",
-            (Self::Unicode, Zoom) if zoomed => "▣",
+            (Self::Nerd | Self::Unicode, SplitRight) => "◫",
+            (Self::Nerd | Self::Unicode, SplitDown) => "⊟",
+            (Self::Nerd, Zoom) if zoomed => "\u{f0294}", // nf-md-fullscreen_exit
+            (Self::Nerd, Zoom) => "\u{f0293}",           // nf-md-fullscreen
+            (Self::Nerd, Close) => "\u{f0156}",          // nf-md-close
+            (Self::Unicode, Zoom) if zoomed => "⊡",
             (Self::Unicode, Zoom) => "□",
-            (Self::Unicode, Menu) => "≡",
             (Self::Unicode, Close) => "×",
             (Self::Ascii, SplitRight) => "|",
             (Self::Ascii, SplitDown) => "-",
             (Self::Ascii, Zoom) => "z",
-            (Self::Ascii, Menu) => "=",
             (Self::Ascii, Close) => "x",
         }
     }

@@ -608,7 +608,7 @@ fn draw_pane_header(
 
     for (b, r) in &pane.buttons {
         let glyph = icons.button(*b, zoomed && *b == HeaderButton::Zoom);
-        buf.set_string(r.x, r.y, glyph, style);
+        buf.set_string(r.x + r.width / 2, r.y, glyph, style);
     }
 }
 

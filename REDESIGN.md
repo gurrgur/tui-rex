@@ -174,11 +174,12 @@ enum PaletteEntry {
 
 | Button | Nerd Font glyph | Unicode | ASCII | Command |
 |---|---|---|---|---|
-| split right | `U+EB56` nf-cod-split_horizontal | `◫` | `\|` | `pane.split_right` |
-| split down | `U+EB57` nf-cod-split_vertical | `⊟` | `-` | `pane.split_down` |
-| maximize / restore | `U+EB4C` nf-cod-screen_full / `U+EB4D` nf-cod-screen_normal | `□` / `▣` | `z` | `pane.toggle_zoom` |
-| menu | `U+EB94` nf-cod-menu | `≡` | `=` | opens the pane menu |
-| close | `U+EA76` nf-cod-close | `×` | `x` | `pane.close` |
+| split right | `◫` (JetBrains Mono box glyph) | `◫` | `\|` | `pane.split_right` |
+| split down | `⊟` (JetBrains Mono box glyph) | `⊟` | `-` | `pane.split_down` |
+| maximize / restore | `U+F0293` nf-md-fullscreen / `U+F0294` nf-md-fullscreen_exit | `□` / `⊡` | `z` | `pane.toggle_zoom` |
+| close | `U+F0156` nf-md-close | `×` | `x` | `pane.close` |
+
+Revised after use: the menu button was dropped (right-click opens the pane menu), each button is a 3-cell tile with the glyph centred, and the Nerd glyphs were re-picked to fit one cell in the non-Mono JetBrainsMono Nerd Font, which draws the codicon split icons wider than a cell and off-centre.
 
 - **The whole title area is the move handle.** There is no separate move button.
 - **Icon set:**

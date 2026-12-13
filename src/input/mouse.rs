@@ -587,16 +587,13 @@ impl MouseController {
         };
 
         if button == MouseButton::Left {
-            if let Some(&(hb, r)) = pane.buttons.iter().find(|(_, r)| rect_contains(*r, col, row)) {
+            if let Some(&(hb, _)) = pane.buttons.iter().find(|(_, r)| rect_contains(*r, col, row)) {
                 let target = block_target(snap, &pane.block_id);
-                return MouseOutcome::Actions(match header_button_command(hb) {
-                    Some(cmd) => vec![router.run_command(cmd, &target, snap)],
-                    None => {
-                        let items = pane_menu_items(layout, snap, &pane.block_id);
-                        router.open_context_menu("Pane".into(), r.x, r.y + 1, items);
-                        vec![InputAction::ModeChanged]
-                    }
-                });
+                return MouseOutcome::Actions(vec![router.run_command(
+                    header_button_command(hb),
+                    &target,
+                    snap,
+                )]);
             }
             // Only tiled panes drag; floating (or zoomed-floating) panes just focus.
             let floating_lid = snap
@@ -1258,14 +1255,12 @@ fn block_target(snap: &HostSnapshot, block_id: &str) -> Target {
     }
 }
 
-/// `None` = the menu button (opens the pane menu).
-fn header_button_command(b: HeaderButton) -> Option<Command> {
+fn header_button_command(b: HeaderButton) -> Command {
     match b {
-        HeaderButton::SplitRight => Some(Command::PaneSplitRight),
-        HeaderButton::SplitDown => Some(Command::PaneSplitDown),
-        HeaderButton::Zoom => Some(Command::PaneToggleZoom),
-        HeaderButton::Close => Some(Command::PaneClose),
-        HeaderButton::Menu => None,
+        HeaderButton::SplitRight => Command::PaneSplitRight,
+        HeaderButton::SplitDown => Command::PaneSplitDown,
+        HeaderButton::Zoom => Command::PaneToggleZoom,
+        HeaderButton::Close => Command::PaneClose,
     }
 }
 
@@ -1284,11 +1279,7 @@ fn hover_target(layout: &ComputedLayout, snap: &HostSnapshot, col: u16, row: u16
     let pane = layout.pane_at(col, row)?;
     let &(b, r) = pane.buttons.iter().find(|(_, r)| hit(r))?;
     let target = block_target(snap, &pane.block_id);
-    let hint = match header_button_command(b) {
-        Some(cmd) => command_hint(cmd, &target, snap),
-        None => "Pane Menu".to_owned(),
-    };
-    Some((r, hint))
+    Some((r, command_hint(header_button_command(b), &target, snap)))
 }
 
 /// Status-bar hint for a command button: `Split Pane Right · ctrl+shift+d`.
@@ -1403,10 +1394,6 @@ mod tests {
         };
         assert!(second.iter().any(|a| matches!(a, InputAction::Host(HostCommand::ToggleZoom { .. }))));
 
-        // Menu button opens the pane menu.
-        let (_, m) = *pane.buttons.iter().find(|(b, _)| *b == HeaderButton::Menu).unwrap();
-        mouse.handle_mouse(left(MouseEventKind::Down(MouseButton::Left), m.x, m.y), &layout, &snap, &mut router);
-        assert!(matches!(router.mode(), UiMode::ContextMenu { .. }));
     }
 
     /// Two side-by-side panes b1 | b2 in tab w1, plus tab w2 (anchor w2-b), with headers.

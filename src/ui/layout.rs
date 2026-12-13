@@ -42,32 +42,21 @@ pub enum HeaderButton {
     SplitRight,
     SplitDown,
     Zoom,
-    Menu,
     Close,
 }
 
 impl HeaderButton {
     /// Display order, left to right.
-    pub const ORDER: [HeaderButton; 5] = [
-        Self::SplitRight,
-        Self::SplitDown,
-        Self::Zoom,
-        Self::Menu,
-        Self::Close,
-    ];
-    /// Which buttons survive as the header narrows (first = last to fold away).
-    const KEEP: [HeaderButton; 5] = [
-        Self::Close,
-        Self::Menu,
-        Self::Zoom,
-        Self::SplitRight,
-        Self::SplitDown,
-    ];
+    pub const ORDER: [HeaderButton; 4] = [Self::SplitRight, Self::SplitDown, Self::Zoom, Self::Close];
+    /// Which buttons survive as the header narrows (first = last to go); the right-click pane
+    /// menu always has them all.
+    const KEEP: [HeaderButton; 4] = [Self::Close, Self::Zoom, Self::SplitRight, Self::SplitDown];
 }
 
-/// Cells per header button: glyph + one space.
-pub const HEADER_BUTTON_W: u16 = 2;
-/// Title cells kept before buttons fold into the menu.
+/// Cells per header button: the glyph centred between two spaces, so the hover tile is
+/// symmetric around it.
+pub const HEADER_BUTTON_W: u16 = 3;
+/// Title cells kept before buttons fold away.
 const HEADER_MIN_TITLE: u16 = 6;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -538,7 +527,7 @@ fn build_pane_slot_inner(block_id: String, outer_rect: Rect, show_header: bool) 
     );
     // Fold buttons into the menu as the header narrows; close stays down to 4 cells.
     let fit = (header.width.saturating_sub(HEADER_MIN_TITLE) / HEADER_BUTTON_W) as usize;
-    let count = if header.width >= 4 { fit.clamp(1, 5) } else { 0 };
+    let count = if header.width >= HEADER_BUTTON_W + 2 { fit.clamp(1, 4) } else { 0 };
     let kept = &HeaderButton::KEEP[..count];
     let shown: Vec<HeaderButton> = HeaderButton::ORDER
         .into_iter()
@@ -962,15 +951,15 @@ mod tests {
                 .collect()
         };
         use HeaderButton::*;
-        assert_eq!(shown(40), vec![SplitRight, SplitDown, Zoom, Menu, Close]);
-        assert_eq!(shown(12), vec![Zoom, Menu, Close]);
-        assert_eq!(shown(10), vec![Menu, Close]);
-        assert_eq!(shown(4), vec![Close]);
-        assert!(shown(3).is_empty());
+        assert_eq!(shown(40), vec![SplitRight, SplitDown, Zoom, Close]);
+        assert_eq!(shown(15), vec![SplitRight, Zoom, Close]);
+        assert_eq!(shown(12), vec![Zoom, Close]);
+        assert_eq!(shown(5), vec![Close]);
+        assert!(shown(4).is_empty());
         let slot = build_pane_slot("b".into(), Rect::new(5, 2, 40, 5), true, false);
         let last = slot.buttons.last().unwrap().1;
         assert_eq!(last.x + last.width, 45, "buttons end at the header's right edge");
-        assert_eq!(slot.title_rect.unwrap().width, 40 - 10);
+        assert_eq!(slot.title_rect.unwrap().width, 40 - 12);
     }
     use crate::rex::terminal::Cell;
     use rexrs::api::session::Split;
