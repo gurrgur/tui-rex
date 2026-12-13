@@ -1,4 +1,5 @@
 use crate::{
+    commands::{Command, Target, resolve_block, resolve_window},
     config::{DirectAction, DirectChord, PrefixKey},
     rex::{
         activity::{GotoEntry, GotoFilter},
@@ -59,48 +60,21 @@ pub enum CopyVisual {
     Block,
 }
 
+/// What a context-menu row does: a registry command on a captured target, or a destination
+/// entry that is not a command of its own (REDESIGN.md §2).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ContextMenuAction {
-    SplitRight { block_id: String },
-    SplitDown { block_id: String },
-    ToggleZoom { block_id: String },
-    FloatBlock { block_id: String },
-    MinimizeLayer { layer_id: String },
-    EnterCopyMode { block_id: String },
-    YankScreen { block_id: String },
-    DisownBlock { block_id: String },
-    CloseBlock { block_id: String, label: String },
-    UndoClose,
-    RenameWindow { window_id: String, label: String },
-    MoveWindow {
-        window_id: String,
-        before_window_id: Option<String>,
-    },
+pub enum MenuAction {
+    Run(Command, Target),
     TransferWindow {
         window_id: String,
         to_session_id: String,
-    },
-    CloseWindow { window_id: String, label: String },
-    NewWindowInSession {
-        host_id: String,
-        session_id: String,
-    },
-    RenameSession {
-        host_id: String,
-        session_id: String,
-        label: String,
-    },
-    DestroySession {
-        host_id: String,
-        session_id: String,
-        label: String,
     },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextMenuItem {
     pub label: String,
-    pub action: ContextMenuAction,
+    pub action: MenuAction,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -376,8 +350,11 @@ pub enum InputAction {
     Batch(Vec<InputAction>),
     /// Move focus to nearest tiled pane in direction (resolved via ComputedLayout).
     FocusDirection(NavDirection),
-    /// Swap focused pane with neighbor in direction (resolved via ComputedLayout).
-    SwapDirection(NavDirection),
+    /// Swap `block_id` (or the focused pane) with its neighbor in `dir` (resolved via ComputedLayout).
+    SwapDirection {
+        block_id: Option<String>,
+        dir: NavDirection,
+    },
     /// Detach (`prefix+q`) and exit `rtui` cleanly.
     Detach,
     /// Retry connecting or restarting errored streams.
@@ -667,108 +644,216 @@ impl InputRouter {
         self.run_context_menu_action(action, snap)
     }
 
-    fn run_context_menu_action(
-        &mut self,
-        action: ContextMenuAction,
-        snap: &HostSnapshot,
-    ) -> InputAction {
+    fn run_context_menu_action(&mut self, action: MenuAction, snap: &HostSnapshot) -> InputAction {
         match action {
-            ContextMenuAction::SplitRight { block_id } => InputAction::Host(HostCommand::Split {
-                direction: SplitDirection::Horizontal,
-                side: Side::After,
-                anchor_block_id: Some(block_id),
-            }),
-            ContextMenuAction::SplitDown { block_id } => InputAction::Host(HostCommand::Split {
-                direction: SplitDirection::Vertical,
-                side: Side::After,
-                anchor_block_id: Some(block_id),
-            }),
-            ContextMenuAction::ToggleZoom { block_id } => {
-                InputAction::Host(HostCommand::ToggleZoom {
-                    block_id: Some(block_id),
-                })
-            }
-            ContextMenuAction::FloatBlock { block_id } => {
-                InputAction::Host(HostCommand::FloatBlock { block_id })
-            }
-            ContextMenuAction::MinimizeLayer { layer_id } => {
-                InputAction::Host(HostCommand::SetLayerState {
-                    layer_id,
-                    minimized: true,
-                    focus: false,
-                })
-            }
-            ContextMenuAction::EnterCopyMode { block_id } => {
-                self.enter_copy_mode(block_id, snap);
-                InputAction::ModeChanged
-            }
-            ContextMenuAction::YankScreen { block_id } => InputAction::Host(HostCommand::Yank {
-                block_id,
-                scope: YankScope::Screen,
-            }),
-            ContextMenuAction::DisownBlock { block_id } => {
-                InputAction::Host(HostCommand::DisownBlock { block_id })
-            }
-            ContextMenuAction::CloseBlock { block_id, label } => {
-                self.request_close_block(block_id, &label, snap)
-            }
-            ContextMenuAction::UndoClose => InputAction::Host(HostCommand::UndoClose),
-            ContextMenuAction::RenameWindow { window_id, label } => {
-                let cur = sanitize_label(&label, 128);
-                let len = cur.len();
-                self.mode = UiMode::Prompt {
-                    kind: PromptKind::RenameWindow { window_id },
-                    input: cur,
-                    cursor: len,
-                };
-                InputAction::ModeChanged
-            }
-            ContextMenuAction::MoveWindow {
-                window_id,
-                before_window_id,
-            } => InputAction::Host(HostCommand::MoveWindow {
-                window_id,
-                before_window_id,
-            }),
-            ContextMenuAction::TransferWindow {
+            MenuAction::Run(cmd, target) => self.run_command(cmd, &target, snap),
+            MenuAction::TransferWindow {
                 window_id,
                 to_session_id,
             } => InputAction::Host(HostCommand::TransferWindow {
                 window_id,
                 to_session_id,
             }),
-            ContextMenuAction::CloseWindow { window_id, label } => {
-                self.request_close_window(window_id, &label, snap)
-            }
-            ContextMenuAction::NewWindowInSession {
-                host_id,
-                session_id,
-            } => InputAction::HostTo {
-                host_id,
-                cmd: HostCommand::NewWindowInSession { session_id },
+        }
+    }
+
+    fn open_goto(&mut self, snap: &HostSnapshot) -> InputAction {
+        let initial_bid = snap
+            .goto_entries
+            .iter()
+            .find(|e| e.is_active)
+            .or_else(|| snap.goto_entries.first())
+            .map(|e| e.block_id.clone());
+        self.mode = UiMode::Goto {
+            query: String::new(),
+            searching: false,
+            filter: GotoFilter::All,
+            session_filter: None,
+            selected_block_id: initial_bid,
+        };
+        InputAction::HydrateAllForGoto
+    }
+
+    fn open_prompt(&mut self, kind: PromptKind, initial: &str) -> InputAction {
+        let input = sanitize_label(initial, 128);
+        let cursor = input.len();
+        self.mode = UiMode::Prompt {
+            kind,
+            input,
+            cursor,
+        };
+        InputAction::ModeChanged
+    }
+
+    /// Execute a registry command on `target` (REDESIGN.md §2). Commands whose target vanished
+    /// do nothing.
+    pub fn run_command(&mut self, cmd: Command, target: &Target, snap: &HostSnapshot) -> InputAction {
+        let block = resolve_block(target, snap).map(str::to_owned);
+        let explicit_block = match target {
+            Target::Block { block_id, .. } => Some(block_id.clone()),
+            _ => None,
+        };
+        let block_label = match target {
+            Target::Block { label, .. } => Some(label.clone()),
+            _ => snap.target.as_ref().map(|t| t.block_label.clone()),
+        };
+        let window = resolve_window(target, snap).map(str::to_owned);
+        let window_pos = window
+            .as_deref()
+            .and_then(|w| snap.windows.iter().position(|t| t.window_id == w));
+        let split = |direction| {
+            InputAction::Host(HostCommand::Split {
+                direction,
+                side: Side::After,
+                anchor_block_id: explicit_block.clone(),
+            })
+        };
+        match cmd {
+            Command::PaletteCommands | Command::PaletteGoto => self.open_goto(snap),
+            Command::PaneSplitRight => split(SplitDirection::Horizontal),
+            Command::PaneSplitDown => split(SplitDirection::Vertical),
+            Command::PaneClose => match block {
+                Some(b) => self.request_close_block(b, block_label.as_deref().unwrap_or("pane"), snap),
+                None => InputAction::ModeChanged,
             },
-            ContextMenuAction::RenameSession {
-                host_id,
-                session_id,
-                label,
-            } => {
-                let cur = sanitize_label(&label, 128);
-                let len = cur.len();
-                self.mode = UiMode::Prompt {
-                    kind: PromptKind::RenameSession {
-                        host_id,
-                        session_id,
-                    },
-                    input: cur,
-                    cursor: len,
+            Command::PaneToggleZoom => InputAction::Host(HostCommand::ToggleZoom {
+                block_id: explicit_block,
+            }),
+            Command::PaneFloat => {
+                let Some(b) = block else {
+                    return InputAction::ModeChanged;
                 };
+                match snap.panes.get(&b).and_then(|p| p.floating_layer_id.clone()) {
+                    Some(layer_id) => InputAction::Host(HostCommand::SetLayerState {
+                        layer_id,
+                        minimized: true,
+                        focus: false,
+                    }),
+                    None => InputAction::Host(HostCommand::FloatBlock { block_id: b }),
+                }
+            }
+            Command::PaneFocus(dir) => InputAction::FocusDirection(dir),
+            Command::PaneSwap(dir) => InputAction::SwapDirection {
+                block_id: explicit_block,
+                dir,
+            },
+            Command::PaneResize => {
+                self.mode = UiMode::Resize;
                 InputAction::ModeChanged
             }
-            ContextMenuAction::DestroySession {
-                host_id,
-                session_id,
-                label,
-            } => self.request_destroy_session(host_id, session_id, &label),
+            // Destination picker arrives with the palette; until then the menu lists targets.
+            Command::PaneMoveTo | Command::TabMoveToSession | Command::PaneSendNextKey => {
+                InputAction::ModeChanged
+            }
+            Command::PaneCopyMode => {
+                if let Some(b) = block
+                    && cmd.enabled(target, snap)
+                {
+                    self.enter_copy_mode(b, snap);
+                }
+                InputAction::ModeChanged
+            }
+            Command::PaneYankScreen => match block {
+                Some(block_id) => InputAction::Host(HostCommand::Yank {
+                    block_id,
+                    scope: YankScope::Screen,
+                }),
+                None => InputAction::ModeChanged,
+            },
+            Command::PaneDisown => match block {
+                Some(block_id) => InputAction::Host(HostCommand::DisownBlock { block_id }),
+                None => InputAction::ModeChanged,
+            },
+            Command::PaneUndoClose => InputAction::Host(HostCommand::UndoClose),
+            Command::PaneNextAttention => InputAction::JumpNextAttention,
+            Command::PaneFocusBack => InputAction::Host(HostCommand::FocusHistoryReverse),
+            Command::TabNew => match target {
+                Target::Session {
+                    host_id,
+                    session_id,
+                    ..
+                } => InputAction::HostTo {
+                    host_id: host_id.clone(),
+                    cmd: HostCommand::NewWindowInSession {
+                        session_id: session_id.clone(),
+                    },
+                },
+                _ => InputAction::Host(HostCommand::NewWindow),
+            },
+            Command::TabClose => match (window, window_pos) {
+                (Some(w), Some(pos)) => {
+                    let label = snap.windows[pos].label.clone();
+                    self.request_close_window(w, &label, snap)
+                }
+                _ => InputAction::ModeChanged,
+            },
+            Command::TabRename => match (window, window_pos) {
+                (Some(window_id), Some(pos)) => {
+                    let label = snap.windows[pos].label.clone();
+                    self.open_prompt(PromptKind::RenameWindow { window_id }, &label)
+                }
+                _ => InputAction::ModeChanged,
+            },
+            Command::TabNext => InputAction::Host(HostCommand::NextWindow),
+            Command::TabPrev => InputAction::Host(HostCommand::PrevWindow),
+            Command::TabLast => InputAction::Host(HostCommand::LastWindow),
+            Command::TabSelect(n) => {
+                InputAction::Host(HostCommand::SelectWindowIndex(usize::from(n.max(1) - 1)))
+            }
+            Command::TabMoveLeft | Command::TabMoveRight => {
+                let (Some(window_id), Some(pos)) = (window, window_pos) else {
+                    return InputAction::ModeChanged;
+                };
+                let before = if cmd == Command::TabMoveLeft {
+                    if pos == 0 {
+                        return InputAction::ModeChanged;
+                    }
+                    snap.windows.get(pos - 1)
+                } else {
+                    if pos + 1 >= snap.windows.len() {
+                        return InputAction::ModeChanged;
+                    }
+                    snap.windows.get(pos + 2)
+                };
+                InputAction::Host(HostCommand::MoveWindow {
+                    window_id,
+                    before_window_id: before.map(|w| w.window_id.clone()),
+                })
+            }
+            Command::SessionNew => self.open_prompt(PromptKind::NewSession, ""),
+            Command::SessionRename | Command::SessionDestroy => {
+                let (host_id, session_id, label, raw) = match target {
+                    Target::Session {
+                        host_id,
+                        session_id,
+                        label,
+                    } => (host_id.clone(), session_id.clone(), label.clone(), label.clone()),
+                    _ => match snap.sessions.iter().find(|s| s.active) {
+                        // Pre-fill only an actual server label (never a short ID).
+                        Some(s) => (
+                            snap.host_id.clone(),
+                            s.session_id.clone(),
+                            s.label.clone(),
+                            snap.active_session_raw_label.clone().unwrap_or_default(),
+                        ),
+                        None => return InputAction::ModeChanged,
+                    },
+                };
+                if cmd == Command::SessionRename {
+                    self.open_prompt(
+                        PromptKind::RenameSession {
+                            host_id,
+                            session_id,
+                        },
+                        &raw,
+                    )
+                } else {
+                    self.request_destroy_session(host_id, session_id, &label)
+                }
+            }
+            Command::ViewToggleSidebar => InputAction::ToggleSidebar,
+            Command::HostRetry => InputAction::Retry,
+            Command::HostDetach => InputAction::Detach,
         }
     }
 
@@ -997,30 +1082,16 @@ impl InputRouter {
             if event.kind == KeyEventKind::Repeat {
                 return InputAction::None;
             }
-            return match action {
-                DirectAction::FocusLeft => InputAction::FocusDirection(NavDirection::Left),
-                DirectAction::FocusDown => InputAction::FocusDirection(NavDirection::Down),
-                DirectAction::FocusUp => InputAction::FocusDirection(NavDirection::Up),
-                DirectAction::FocusRight => InputAction::FocusDirection(NavDirection::Right),
-                DirectAction::ToggleSidebar => InputAction::ToggleSidebar,
-                DirectAction::Goto => {
-                    let initial_bid = snap
-                        .goto_entries
-                        .iter()
-                        .find(|e| e.is_active)
-                        .or_else(|| snap.goto_entries.first())
-                        .map(|e| e.block_id.clone());
-                    self.mode = UiMode::Goto {
-                        query: String::new(),
-                        searching: false,
-                        filter: GotoFilter::All,
-                        session_filter: None,
-                        selected_block_id: initial_bid,
-                    };
-                    InputAction::HydrateAllForGoto
-                }
-                DirectAction::NextAttention => InputAction::JumpNextAttention,
+            let cmd = match action {
+                DirectAction::FocusLeft => Command::PaneFocus(NavDirection::Left),
+                DirectAction::FocusDown => Command::PaneFocus(NavDirection::Down),
+                DirectAction::FocusUp => Command::PaneFocus(NavDirection::Up),
+                DirectAction::FocusRight => Command::PaneFocus(NavDirection::Right),
+                DirectAction::ToggleSidebar => Command::ViewToggleSidebar,
+                DirectAction::Goto => Command::PaletteGoto,
+                DirectAction::NextAttention => Command::PaneNextAttention,
             };
+            return self.run_command(cmd, &Target::Focused, snap);
         }
         match key_event_to_rex_payload(&event, self.kitty_enhanced) {
             Some(payload) => {
@@ -1064,182 +1135,47 @@ impl InputRouter {
             };
         }
 
-        let no_ctrl_alt = !event
+        if event
             .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-        match event.code {
-            KeyCode::Char('q') if no_ctrl_alt => InputAction::Detach,
-            KeyCode::Char('R') if no_ctrl_alt => InputAction::Retry,
-            KeyCode::Char('b') if no_ctrl_alt => InputAction::ToggleSidebar,
-            KeyCode::Char('c') if no_ctrl_alt => InputAction::Host(HostCommand::NewWindow),
-            KeyCode::Char('v') if no_ctrl_alt => InputAction::Host(HostCommand::Split {
-                direction: SplitDirection::Horizontal,
-                side: Side::After,
-                anchor_block_id: None,
-            }),
-            KeyCode::Char('-') if no_ctrl_alt => InputAction::Host(HostCommand::Split {
-                direction: SplitDirection::Vertical,
-                side: Side::After,
-                anchor_block_id: None,
-            }),
-            KeyCode::Char('h') | KeyCode::Left if no_ctrl_alt => {
-                InputAction::FocusDirection(NavDirection::Left)
-            }
-            KeyCode::Char('j') | KeyCode::Down if no_ctrl_alt => {
-                InputAction::FocusDirection(NavDirection::Down)
-            }
-            KeyCode::Char('k') | KeyCode::Up if no_ctrl_alt => {
-                InputAction::FocusDirection(NavDirection::Up)
-            }
-            KeyCode::Char('l') | KeyCode::Right if no_ctrl_alt => {
-                InputAction::FocusDirection(NavDirection::Right)
-            }
-            KeyCode::Char('H') if no_ctrl_alt => InputAction::SwapDirection(NavDirection::Left),
-            KeyCode::Char('J') if no_ctrl_alt => InputAction::SwapDirection(NavDirection::Down),
-            KeyCode::Char('K') if no_ctrl_alt => InputAction::SwapDirection(NavDirection::Up),
-            KeyCode::Char('L') if no_ctrl_alt => InputAction::SwapDirection(NavDirection::Right),
-            KeyCode::Char('z') if no_ctrl_alt => {
-                InputAction::Host(HostCommand::ToggleZoom { block_id: None })
-            }
-            KeyCode::Char('f') if no_ctrl_alt => {
-                if let Some(target) = snap.target.as_ref() {
-                    let floating_lid = snap
-                        .panes
-                        .get(&target.block_id)
-                        .and_then(|p| p.floating_layer_id.clone());
-                    if let Some(layer_id) = floating_lid {
-                        InputAction::Host(HostCommand::SetLayerState {
-                            layer_id,
-                            minimized: true,
-                            focus: false,
-                        })
-                    } else {
-                        InputAction::Host(HostCommand::FloatBlock {
-                            block_id: target.block_id.clone(),
-                        })
-                    }
-                } else {
-                    InputAction::ModeChanged
-                }
-            }
-            KeyCode::Char('u') if no_ctrl_alt => InputAction::Host(HostCommand::UndoClose),
-            KeyCode::Char('n') if no_ctrl_alt => InputAction::Host(HostCommand::NextWindow),
-            KeyCode::Char('p') if no_ctrl_alt => InputAction::Host(HostCommand::PrevWindow),
-            KeyCode::Tab if no_ctrl_alt => InputAction::Host(HostCommand::LastWindow),
-            KeyCode::Char(d @ '1'..='9') if no_ctrl_alt => {
-                let idx = (d as u8 - b'1') as usize;
-                InputAction::Host(HostCommand::SelectWindowIndex(idx))
-            }
-            KeyCode::Char('g') if no_ctrl_alt => {
-                let initial_bid = snap
-                    .goto_entries
-                    .iter()
-                    .find(|e| e.is_active)
-                    .or_else(|| snap.goto_entries.first())
-                    .map(|e| e.block_id.clone());
-                self.mode = UiMode::Goto {
-                    query: String::new(),
-                    searching: false,
-                    filter: GotoFilter::All,
-                    session_filter: None,
-                    selected_block_id: initial_bid,
-                };
-                InputAction::HydrateAllForGoto
-            }
-            KeyCode::Char('a') if no_ctrl_alt => InputAction::JumpNextAttention,
-            KeyCode::Char('x') if no_ctrl_alt => {
-                if let Some(target) = snap.target.as_ref() {
-                    self.request_close_block(target.block_id.clone(), &target.block_label, snap)
-                } else {
-                    InputAction::ModeChanged
-                }
-            }
-            KeyCode::Char('X') if no_ctrl_alt => {
-                if let Some(tab) = snap.windows.iter().find(|w| w.active) {
-                    let wid = tab.window_id.clone();
-                    let all_idle_or_exited = !snap.panes.is_empty()
-                        && snap.panes.iter().all(|(bid, pane)| {
-                            pane.shell_idle
-                                || pane.exited
-                                || snap
-                                    .frames
-                                    .get(bid)
-                                    .is_some_and(|f| f.exit_code.is_some())
-                        });
-                    if self.close_confirm == "never"
-                        || (self.close_confirm == "if_running" && all_idle_or_exited)
-                    {
-                        return InputAction::Host(HostCommand::CloseWindow {
-                            window_id: Some(wid),
-                        });
-                    }
-                    let clean = sanitize_label(&tab.label, 48);
-                    self.mode = UiMode::Confirm {
-                        action: ConfirmAction::CloseWindow { window_id: wid },
-                        message: format!(
-                            "Close tab `{clean}` and all its panes? (y/Enter to confirm, n/Esc to cancel)"
-                        ),
-                    };
-                }
-                InputAction::ModeChanged
-            }
-            KeyCode::Char('N') if no_ctrl_alt => {
-                self.mode = UiMode::Prompt {
-                    kind: PromptKind::NewSession,
-                    input: String::new(),
-                    cursor: 0,
-                };
-                InputAction::ModeChanged
-            }
-            KeyCode::Char('W') if no_ctrl_alt => {
-                if let Some(sid) = snap
-                    .sessions
-                    .iter()
-                    .find(|s| s.active)
-                    .map(|s| s.session_id.clone())
-                {
-                    // Pre-fill only an actual server label (empty for unlabeled sessions, never a short ID).
-                    let cur = sanitize_label(
-                        snap.active_session_raw_label.as_deref().unwrap_or(""),
-                        128,
-                    );
-                    let len = cur.len();
-                    self.mode = UiMode::Prompt {
-                        kind: PromptKind::RenameSession {
-                            host_id: snap.host_id.clone(),
-                            session_id: sid,
-                        },
-                        input: cur,
-                        cursor: len,
-                    };
-                }
-                InputAction::ModeChanged
-            }
-            KeyCode::Char('D') if no_ctrl_alt => {
-                if let Some(active) = snap.sessions.iter().find(|s| s.active) {
-                    return self.request_destroy_session(
-                        snap.host_id.clone(),
-                        active.session_id.clone(),
-                        &active.label,
-                    );
-                }
-                InputAction::ModeChanged
-            }
-            KeyCode::Char('T') if no_ctrl_alt => {
-                if let Some(tab) = snap.windows.iter().find(|w| w.active) {
-                    let cur = sanitize_label(&tab.label, 128);
-                    let len = cur.len();
-                    self.mode = UiMode::Prompt {
-                        kind: PromptKind::RenameWindow {
-                            window_id: tab.window_id.clone(),
-                        },
-                        input: cur,
-                        cursor: len,
-                    };
-                }
-                InputAction::ModeChanged
-            }
-            KeyCode::Char('w') if no_ctrl_alt => {
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return InputAction::ModeChanged;
+        }
+        use NavDirection::{Down, Left, Right, Up};
+        let cmd = match event.code {
+            KeyCode::Char('q') => Command::HostDetach,
+            KeyCode::Char('R') => Command::HostRetry,
+            KeyCode::Char('b') => Command::ViewToggleSidebar,
+            KeyCode::Char('c') => Command::TabNew,
+            KeyCode::Char('v') => Command::PaneSplitRight,
+            KeyCode::Char('-') => Command::PaneSplitDown,
+            KeyCode::Char('h') | KeyCode::Left => Command::PaneFocus(Left),
+            KeyCode::Char('j') | KeyCode::Down => Command::PaneFocus(Down),
+            KeyCode::Char('k') | KeyCode::Up => Command::PaneFocus(Up),
+            KeyCode::Char('l') | KeyCode::Right => Command::PaneFocus(Right),
+            KeyCode::Char('H') => Command::PaneSwap(Left),
+            KeyCode::Char('J') => Command::PaneSwap(Down),
+            KeyCode::Char('K') => Command::PaneSwap(Up),
+            KeyCode::Char('L') => Command::PaneSwap(Right),
+            KeyCode::Char('z') => Command::PaneToggleZoom,
+            KeyCode::Char('f') => Command::PaneFloat,
+            KeyCode::Char('u') => Command::PaneUndoClose,
+            KeyCode::Char('n') => Command::TabNext,
+            KeyCode::Char('p') => Command::TabPrev,
+            KeyCode::Tab => Command::TabLast,
+            KeyCode::Char(d @ '1'..='9') => Command::TabSelect(d as u8 - b'0'),
+            KeyCode::Char('g') => Command::PaletteGoto,
+            KeyCode::Char('a') => Command::PaneNextAttention,
+            KeyCode::Char('x') => Command::PaneClose,
+            KeyCode::Char('X') => Command::TabClose,
+            KeyCode::Char('N') => Command::SessionNew,
+            KeyCode::Char('W') => Command::SessionRename,
+            KeyCode::Char('D') => Command::SessionDestroy,
+            KeyCode::Char('T') => Command::TabRename,
+            KeyCode::Char('r') => Command::PaneResize,
+            KeyCode::Char('[') => Command::PaneCopyMode,
+            KeyCode::Char('o') => Command::PaneFocusBack,
+            KeyCode::Char('w') => {
                 let active_sid = snap
                     .sessions
                     .iter()
@@ -1250,31 +1186,22 @@ impl InputRouter {
                     selected_host_id: Some(snap.host_id.clone()),
                     selected_session_id: active_sid,
                 };
-                InputAction::ModeChanged
+                return InputAction::ModeChanged;
             }
-            KeyCode::Char('r') if no_ctrl_alt => {
-                self.mode = UiMode::Resize;
-                InputAction::ModeChanged
-            }
-            KeyCode::Char('[') if no_ctrl_alt => {
-                if let Some(target) = snap.target.as_ref().filter(|t| t.is_terminal) {
-                    self.enter_copy_mode(target.block_id.clone(), snap);
-                }
-                InputAction::ModeChanged
-            }
-            KeyCode::Char('o') if no_ctrl_alt => {
-                InputAction::Host(HostCommand::FocusHistoryReverse)
-            }
-            KeyCode::Char('?') if no_ctrl_alt => {
+            KeyCode::Char('?') => {
                 self.mode = UiMode::Help {
                     filter: String::new(),
                     scroll: 0,
                     searching: false,
                 };
-                InputAction::ModeChanged
+                return InputAction::ModeChanged;
             }
-            KeyCode::Esc => InputAction::ModeChanged,
-            _ => InputAction::ModeChanged,
+            _ => return InputAction::ModeChanged,
+        };
+        match self.run_command(cmd, &Target::Focused, snap) {
+            // Prefix actions always redraw (the PREFIX chip disappears).
+            InputAction::None => InputAction::ModeChanged,
+            act => act,
         }
     }
 
@@ -3339,11 +3266,14 @@ mod tests {
             0,
             vec![ContextMenuItem {
                 label: "Destroy".into(),
-                action: ContextMenuAction::DestroySession {
-                    host_id: "studio".into(),
-                    session_id: "s9".into(),
-                    label: "remote".into(),
-                },
+                action: MenuAction::Run(
+                    Command::SessionDestroy,
+                    Target::Session {
+                        host_id: "studio".into(),
+                        session_id: "s9".into(),
+                        label: "remote".into(),
+                    },
+                ),
             }],
         );
         match router.execute_context_menu_index(0, &snap) {

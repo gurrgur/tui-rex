@@ -1,6 +1,7 @@
 use crate::{
+    commands::{Command, Target},
     input::keys::{
-        ContextMenuAction, ContextMenuItem, InputAction, InputRouter, UiMode,
+        ContextMenuItem, MenuAction, InputAction, InputRouter, UiMode,
         key_event_to_rex_payload,
     },
     rex::host::{HostCommand, HostSnapshot, ScrollAction, YankScope},
@@ -333,31 +334,16 @@ impl MouseController {
                     .or_else(|| snap.sessions.iter().find(|s| s.session_id == hit.session_id))
                     .map(|s| s.label.clone())
                     .unwrap_or_else(|| hit.session_id.clone());
-                let items = vec![
-                    ContextMenuItem {
-                        label: "New tab".into(),
-                        action: ContextMenuAction::NewWindowInSession {
-                            host_id: hit.host_id.clone(),
-                            session_id: hit.session_id.clone(),
-                        },
-                    },
-                    ContextMenuItem {
-                        label: "Rename session".into(),
-                        action: ContextMenuAction::RenameSession {
-                            host_id: hit.host_id.clone(),
-                            session_id: hit.session_id.clone(),
-                            label: label.clone(),
-                        },
-                    },
-                    ContextMenuItem {
-                        label: "Destroy session".into(),
-                        action: ContextMenuAction::DestroySession {
-                            host_id: hit.host_id.clone(),
-                            session_id: hit.session_id.clone(),
-                            label,
-                        },
-                    },
-                ];
+                let target = Target::Session {
+                    host_id: hit.host_id.clone(),
+                    session_id: hit.session_id.clone(),
+                    label,
+                };
+                let items = menu_items(
+                    &[Command::TabNew, Command::SessionRename, Command::SessionDestroy],
+                    &target,
+                    snap,
+                );
                 router.open_context_menu("Session".into(), col, row, items);
                 copy_cleanup.push(InputAction::ModeChanged);
                 return MouseOutcome::Actions(copy_cleanup);
@@ -373,53 +359,25 @@ impl MouseController {
                     .and_then(|i| snap.windows.get(i))
                     .map(|w| w.label.clone())
                     .unwrap_or_else(|| tab_hit.window_id.clone());
-                let mut items = vec![ContextMenuItem {
-                    label: "Rename tab".into(),
-                    action: ContextMenuAction::RenameWindow {
-                        window_id: tab_hit.window_id.clone(),
-                        label: label.clone(),
-                    },
-                }];
-                if let Some(pos) = win_pos {
-                    if pos > 0 {
-                        items.push(ContextMenuItem {
-                            label: "Move left".into(),
-                            action: ContextMenuAction::MoveWindow {
-                                window_id: tab_hit.window_id.clone(),
-                                before_window_id: Some(snap.windows[pos - 1].window_id.clone()),
-                            },
-                        });
-                    }
-                    if pos + 1 < snap.windows.len() {
-                        let before_after = snap
-                            .windows
-                            .get(pos + 2)
-                            .map(|w| w.window_id.clone());
-                        items.push(ContextMenuItem {
-                            label: "Move right".into(),
-                            action: ContextMenuAction::MoveWindow {
-                                window_id: tab_hit.window_id.clone(),
-                                before_window_id: before_after,
-                            },
-                        });
-                    }
-                }
+                let target = Target::Window {
+                    window_id: tab_hit.window_id.clone(),
+                    label,
+                };
+                let mut items = menu_items(
+                    &[Command::TabRename, Command::TabMoveLeft, Command::TabMoveRight],
+                    &target,
+                    snap,
+                );
                 for other in snap.sessions.iter().filter(|s| !s.active).take(4) {
                     items.push(ContextMenuItem {
                         label: format!("Transfer -> {}", other.label),
-                        action: ContextMenuAction::TransferWindow {
+                        action: MenuAction::TransferWindow {
                             window_id: tab_hit.window_id.clone(),
                             to_session_id: other.session_id.clone(),
                         },
                     });
                 }
-                items.push(ContextMenuItem {
-                    label: "Close tab".into(),
-                    action: ContextMenuAction::CloseWindow {
-                        window_id: tab_hit.window_id.clone(),
-                        label,
-                    },
-                });
+                items.extend(menu_items(&[Command::TabClose], &target, snap));
                 router.open_context_menu("Tab".into(), col, row, items);
                 copy_cleanup.push(InputAction::ModeChanged);
                 return MouseOutcome::Actions(copy_cleanup);
@@ -492,82 +450,30 @@ impl MouseController {
 
         if button == MouseButton::Right {
             let mut acts = router.copy_exit_actions();
-            let pane_info = snap.panes.get(&pane.block_id);
-            let label = pane_info
+            let label = snap
+                .panes
+                .get(&pane.block_id)
                 .map(|p| p.label.clone())
                 .unwrap_or_else(|| "pane".into());
-            let is_terminal = pane_info.is_none_or(|p| p.is_terminal);
-            let is_zoomed = snap.zoomed_block_id.as_deref() == Some(pane.block_id.as_str())
-                || snap.floating_zoomed_block_id.as_deref() == Some(pane.block_id.as_str());
-            let floating_lid = pane_info.and_then(|p| p.floating_layer_id.clone());
-            let mut items = vec![
-                ContextMenuItem {
-                    label: "Split right".into(),
-                    action: ContextMenuAction::SplitRight {
-                        block_id: pane.block_id.clone(),
-                    },
-                },
-                ContextMenuItem {
-                    label: "Split below".into(),
-                    action: ContextMenuAction::SplitDown {
-                        block_id: pane.block_id.clone(),
-                    },
-                },
-                ContextMenuItem {
-                    label: if is_zoomed { "Unzoom pane" } else { "Zoom pane" }.into(),
-                    action: ContextMenuAction::ToggleZoom {
-                        block_id: pane.block_id.clone(),
-                    },
-                },
-            ];
-            if let Some(lid) = floating_lid {
-                items.push(ContextMenuItem {
-                    label: "Minimize layer".into(),
-                    action: ContextMenuAction::MinimizeLayer { layer_id: lid },
-                });
-            } else {
-                items.push(ContextMenuItem {
-                    label: "Float pane".into(),
-                    action: ContextMenuAction::FloatBlock {
-                        block_id: pane.block_id.clone(),
-                    },
-                });
-            }
-            if is_terminal {
-                items.extend([
-                    ContextMenuItem {
-                        label: "Copy / Yank mode".into(),
-                        action: ContextMenuAction::EnterCopyMode {
-                            block_id: pane.block_id.clone(),
-                        },
-                    },
-                    ContextMenuItem {
-                        label: "Yank visible screen".into(),
-                        action: ContextMenuAction::YankScreen {
-                            block_id: pane.block_id.clone(),
-                        },
-                    },
-                    ContextMenuItem {
-                        label: "Disown pane".into(),
-                        action: ContextMenuAction::DisownBlock {
-                            block_id: pane.block_id.clone(),
-                        },
-                    },
-                ]);
-            }
-            items.extend([
-                ContextMenuItem {
-                    label: "Close pane".into(),
-                    action: ContextMenuAction::CloseBlock {
-                        block_id: pane.block_id.clone(),
-                        label,
-                    },
-                },
-                ContextMenuItem {
-                    label: "Undo close".into(),
-                    action: ContextMenuAction::UndoClose,
-                },
-            ]);
+            let target = Target::Block {
+                block_id: pane.block_id.clone(),
+                label,
+            };
+            let items = menu_items(
+                &[
+                    Command::PaneSplitRight,
+                    Command::PaneSplitDown,
+                    Command::PaneToggleZoom,
+                    Command::PaneFloat,
+                    Command::PaneCopyMode,
+                    Command::PaneYankScreen,
+                    Command::PaneDisown,
+                    Command::PaneClose,
+                    Command::PaneUndoClose,
+                ],
+                &target,
+                snap,
+            );
             router.open_context_menu("Pane".into(), col, row, items);
             acts.push(InputAction::Host(HostCommand::FocusBlock {
                 block_id: pane.block_id.clone(),
@@ -1000,6 +906,17 @@ fn mouse_wire_payload(
     obj
 }
 
+/// Menu rows for the enabled `cmds` on `target`, titled for the target's current state.
+fn menu_items(cmds: &[Command], target: &Target, snap: &HostSnapshot) -> Vec<ContextMenuItem> {
+    cmds.iter()
+        .filter(|c| c.enabled(target, snap))
+        .map(|&c| ContextMenuItem {
+            label: c.menu_title(target, snap),
+            action: MenuAction::Run(c, target.clone()),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1155,3 +1072,4 @@ mod tests {
         }
     }
 }
+

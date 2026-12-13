@@ -336,6 +336,7 @@ pub enum HostCommand {
         anchor_block_id: Option<String>,
     },
     SwapBlocks {
+        block_id: String,
         other_block_id: String,
     },
     ToggleZoom {
@@ -2146,11 +2147,11 @@ async fn run_connected_session(
                             }
                         }
                     }
-                    HostCommand::SwapBlocks { other_block_id } => {
+                    HostCommand::SwapBlocks { block_id, other_block_id } => {
                         if let Some(target) = state.active_target()
-                            && target.block_id != other_block_id
+                            && block_id != other_block_id
                         {
-                            let req = SwapBlocks::new(&target.session_id, &target.block_id, &other_block_id);
+                            let req = SwapBlocks::new(&target.session_id, &block_id, &other_block_id);
                             match call_timed(&mut client, req).await {
                                 Ok(_) => {
                                     if let Ok(view_reply) = call_with_seq_timed(&mut client, SessionView::new(&target.session_id)).await {

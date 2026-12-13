@@ -571,7 +571,7 @@ pub fn ratio_from_drag(divider: &DividerSlot, col: u16, row: u16) -> f64 {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NavDirection {
     Left,
     Right,

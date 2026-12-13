@@ -426,11 +426,13 @@ fn dispatch_action(
                 }
             }
         }
-        InputAction::SwapDirection(dir) => {
-            if let Some(target) = current_snap.target.as_ref() {
+        InputAction::SwapDirection { block_id, dir } => {
+            let source = block_id.or_else(|| current_snap.target.as_ref().map(|t| t.block_id.clone()));
+            if let Some(source) = source {
                 let layout = mailbox.last_layout();
-                if let Some(other) = find_neighbor_block(&layout.panes, &target.block_id, dir) {
+                if let Some(other) = find_neighbor_block(&layout.panes, &source, dir) {
                     manager.send_active(HostCommand::SwapBlocks {
+                        block_id: source,
                         other_block_id: other,
                     });
                 }
