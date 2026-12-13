@@ -1034,3 +1034,77 @@ mod tests {
         assert_eq!(rgb_to_color(0xffffff, false), Color::Indexed(231));
     }
 }
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+    use crate::ui::layout::{ChromeLayoutConfig, PaneHeaderMode};
+    use ratatui::{Terminal, backend::TestBackend};
+    use rexrs::api::session::{Split, ViewLayoutNode};
+
+    fn leaf(b: &str) -> Option<Box<ViewLayoutNode>> {
+        Some(Box::new(ViewLayoutNode {
+            block_id: Some(b.into()),
+            ..Default::default()
+        }))
+    }
+
+    /// Peeking draws the other tab's layout (and its hit-test slots); previews and hover never
+    /// panic at any size.
+    #[test]
+    fn peek_and_drop_preview_render_at_all_sizes() {
+        let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
+        snap.status = ConnectionStatus::Connected;
+        snap.layout_root = Some(ViewLayoutNode {
+            block_id: Some("a1".into()),
+            ..Default::default()
+        });
+        snap.window_layouts.insert(
+            "w2".into(),
+            ViewLayoutNode {
+                split: Some(Split {
+                    split_id: None,
+                    direction: rexrs::api::Direction::Horizontal,
+                    ratio: 0.5,
+                    before: leaf("b1"),
+                    after: leaf("b2"),
+                }),
+                ..Default::default()
+            },
+        );
+        let cfg = |pointer| UiRenderConfig {
+            chrome: ChromeLayoutConfig {
+                sidebar_visible: true,
+                sidebar_width: 20,
+                sidebar_auto_collapse_cols: 0,
+                pane_headers: PaneHeaderMode::Always,
+            },
+            tab_numbers: true,
+            truecolor: true,
+            icons: IconSet::Nerd,
+            pointer,
+        };
+        let peek = PointerUi {
+            hover: Some((Rect::new(70, 5, 2, 1), "Split Pane Right".into())),
+            drop: Some(DropPreview {
+                rect: Rect::new(60, 3, 30, 10),
+                marker: false,
+                valid: true,
+                label: "insert right of b2".into(),
+            }),
+            peek_window: Some("w2".into()),
+        };
+        for (w, h) in [(100, 30), (40, 10), (12, 4), (1, 1)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut lay = None;
+            term.draw(|f| lay = Some(draw_workspace(f, &snap, &UiMode::Terminal, &cfg(peek.clone())).0))
+                .unwrap();
+            if w == 100 {
+                let ids: Vec<_> = lay.unwrap().panes.into_iter().map(|p| p.block_id).collect();
+                assert_eq!(ids, ["b1", "b2"], "peeked layout drives hit-testing");
+                let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+                assert!(text.contains("insert right of b2"));
+            }
+        }
+    }
+}

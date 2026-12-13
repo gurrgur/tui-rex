@@ -323,10 +323,10 @@ If any of these calls is rejected (conflict or not found), the result is a notic
 | 2 | **Palette.** Typed entries, goto merged in, destination picker, Confirm hardening. **Done** (`src/input/palette.rs`). The goto view always types into the query, so the old `b/e/w/d/i/a` letter filters became `Tab` cycling, and the session filter and `←`/`→` section jumps were dropped | 1 |
 | 3 | **Keymap defaults.** Legacy guard, `alt+shift+p` fallback, `pane.send_next_key`, `[keys]` migration. **Done** (`src/input/keymap.rs`) | 0, 1 |
 | 4 | **Remove modes.** Drop `Prefix` and `Navigate`; Resize is entered from the palette and menus. **Done.** The Help overlay was removed instead of regenerated: the palette's commands view lists every command with its chord. There is no README, so the emulator and tmux notes went into `DESIGN.md` §5 | 2, 3 |
-| 5 | **Header buttons and chrome buttons.** Icon sets, folding, hover hints, scrolling flat menus, `pane_headers = "always"` | 1 |
-| 6 | **Drag lifecycle.** Pending, threshold, cancel and revalidation; click-on-release for tabs, sessions and headers | 5 |
-| 7 | **Tab and session drags.** Reorder, transfer and insertion markers | 6 |
-| 8 | **Pane header drag.** Drop zones, swap, `move_block` within the session, floating layer move, double-click separator reset | 6 |
+| 5 | **Header buttons and chrome buttons.** Icon sets, folding, hover hints, scrolling flat menus, `pane_headers = "always"`. **Done** (scrolling menus landed in step 2) | 1 |
+| 6 | **Drag lifecycle.** Pending, threshold, cancel and revalidation; click-on-release for tabs, sessions and headers. **Done** (`src/input/drag.rs`, `src/input/mouse.rs`) | 5 |
+| 7 | **Tab and session drags.** Reorder, transfer and insertion markers. **Done.** Session reorder shades the target row rather than drawing a line marker | 6 |
+| 8 | **Pane header drag.** Drop zones, swap, `move_block` within the session, floating layer move, double-click separator reset. **Done**, including tab peeking and the learned block limit. Floating layers keep their existing title-bar move; panes inside floating layers are not draggable | 6 |
 | 9 | **Cross-session and new-tab pane moves.** Upstream requests: `move_block` to a new window, `session.transfer_block`, and exposing the block and window limits | rex API, 8 |
 
 Steps 0–4 are the keyboard redesign. Steps 5–8 are the mouse redesign. Step 9 is gated on rex.

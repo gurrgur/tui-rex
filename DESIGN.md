@@ -174,6 +174,8 @@ Enabled by default (`[ui] mouse_capture = true`; disableable for pure keyboard w
 - **Modal overlay capture**: while any overlay (palette, context menu, prompt) is open, pane mouse forwarding is completely suppressed so clicks/wheels never leak through.
 - **Click**: focuses sidebar session, tab, pane, or overlay item. Pressing inside a pane claims ownership (`mode="take"`) and focuses (`session.focus_block`); motion, release, and wheel events do **not** claim ownership or steal focus.
 - **Drag divider**: hit-testing a divider resolves `(direction, before_block_id, after_block_id)` directly from the layout tree. Target `ratio ∈ (0, 1)` is computed from split geometry minus divider/header cells, sent via `session.resize_pane` with at most **one in-flight request per border per frame**, deduplicating stale replies by `revision`.
+- **Buttons**: pane headers carry split right / split down / maximize / menu / close (`[ui] icons`), the sidebar has `+` new-session buttons, and the tab and status bars have `⌘` palette buttons. Hovering shows the command and chord in the status bar.
+- **Drag to arrange** (REDESIGN.md §5.3–§5.6): tab pills, sidebar sessions and pane titles act on release when not dragged; dragged, they reorder tabs and sessions, transfer tabs to sessions, and insert or swap panes (hovering another tab peeks at it locally). Esc or right-click cancels.
 - **Wheel (three routes, matching `rex-rune`)**:
   1. If hovered over sidebar/tab/overlay → scroll that widget.
   2. Over a pane with mouse reporting enabled (from local `ghostty_vt` modes, with `com.superlogical.terminal.modes` as fallback) → forward `block.event(type="wheel", { x, y, delta_x, delta_y })` with `±1` per step, capped at ≤8 repeats per gesture.
