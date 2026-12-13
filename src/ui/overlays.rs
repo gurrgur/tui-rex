@@ -17,7 +17,7 @@ use crate::{
 };
 use ratatui::{
     Frame as RatatuiFrame,
-    layout::Rect,
+    layout::{Alignment, Rect},
     style::{Color, Modifier, Style},
     widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
@@ -151,10 +151,11 @@ fn draw_dialog_buttons(f: &mut RatatuiFrame<'_>, area: Rect, label: &str, destru
     let label = if label.trim().is_empty() { "OK" } else { &label };
     let width = crate::ui::tabs::display_width(label) as u16 + 4;
     let y = area.bottom() - 2;
-    let accept = Rect::new(area.right() - 1 - width, y, width, 1);
-    let cancel = Rect::new(accept.x - 11, y, 10, 1);
+    let group_width = width + 11;
+    let cancel = Rect::new(area.x + (area.width - group_width) / 2, y, 10, 1);
+    let accept = Rect::new(cancel.right() + 1, y, width, 1);
     let buf = f.buffer_mut();
-    for x in area.x + 1..accept.right() {
+    for x in area.x + 1..area.right() - 1 {
         buf[(x, y)].reset();
     }
     buf.set_string(cancel.x, y, " [Cancel] ", Style::default().fg(Color::White).bg(Color::DarkGray));
@@ -433,6 +434,7 @@ fn draw_prompt_overlay(
     let block = Block::default()
         .borders(Borders::ALL)
         .title(format!(" {title} "))
+        .title_alignment(Alignment::Center)
         .border_style(Style::default().fg(Color::Yellow));
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -526,13 +528,19 @@ fn draw_confirm_overlay(f: &mut RatatuiFrame<'_>, total: Rect, message: &str) {
     let block = Block::default()
         .borders(Borders::ALL)
         .title(" Confirm ")
+        .title_alignment(Alignment::Center)
         .border_style(Style::default().fg(Color::Red));
     let mut inner = block.inner(area);
     f.render_widget(block, area);
     if area.width >= 24 && area.height >= 5 {
         inner.height -= 1;
     }
-    f.render_widget(Paragraph::new(sanitize_label(message, 240)).wrap(Wrap { trim: false }), inner);
+    let message = sanitize_label(message, 240);
+    if inner.height > 1 && crate::ui::tabs::display_width(&message) <= usize::from(inner.width) {
+        inner.y += (inner.height - 1) / 2;
+        inner.height = 1;
+    }
+    f.render_widget(Paragraph::new(message).centered().wrap(Wrap { trim: true }), inner);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -636,6 +644,7 @@ fn draw_rex_prompt_overlay(
             let block = Block::default()
                 .borders(Borders::ALL)
                 .title(title)
+                .title_alignment(Alignment::Center)
                 .border_style(Style::default().fg(Color::Magenta));
             let inner = block.inner(area);
             f.render_widget(block, area);
@@ -701,6 +710,7 @@ fn draw_rex_prompt_overlay(
             let block = Block::default()
                 .borders(Borders::ALL)
                 .title(title)
+                .title_alignment(Alignment::Center)
                 .border_style(Style::default().fg(Color::Magenta));
             let inner = block.inner(area);
             f.render_widget(block, area);
