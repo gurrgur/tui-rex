@@ -534,8 +534,9 @@ async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
     while Instant::now() < deadline {
         let snap = host.latest();
         if snap.panes.get(&bg_block_id).is_some_and(|p| {
-            p.app_name.as_deref() == Some("pi") && p.state == ProgramState::Working
+            p.app_name.as_deref() == Some("pi") && p.label == "pi" && p.state == ProgramState::Working
         }) && snap.windows.iter().any(|w| w.active && w.state == ProgramState::Working)
+            && snap.goto_entries.iter().any(|e| e.block_id == bg_block_id && e.block_label == "pi")
         {
             host.shutdown();
             return Ok(());
@@ -543,7 +544,7 @@ async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     host.shutdown();
-    Err("Pi working report did not reach the pane and tab".into())
+    Err("Pi name and working report did not reach the pane, tab, and Go To list".into())
 }
 
 /// Live Milestone 4 test: verifies `Yank(Screen)` produces clipboard output, `FloatBlock` moves

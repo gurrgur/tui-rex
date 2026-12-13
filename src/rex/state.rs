@@ -853,13 +853,12 @@ impl HostState {
                 };
                 let creator_name = block.creator_name.clone().unwrap_or_default();
                 let summary = self.activity.summary(&bid, now);
-                let label = block
-                    .label
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| summary.app_name.clone())
-                    .or_else(|| summary.process_name.clone())
-                    .unwrap_or_else(|| default_pane_label(Some(&creator_name)).into());
+                let label = pane_display_label(
+                    block.label.as_deref(),
+                    Some(&creator_name),
+                    summary.app_name.as_deref(),
+                    summary.process_name.as_deref(),
+                ).to_owned();
                 let owned_by_self = block.owner.as_deref() == Some(self.client_id.as_str());
                 let is_terminal = creator_name == TERMINAL_CREATOR;
                 map.insert(
@@ -918,13 +917,12 @@ impl HostState {
                             continue;
                         };
                         let summary = self.activity.summary(&bid, now);
-                        let block_label = b
-                            .label
-                            .clone()
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| summary.app_name.clone())
-                            .or_else(|| summary.process_name.clone())
-                            .unwrap_or_else(|| default_pane_label(b.creator_name.as_deref()).into());
+                        let block_label = pane_display_label(
+                            b.label.as_deref(),
+                            b.creator_name.as_deref(),
+                            summary.app_name.as_deref(),
+                            summary.process_name.as_deref(),
+                        ).to_owned();
                         out.push(GotoEntry {
                             host_id: String::new(),
                             host_label: String::new(),
@@ -1176,8 +1174,20 @@ fn first_visible_block_in_window(win: &Window) -> Option<&LayerBlock> {
         .next()
 }
 
-fn default_pane_label(creator: Option<&str>) -> &'static str {
-    if creator == Some(TERMINAL_CREATOR) { "Terminal" } else { "Pane" }
+fn pane_display_label<'a>(
+    label: Option<&'a str>,
+    creator: Option<&str>,
+    app: Option<&'a str>,
+    process: Option<&'a str>,
+) -> &'a str {
+    let terminal = creator == Some(TERMINAL_CREATOR);
+    // Rex gives shell blocks the label "shell" even when nobody named the pane.
+    let custom = label.filter(|s| !s.trim().is_empty() && !(terminal && *s == "shell"));
+    custom
+        .or(app.filter(|s| !s.trim().is_empty()))
+        .or(process.filter(|s| !s.trim().is_empty()))
+        .or(label.filter(|s| !s.trim().is_empty()))
+        .unwrap_or(if terminal { "Terminal" } else { "Pane" })
 }
 
 fn short_id(id: &str) -> String {
@@ -1188,6 +1198,15 @@ fn short_id(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_shell_label_does_not_hide_the_foreground_app() {
+        let title = |label, app, process| pane_display_label(label, Some(TERMINAL_CREATOR), app, process);
+        assert_eq!(title(Some("shell"), Some("pi"), Some("node")), "pi");
+        assert_eq!(title(Some("shell"), None, Some("pi")), "pi");
+        assert_eq!(title(Some("review"), Some("pi"), Some("node")), "review");
+        assert_eq!(title(Some("shell"), None, None), "shell");
+    }
     use crate::rex::activity::{BlockEvent, StatusRecord};
     use rexrs::api::session::Layer;
     use serde_json::json;
