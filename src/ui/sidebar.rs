@@ -195,14 +195,15 @@ fn draw_session_row(
         }
     }
 
-    let badge_text = if s.attention_count > 1 {
-        let word = s
-            .attention_state
+    // Working / done are shown by the coloured dot alone; words only for what needs attention.
+    let attention = s.attention_state.filter(|st| !is_dot(*st));
+    let badge_text = if s.attention_count > 1 && (attention.is_some() || s.unseen_bell) {
+        let word = attention
             .map(ProgramState::short_word)
             .filter(|w| !w.is_empty())
             .unwrap_or("bell");
         format!("{} {word}", s.attention_count)
-    } else if !s.state.short_word().is_empty() {
+    } else if !is_dot(s.state) && !s.state.short_word().is_empty() {
         s.state.short_word().to_owned()
     } else if s.unseen_bell {
         "bell".to_owned()
@@ -243,5 +244,40 @@ fn draw_session_row(
             Style::default().fg(glyph_color)
         };
         buf.set_string(bx, row_y, &badge_text, badge_style);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn working_sessions_show_only_the_dot() {
+        let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
+        snap.sessions = vec![SessionItem {
+            session_id: "s1".into(),
+            label: "work".into(),
+            active: false,
+            state: ProgramState::Working,
+            attention_state: None,
+            blocked_kind: None,
+            progress: None,
+            unseen_bell: false,
+            attention_count: 0,
+        }];
+        let mut term = Terminal::new(TestBackend::new(30, 4)).unwrap();
+        term.draw(|f| {
+            let mut layout = ComputedLayout {
+                sidebar_rect: Some(Rect::new(0, 0, 30, 4)),
+                ..Default::default()
+            };
+            draw_sidebar(f, &snap, &mut layout);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(!text.contains("working"), "{text}");
+        assert!(buf.content().iter().any(|c| c.symbol() == "●" && c.fg == Color::Green));
     }
 }

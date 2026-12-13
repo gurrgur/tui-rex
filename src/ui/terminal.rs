@@ -14,7 +14,7 @@ use crate::{
             compute_layout_with_layers, crop_row_start, rect_contains,
         },
         overlays::draw_overlay,
-        sidebar::draw_sidebar,
+        sidebar::{draw_sidebar, is_dot, state_badge},
         tabs::draw_tab_bar,
     },
 };
@@ -579,8 +579,14 @@ fn draw_pane_header(
     {
         title.push_str(&format!(" ({}x{})", fr.cols, fr.rows));
     }
+    // Working / done: a coloured dot (as on sessions and tabs) instead of the word.
+    let mut dot: Option<(usize, Color)> = None;
     if let Some(i) = info {
-        if i.state != ProgramState::Idle {
+        if is_dot(i.state) {
+            let (glyph, color) = state_badge(i.state, false);
+            dot = Some((crate::ui::tabs::display_width(&title) + 1, color));
+            title.push_str(&format!(" {glyph}"));
+        } else if i.state != ProgramState::Idle {
             title.push_str(&format!(" · {}", i.state.label(i.blocked_kind)));
         } else if i.unseen_bell {
             title.push_str(" · bell");
@@ -594,6 +600,11 @@ fn draw_pane_header(
     }
     let max_title = usize::from(pane.title_rect.map_or(area.width, |r| r.width));
     buf.set_string(area.x, area.y, sanitize_label(&title, max_title), style);
+    if let Some((col, color)) = dot.filter(|(c, _)| *c < max_title)
+        && let Some(cell) = buf.cell_mut((area.x + col as u16, area.y))
+    {
+        cell.set_fg(color);
+    }
 
     for (b, r) in &pane.buttons {
         let glyph = icons.button(*b, zoomed && *b == HeaderButton::Zoom);

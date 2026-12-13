@@ -234,7 +234,7 @@ fn tab_style(active: bool, state: ProgramState, unseen_bell: bool) -> Style {
     }
 }
 
-fn display_width(s: &str) -> usize {
+pub(crate) fn display_width(s: &str) -> usize {
     let chars: Vec<char> = s.chars().collect();
     let mut total = 0usize;
     let mut i = 0;
