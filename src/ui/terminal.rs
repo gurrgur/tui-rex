@@ -300,7 +300,7 @@ pub fn draw_workspace(
     draw_pointer(f, &cfg.pointer, cfg.truecolor, &layout.palette_btns, &tab_closes);
 
     // Overlays draw last and own the outer cursor (e.g., Prompt input bar).
-    let overlay_cursor = draw_overlay(f, total, mode, snap, &mut layout);
+    let overlay_cursor = draw_overlay(f, total, mode, snap, cfg.pointer.hovered_scrollbar, &mut layout);
     let final_cursor = if mode.is_overlay() {
         overlay_cursor
     } else {
@@ -473,6 +473,16 @@ fn draw_scrollbar(
     let buf = f.buffer_mut();
     let track = track.intersection(*buf.area());
     let thumb = frame.and_then(|fr| scrollbar_thumb(fr.scrollback_total, fr.scrollback_offset, fr.rows, track));
+    draw_scrollbar_track(buf, track, thumb, expanded, focused);
+}
+
+pub(crate) fn draw_scrollbar_track(
+    buf: &mut ratatui::buffer::Buffer,
+    track: Rect,
+    thumb: Option<(u16, u16)>,
+    expanded: bool,
+    focused: bool,
+) {
     let (track_color, thumb_color, thumb_glyph) = if focused {
         (Color::Indexed(240), Color::Indexed(248), "▐")
     } else {

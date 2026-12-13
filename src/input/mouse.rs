@@ -8,7 +8,8 @@ use crate::{
     rex::host::{HostCommand, HostSnapshot, ScrollAction, YankScope},
     ui::layout::{
         ComputedLayout, DividerSlot, HeaderButton, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH,
-        PointerUi, find_neighbor_block, scrollbar_offset_at, scrollbar_thumb,
+        PointerUi, find_neighbor_block, list_scrollbar_thumb, list_scrollbar_top_at,
+        scrollbar_offset_at, scrollbar_thumb,
         pane_cell_at,
         ratio_from_drag, rect_contains,
     },
@@ -44,6 +45,13 @@ enum ActiveDrag {
         track: Rect,
         grab: u16,
         target: u64,
+    },
+    /// Dragging the command palette scrollbar thumb.
+    PaletteScrollbar {
+        track: Rect,
+        total_rows: usize,
+        visible_rows: usize,
+        grab: u16,
     },
     Divider(DividerSlot),
     PaneMouse {
@@ -242,7 +250,17 @@ impl MouseController {
         }
         if router.mode().is_overlay() {
             self.set_hover(None);
-            self.set_scrollbar_hover(None);
+            let track = if matches!(router.mode(), UiMode::Palette { .. }) {
+                let dragging_sb = matches!(self.drag, Some(ActiveDrag::PaletteScrollbar { .. }));
+                layout
+                    .palette_scrollbar
+                    .as_ref()
+                    .map(|s| s.track)
+                    .filter(|r| dragging_sb || rect_contains(*r, col, row))
+            } else {
+                None
+            };
+            self.set_scrollbar_hover(track);
         } else if matches!(event.kind, MouseEventKind::Moved | MouseEventKind::Down(_) | MouseEventKind::Up(_)) {
             if matches!(event.kind, MouseEventKind::Moved) {
                 self.set_hover(hover_target(layout, snap, col, row));
@@ -256,20 +274,24 @@ impl MouseController {
         // server never gets stuck with a pressed button, then suppress all pane forwarding.
         if router.mode().is_overlay() {
             let mut actions = Vec::new();
-            if let Some(ActiveDrag::PaneMouse {
-                block_id,
-                button,
-                last_cell: (x, y),
-            }) = self.drag.take()
-            {
-                actions.push(InputAction::Host(HostCommand::MouseEvent {
+            let keep_palette_sb = matches!(router.mode(), UiMode::Palette { .. })
+                && matches!(self.drag, Some(ActiveDrag::PaletteScrollbar { .. }));
+            if !keep_palette_sb {
+                if let Some(ActiveDrag::PaneMouse {
                     block_id,
-                    event_type: "mouse",
-                    payload: mouse_wire_payload("release", Some(button), x, y, KeyModifiers::NONE),
-                    claim_focus: false,
-                }));
-            } else if self.drag.take().is_some() {
-                self.set_pointer(PointerUi::default());
+                    button,
+                    last_cell: (x, y),
+                }) = self.drag.take()
+                {
+                    actions.push(InputAction::Host(HostCommand::MouseEvent {
+                        block_id,
+                        event_type: "mouse",
+                        payload: mouse_wire_payload("release", Some(button), x, y, KeyModifiers::NONE),
+                        claim_focus: false,
+                    }));
+                } else if self.drag.take().is_some() {
+                    self.set_pointer(PointerUi::default());
+                }
             }
             if let Some((id, accept, cancel)) = &layout.dialog_buttons
                 && crate::ui::layout::DialogId::from_mode(router.mode()).as_ref() == Some(id)
@@ -293,26 +315,104 @@ impl MouseController {
                     .find(|r| rect_contains(r.rect, col, row))
                     .map(|r| r.key.clone());
                 match event.kind {
-                    MouseEventKind::ScrollUp if router.scroll_palette(-1, snap) => {
-                        actions.push(InputAction::ModeChanged);
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        if let Some(ActiveDrag::PaletteScrollbar {
+                            track,
+                            total_rows,
+                            visible_rows,
+                            grab,
+                        }) = self.drag
+                        {
+                            let top = list_scrollbar_top_at(total_rows, visible_rows, track, row, grab);
+                            let max_scroll = total_rows.saturating_sub(visible_rows);
+                            if router.set_palette_scroll(top, max_scroll) {
+                                actions.push(InputAction::ModeChanged);
+                            }
+                        }
                     }
-                    MouseEventKind::ScrollDown if router.scroll_palette(1, snap) => {
-                        actions.push(InputAction::ModeChanged);
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if matches!(self.drag, Some(ActiveDrag::PaletteScrollbar { .. })) {
+                            self.drag = None;
+                            let track = layout
+                                .palette_scrollbar
+                                .as_ref()
+                                .map(|s| s.track)
+                                .filter(|r| rect_contains(*r, col, row));
+                            self.set_scrollbar_hover(track);
+                        }
+                    }
+                    MouseEventKind::ScrollUp => {
+                        if let Some(sb) = &layout.palette_scrollbar
+                            && router.scroll_palette(
+                                -WHEEL_SCROLL_LINES,
+                                sb.total_rows.saturating_sub(sb.visible_rows),
+                            )
+                        {
+                            actions.push(InputAction::ModeChanged);
+                        }
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if let Some(sb) = &layout.palette_scrollbar
+                            && router.scroll_palette(
+                                WHEEL_SCROLL_LINES,
+                                sb.total_rows.saturating_sub(sb.visible_rows),
+                            )
+                        {
+                            actions.push(InputAction::ModeChanged);
+                        }
                     }
                     MouseEventKind::Moved => {
-                        if let Some(key) = hit
+                        if !matches!(self.drag, Some(ActiveDrag::PaletteScrollbar { .. }))
+                            && let Some(key) = hit
                             && router.hover_palette_key(&key)
                         {
                             actions.push(InputAction::ModeChanged);
                         }
                     }
-                    MouseEventKind::Down(MouseButton::Left) => match hit {
-                        Some(key) => actions.push(router.execute_palette_key(&key, snap)),
-                        None => {
-                            router.close_overlay();
-                            actions.push(InputAction::ModeChanged);
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let Some(sb) = &layout.palette_scrollbar
+                            && rect_contains(sb.track, col, row)
+                        {
+                            let thumb = list_scrollbar_thumb(
+                                sb.total_rows,
+                                layout.overlay_scroll,
+                                sb.visible_rows,
+                                sb.track,
+                            );
+                            let grab = match thumb {
+                                Some((top, len)) if (top..top + len).contains(&row) => row - top,
+                                Some((_, len)) => len / 2,
+                                None => 0,
+                            };
+                            let top = list_scrollbar_top_at(
+                                sb.total_rows,
+                                sb.visible_rows,
+                                sb.track,
+                                row,
+                                grab,
+                            );
+                            self.drag = Some(ActiveDrag::PaletteScrollbar {
+                                track: sb.track,
+                                total_rows: sb.total_rows,
+                                visible_rows: sb.visible_rows,
+                                grab,
+                            });
+                            if router.set_palette_scroll(
+                                top,
+                                sb.total_rows.saturating_sub(sb.visible_rows),
+                            ) {
+                                actions.push(InputAction::ModeChanged);
+                            }
+                        } else {
+                            match hit {
+                                Some(key) => actions.push(router.execute_palette_key(&key, snap)),
+                                None => {
+                                    router.close_overlay();
+                                    actions.push(InputAction::ModeChanged);
+                                }
+                            }
                         }
-                    },
+                    }
                     _ => {}
                 }
             } else if matches!(router.mode(), UiMode::ContextMenu { .. }) {
@@ -839,7 +939,7 @@ impl MouseController {
             return MouseOutcome::None;
         }
         match &mut self.drag {
-            Some(ActiveDrag::Pending { .. } | ActiveDrag::Dragging { .. }) => MouseOutcome::None,
+            Some(ActiveDrag::Pending { .. } | ActiveDrag::Dragging { .. } | ActiveDrag::PaletteScrollbar { .. }) => MouseOutcome::None,
             Some(ActiveDrag::Scrollbar {
                 block_id,
                 track,
@@ -1023,6 +1123,7 @@ impl MouseController {
             }
             Some(ActiveDrag::Sidebar)
             | Some(ActiveDrag::Scrollbar { .. })
+            | Some(ActiveDrag::PaletteScrollbar { .. })
             | Some(ActiveDrag::Divider(_))
             | Some(ActiveDrag::FloatingMove { .. })
             | Some(ActiveDrag::FloatingResize { .. }) => MouseOutcome::None,

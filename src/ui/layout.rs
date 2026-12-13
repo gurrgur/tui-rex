@@ -198,6 +198,8 @@ pub struct ComputedLayout {
     pub sidebar_hosts: Vec<SidebarHostSlot>,
     pub sidebar_rows: Vec<SidebarRowSlot>,
     pub palette_rows: Vec<PaletteRowSlot>,
+    /// Scrollbar geometry for the command palette when its rows overflow the visible list.
+    pub palette_scrollbar: Option<PaletteScrollbarSlot>,
     /// First visible row of the palette / context menu in this frame (fed back to the router so
     /// hovering never re-scrolls the list under the pointer).
     pub overlay_scroll: usize,
@@ -207,6 +209,14 @@ pub struct ComputedLayout {
     pub dialog_buttons: Option<(DialogId, Rect, Rect)>,
     pub context_menu_rect: Option<Rect>,
     pub context_menu_rows: Vec<ContextMenuRowSlot>,
+}
+
+/// Scrollbar track and row counts for the command palette list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteScrollbarSlot {
+    pub track: Rect,
+    pub total_rows: usize,
+    pub visible_rows: usize,
 }
 
 /// Identify which dialog the last frame's button hitboxes belong to.
@@ -333,6 +343,42 @@ pub fn scrollbar_offset_at(max_offset: u64, viewport: u16, track: Rect, row: u16
     let top = (row - track.y).saturating_sub(grab).min(max_top);
     let from_top = (f64::from(top) * max_offset as f64 / f64::from(max_top)).round() as u64;
     max_offset.saturating_sub(from_top)
+}
+
+/// Scrollbar thumb `(top row, length)` in `track` for a top-down list of `total_rows` items,
+/// `visible_rows` visible at a time, scrolled `top_row` items down from the top.
+pub fn list_scrollbar_thumb(
+    total_rows: usize,
+    top_row: usize,
+    visible_rows: usize,
+    track: Rect,
+) -> Option<(u16, u16)> {
+    let max_scroll = total_rows.saturating_sub(visible_rows);
+    scrollbar_thumb(
+        max_scroll as u64,
+        max_scroll.saturating_sub(top_row.min(max_scroll)) as u64,
+        visible_rows.min(usize::from(u16::MAX)) as u16,
+        track,
+    )
+}
+
+/// Top row index for a top-down list that puts the thumb's top at `row - grab`.
+pub fn list_scrollbar_top_at(
+    total_rows: usize,
+    visible_rows: usize,
+    track: Rect,
+    row: u16,
+    grab: u16,
+) -> usize {
+    let max_scroll = total_rows.saturating_sub(visible_rows);
+    let offset = scrollbar_offset_at(
+        max_scroll as u64,
+        visible_rows.min(usize::from(u16::MAX)) as u16,
+        track,
+        row,
+        grab,
+    );
+    max_scroll.saturating_sub(offset as usize)
 }
 
 pub fn rect_contains(r: Rect, col: u16, row: u16) -> bool {

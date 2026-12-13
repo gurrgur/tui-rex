@@ -112,8 +112,11 @@ pub enum UiMode {
         filter: GotoFilter,
         /// Stable `PaletteEntry::key` of the highlighted row; `None` = first row.
         selected: Option<String>,
-        /// First visible display row (synced from the last rendered frame).
+        /// First visible display row (synced from renderer when `follow_selection` is true, or
+        /// controlled directly by wheel/scrollbar scrolling when false).
         scroll: usize,
+        /// When true, the renderer scrolls minimally to keep `selected` visible.
+        follow_selection: bool,
         dest: Option<Dest>,
     },
     Prompt {
@@ -276,27 +279,41 @@ impl InputRouter {
         &self.mode
     }
 
-    pub fn scroll_palette(&mut self, delta: isize, snap: &HostSnapshot) -> bool {
+    /// Scroll the palette viewport by `delta` rows without moving the selection.
+    pub fn scroll_palette(&mut self, delta: isize, max_scroll: usize) -> bool {
         let UiMode::Palette {
-            query,
-            filter,
-            selected,
-            dest,
+            scroll,
+            follow_selection,
             ..
         } = &mut self.mode
         else {
             return false;
         };
-        let entries = palette::entries(query, *filter, dest.as_ref(), snap);
-        if entries.is_empty() {
+        let next = (*scroll as isize + delta).clamp(0, max_scroll as isize) as usize;
+        if next == *scroll {
             return false;
         }
-        let cur = palette::selected_index(&entries, selected.as_deref()) as isize;
-        let next = (cur + delta).clamp(0, entries.len() as isize - 1) as usize;
-        if next as isize == cur {
+        *scroll = next;
+        *follow_selection = false;
+        true
+    }
+
+    /// Jump the palette viewport to `top` without moving the selection (scrollbar click/drag).
+    pub fn set_palette_scroll(&mut self, top: usize, max_scroll: usize) -> bool {
+        let UiMode::Palette {
+            scroll,
+            follow_selection,
+            ..
+        } = &mut self.mode
+        else {
+            return false;
+        };
+        let next = top.min(max_scroll);
+        if next == *scroll {
             return false;
         }
-        *selected = Some(entries[next].key());
+        *scroll = next;
+        *follow_selection = false;
         true
     }
 
@@ -536,8 +553,14 @@ impl InputRouter {
 
     /// Adopt the scroll offset the renderer last used, so selection changes scroll minimally.
     pub fn sync_overlay_scroll(&mut self, top: usize) {
-        if let UiMode::Palette { scroll, .. } | UiMode::ContextMenu { scroll, .. } = &mut self.mode {
-            *scroll = top;
+        match &mut self.mode {
+            UiMode::Palette {
+                scroll,
+                follow_selection: true,
+                ..
+            }
+            | UiMode::ContextMenu { scroll, .. } => *scroll = top,
+            _ => {}
         }
     }
 
@@ -596,6 +619,7 @@ impl InputRouter {
             filter: GotoFilter::All,
             selected: None,
             scroll: 0,
+            follow_selection: true,
             dest,
         };
         InputAction::HydrateAllForGoto
@@ -1497,8 +1521,9 @@ impl InputRouter {
             query,
             filter,
             selected,
+            scroll,
+            follow_selection,
             dest,
-            ..
         } = &mut self.mode
         else {
             return InputAction::None;
@@ -1508,6 +1533,7 @@ impl InputRouter {
         let entries = palette::entries(query, *filter, dest.as_ref(), snap);
         let cur = palette::selected_index(&entries, selected.as_deref());
         let mut select = |idx: usize| {
+            *follow_selection = true;
             if let Some(e) = entries.get(idx) {
                 *selected = Some(e.key());
             }
@@ -1536,18 +1562,26 @@ impl InputRouter {
             KeyCode::Tab if dest.is_none() && !query.starts_with('>') => {
                 *filter = filter.next();
                 *selected = None;
+                *scroll = 0;
+                *follow_selection = true;
             }
             KeyCode::Backspace => {
                 query.pop();
                 *selected = None;
+                *scroll = 0;
+                *follow_selection = true;
             }
             KeyCode::Char('u') if ctrl => {
                 query.clear();
                 *selected = None;
+                *scroll = 0;
+                *follow_selection = true;
             }
             KeyCode::Char(c) if !ctrl && !alt => {
                 query.push(c);
                 *selected = None;
+                *scroll = 0;
+                *follow_selection = true;
             }
             _ => return InputAction::None,
         }

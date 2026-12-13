@@ -10,9 +10,12 @@ use crate::{
         terminal::CursorShape,
     },
     ui::{
-        layout::{ComputedLayout, ContextMenuRowSlot, DialogId, PaletteRowSlot},
+        layout::{
+            ComputedLayout, ContextMenuRowSlot, DialogId, PaletteRowSlot, PaletteScrollbarSlot,
+            list_scrollbar_thumb,
+        },
         sidebar::state_badge,
-        terminal::{OuterCursor, sanitize_label},
+        terminal::{OuterCursor, draw_scrollbar_track, sanitize_label},
     },
 };
 use ratatui::{
@@ -29,6 +32,7 @@ pub fn draw_overlay(
     total: Rect,
     mode: &UiMode,
     snap: &HostSnapshot,
+    hovered_scrollbar: Option<Rect>,
     layout: &mut ComputedLayout,
 ) -> Option<OuterCursor> {
     let cursor = match mode {
@@ -37,15 +41,17 @@ pub fn draw_overlay(
             filter,
             selected,
             scroll,
+            follow_selection,
             dest,
         } => draw_palette_overlay(
             f,
             total,
             query,
             *filter,
-            (selected.as_deref(), *scroll),
+            (selected.as_deref(), *scroll, *follow_selection),
             dest.as_ref(),
             snap,
+            hovered_scrollbar,
             layout,
         ),
         UiMode::ContextMenu {
@@ -201,9 +207,10 @@ fn draw_palette_overlay(
     total: Rect,
     query: &str,
     filter: GotoFilter,
-    (selected, scroll): (Option<&str>, usize),
+    (selected, scroll, follow_selection): (Option<&str>, usize, bool),
     dest: Option<&Dest>,
     snap: &HostSnapshot,
+    hovered_scrollbar: Option<Rect>,
     layout: &mut ComputedLayout,
 ) -> Option<OuterCursor> {
     let w = (total.width * 4 / 5).clamp(52, 92);
@@ -271,8 +278,16 @@ fn draw_palette_overlay(
         let empty = if goto_view { "No matching panes." } else { "No matches." };
         buf.set_string(inner.x + 1, list_y, empty, Style::default().fg(Color::DarkGray));
     } else if list_h > 0 {
-        let scroll_top = keep_visible(scroll, selected_row, list_h, rows.len());
+        let max_scroll = rows.len().saturating_sub(list_h);
+        let scroll_top = if follow_selection {
+            keep_visible(scroll, selected_row, list_h, rows.len())
+        } else {
+            scroll.min(max_scroll)
+        };
         layout.overlay_scroll = scroll_top;
+        let has_scrollbar = max_scroll > 0 && inner.width > 12;
+        let list_w = if has_scrollbar { inner.width - 1 } else { inner.width };
+        let list_iw = usize::from(list_w);
         let mut header_iter = header_labels.iter().skip(
             rows[..scroll_top].iter().filter(|r| r.is_none()).count(),
         );
@@ -283,14 +298,14 @@ fn draw_palette_overlay(
                 buf.set_string(
                     inner.x,
                     y,
-                    format!("▾ {}", sanitize_label(label, iw.saturating_sub(2))),
+                    format!("▾ {}", sanitize_label(label, list_iw.saturating_sub(2))),
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 );
                 continue;
             };
             let entry = &entries[idx];
             let is_sel = idx == sel;
-            let row_rect = Rect::new(inner.x, y, inner.width, 1);
+            let row_rect = Rect::new(inner.x, y, list_w, 1);
             layout.palette_rows.push(PaletteRowSlot {
                 key: entry.key(),
                 rect: row_rect,
@@ -317,26 +332,26 @@ fn draw_palette_overlay(
                         Some(c) => format!("{category}  {c} "),
                         None => format!("{category} "),
                     };
-                    let right = sanitize_label(&right, iw / 2);
+                    let right = sanitize_label(&right, list_iw / 2);
                     let rw = right.chars().count();
                     buf.set_string(
                         inner.x + 1,
                         y,
-                        sanitize_label(title, iw.saturating_sub(rw + 2)),
+                        sanitize_label(title, list_iw.saturating_sub(rw + 2)),
                         row_style,
                     );
-                    buf.set_string(inner.x + inner.width - rw as u16, y, right, dim);
+                    buf.set_string(inner.x + list_w - rw as u16, y, right, dim);
                 }
                 PaletteEntry::Session { label, .. } => {
                     buf.set_string(
                         inner.x + 2,
                         y,
-                        sanitize_label(&format!("▸ session {label} (no panes)"), iw.saturating_sub(2)),
+                        sanitize_label(&format!("▸ session {label} (no panes)"), list_iw.saturating_sub(2)),
                         row_style,
                     );
                 }
                 PaletteEntry::Destination { label, .. } => {
-                    buf.set_string(inner.x + 1, y, sanitize_label(label, iw.saturating_sub(1)), row_style);
+                    buf.set_string(inner.x + 1, y, sanitize_label(label, list_iw.saturating_sub(1)), row_style);
                 }
                 PaletteEntry::Goto(entry) => {
                     let (glyph, glyph_color) = state_badge(entry.state, entry.unseen_bell);
@@ -376,11 +391,21 @@ fn draw_palette_overlay(
                     buf.set_string(
                         inner.x + 4,
                         y,
-                        sanitize_label(&line_text, iw.saturating_sub(4)),
+                        sanitize_label(&line_text, list_iw.saturating_sub(4)),
                         row_style,
                     );
                 }
             }
+        }
+        if has_scrollbar {
+            let track = Rect::new(inner.x + list_w, list_y, 1, list_h as u16);
+            let thumb = list_scrollbar_thumb(rows.len(), scroll_top, list_h, track);
+            draw_scrollbar_track(buf, track, thumb, hovered_scrollbar == Some(track), true);
+            layout.palette_scrollbar = Some(PaletteScrollbarSlot {
+                track,
+                total_rows: rows.len(),
+                visible_rows: list_h,
+            });
         }
     }
 
@@ -841,7 +866,7 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
         let mut layout = ComputedLayout::default();
         term.draw(|f| {
-            draw_overlay(f, f.area(), router.mode(), &snap, &mut layout);
+            draw_overlay(f, f.area(), router.mode(), &snap, None, &mut layout);
         }).unwrap();
         let (id, accept, cancel) = layout.dialog_buttons.clone().unwrap();
         let mut mouse = MouseController::default();
@@ -866,7 +891,7 @@ mod tests {
         router.open_new_session(None);
         layout = ComputedLayout::default();
         term.draw(|f| {
-            draw_overlay(f, f.area(), router.mode(), &snap, &mut layout);
+            draw_overlay(f, f.area(), router.mode(), &snap, None, &mut layout);
         }).unwrap();
         let accept = layout.dialog_buttons.as_ref().unwrap().1;
         let result = mouse.handle_mouse(click(accept), &layout, &snap, &mut router);
@@ -879,7 +904,7 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         let mut layout = ComputedLayout::default();
         term.draw(|f| {
-            draw_overlay(f, f.area(), mode, &snap, &mut layout);
+            draw_overlay(f, f.area(), mode, &snap, None, &mut layout);
         })
         .unwrap();
         let buf = term.backend().buffer();
@@ -893,6 +918,7 @@ mod tests {
             filter: GotoFilter::All,
             selected: None,
             scroll: 0,
+            follow_selection: true,
             dest,
         };
         let commands = render(&palette(">", None), 100, 30);
@@ -917,6 +943,81 @@ mod tests {
         assert_eq!(keep_visible(6, 5, 10, 30), 5);
         assert_eq!(keep_visible(25, 29, 10, 30), 20, "never past the end");
         assert_eq!(keep_visible(0, 0, 0, 0), 0);
+    }
+
+    #[test]
+    fn palette_scrollbar_and_wheel_scroll_content_not_selection() {
+        use crate::input::{keys::InputRouter, mouse::{MouseController, MouseOutcome}};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+
+        let mut snap = HostSnapshot::initial("unix:///tmp/rex.sock".into());
+        snap.status = crate::rex::host::ConnectionStatus::Connected;
+        let mut router = InputRouter::new("always".into(), false);
+        router.run_command(Command::PaletteCommands, &crate::commands::Target::Focused, &snap);
+        let mut mouse = MouseController::default();
+        let draw = |router: &InputRouter, hovered: Option<Rect>| -> (ComputedLayout, String) {
+            let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
+            let mut layout = ComputedLayout::default();
+            term.draw(|f| {
+                draw_overlay(f, f.area(), router.mode(), &snap, hovered, &mut layout);
+            })
+            .unwrap();
+            let text = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            (layout, text)
+        };
+
+        let (layout, text) = draw(&router, None);
+        let sb = layout.palette_scrollbar.clone().expect("command list overflows height 14");
+        assert!(sb.total_rows > sb.visible_rows);
+        assert!(text.contains('▐') || text.contains('▕'), "scrollbar glyphs drawn");
+        let first_key = layout.palette_rows[0].key.clone();
+
+        // Wheel down scrolls the viewport without changing selection.
+        let wheel_down = MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: layout.palette_rows[0].rect.x + 2,
+            row: layout.palette_rows[0].rect.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(matches!(
+            mouse.handle_mouse(wheel_down, &layout, &snap, &mut router),
+            MouseOutcome::Actions(_)
+        ));
+        let (layout2, _) = draw(&router, None);
+        assert_eq!(layout2.overlay_scroll, 3, "viewport scrolled down 3 rows");
+        assert_ne!(layout2.palette_rows[0].key, first_key, "visible content advanced");
+        let UiMode::Palette { selected, follow_selection, .. } = router.mode() else {
+            panic!("palette still open");
+        };
+        assert_eq!(selected.as_deref(), None, "selection stayed on first item");
+        assert!(!follow_selection);
+
+        // Hovering and clicking the bottom of the scrollbar jumps to the end without closing or
+        // moving selection.
+        let move_sb = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: sb.track.x,
+            row: sb.track.y + sb.track.height - 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        mouse.handle_mouse(move_sb, &layout2, &snap, &mut router);
+        assert_eq!(mouse.take_pointer().unwrap().hovered_scrollbar, Some(sb.track));
+
+        let click_bottom = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sb.track.x,
+            row: sb.track.y + sb.track.height - 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        mouse.handle_mouse(click_bottom, &layout2, &snap, &mut router);
+        let (layout3, _) = draw(&router, Some(sb.track));
+        assert_eq!(layout3.overlay_scroll, sb.total_rows - sb.visible_rows);
+        assert!(matches!(router.mode(), UiMode::Palette { selected: None, .. }));
+
+        // Keyboard Down re-enables follow_selection and brings selection back into view.
+        router.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), false, &snap);
+        let (layout4, _) = draw(&router, None);
+        assert!(layout4.overlay_scroll <= 1, "scrolled back to follow keyboard selection: {}", layout4.overlay_scroll);
     }
 
     #[test]
