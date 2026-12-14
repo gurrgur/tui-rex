@@ -42,6 +42,8 @@ pub struct UiConfig {
     pub pane_scrollbars: bool,
     /// Pane-header button glyphs: `nerd` (Nerd Font), `unicode`, or `ascii`.
     pub icons: String,
+    /// Outer terminal image output protocol: `auto`, `kitty`, `sixel`, or `none`.
+    pub image_protocol: String,
     pub tab_numbers: bool,
     pub close_confirm: String,
     pub done_badge_ttl_secs: u64,
@@ -60,6 +62,7 @@ impl Default for UiConfig {
             sidebar_auto_collapse_cols: 90,
             pane_headers: "always".to_owned(),
             icons: "nerd".to_owned(),
+            image_protocol: "auto".to_owned(),
             pane_scrollbars: true,
             tab_numbers: true,
             close_confirm: "if_running".to_owned(),
@@ -121,6 +124,15 @@ impl Config {
         if !matches!(self.ui.icons.as_str(), "nerd" | "unicode" | "ascii") {
             bail!("invalid ui.icons `{}` (expected nerd|unicode|ascii)", self.ui.icons);
         }
+        if !matches!(
+            self.ui.image_protocol.as_str(),
+            "auto" | "kitty" | "sixel" | "none"
+        ) {
+            bail!(
+                "invalid ui.image_protocol `{}` (expected auto|kitty|sixel|none)",
+                self.ui.image_protocol
+            );
+        }
         if !matches!(self.ui.pane_headers.as_str(), "auto" | "always" | "hidden") {
             bail!(
                 "invalid ui.pane_headers `{}` (expected auto|always|hidden)",
@@ -173,5 +185,14 @@ mod tests {
         let text = toml::to_string_pretty(&cfg).unwrap();
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(cfg, parsed);
+
+        for valid in ["auto", "kitty", "sixel", "none"] {
+            let mut c = Config::default();
+            c.ui.image_protocol = valid.to_owned();
+            c.validate().unwrap();
+        }
+        let mut bad = Config::default();
+        bad.ui.image_protocol = "iterm2".to_owned();
+        assert!(bad.validate().is_err());
     }
 }

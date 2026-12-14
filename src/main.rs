@@ -132,6 +132,10 @@ fn main() -> Result<()> {
         persisted.last_host_id.clone(),
     );
 
+    let image_protocol =
+        tui_rex::ui::kitty_gfx::ImageProtocol::resolve(&cfg.ui.image_protocol, guard.graphics_caps());
+    guard.set_kitty_graphics_active(image_protocol == tui_rex::ui::kitty_gfx::ImageProtocol::Kitty);
+
     let (vp_tx, vp_rx) = mpsc::unbounded_channel::<ViewportUpdate>();
     let mut render = RenderThread::spawn(
         manager.latest(),
@@ -139,7 +143,7 @@ fn main() -> Result<()> {
         cfg.ui.tab_numbers,
         cfg.ui.forward_notifications,
         truecolor,
-        guard.kitty_graphics(),
+        image_protocol,
         IconSet::parse(&cfg.ui.icons),
         move |rects| {
             let _ = vp_tx.send((rects, query_cell_px()));

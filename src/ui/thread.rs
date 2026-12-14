@@ -3,7 +3,7 @@ use crate::{
     rex::{host::HostSnapshot, terminal::CursorShape},
     ui::{
         icons::IconSet,
-        kitty_gfx::{KittyGraphicsRenderer, probe_kitty_graphics},
+        kitty_gfx::{GraphicsCaps, ImageProtocol, KittyGraphicsRenderer, probe_graphics_caps},
         layout::{ChromeLayoutConfig, ComputedLayout, PointerUi},
         terminal::{
             OuterCursor, RESTORE_NOTICE_DELAY, UiRenderConfig, draw_workspace, sanitize_label,
@@ -130,7 +130,8 @@ pub fn restore_outer_terminal() {
 pub struct TerminalGuard {
     kitty_supported: bool,
     kitty_enhanced: bool,
-    kitty_graphics: bool,
+    graphics_caps: GraphicsCaps,
+    kitty_cleanup: bool,
     mouse_capture: bool,
 }
 
@@ -142,20 +143,20 @@ impl TerminalGuard {
             prev(info);
         }));
 
-        let (kitty_supported, kitty_graphics) = {
+        let (kitty_supported, graphics_caps) = {
             enable_raw_mode()?;
             let kb = supports_keyboard_enhancement().unwrap_or(false);
-            let gfx = probe_kitty_graphics();
+            let caps = probe_graphics_caps();
             let _ = disable_raw_mode();
-            (kb, gfx)
+            (kb, caps)
         };
 
         let kitty_enhanced = enter_outer_modes(kitty_supported, mouse_capture)?;
-        KITTY_GRAPHICS_ACTIVE.store(kitty_graphics, Ordering::SeqCst);
         Ok(Self {
             kitty_supported,
             kitty_enhanced,
-            kitty_graphics,
+            graphics_caps,
+            kitty_cleanup: false,
             mouse_capture,
         })
     }
@@ -164,8 +165,14 @@ impl TerminalGuard {
         self.kitty_enhanced
     }
 
-    pub fn kitty_graphics(&self) -> bool {
-        self.kitty_graphics
+    pub fn graphics_caps(&self) -> GraphicsCaps {
+        self.graphics_caps
+    }
+
+    /// Enable Kitty graphics cleanup on `SIGTSTP`/panic/exit when Kitty protocol is active.
+    pub fn set_kitty_graphics_active(&mut self, active: bool) {
+        self.kitty_cleanup = active;
+        KITTY_GRAPHICS_ACTIVE.store(active, Ordering::SeqCst);
     }
 
     /// Re-enter outer terminal modes after `SIGCONT`. No-op if already active.
@@ -174,7 +181,7 @@ impl TerminalGuard {
             return Ok(());
         }
         self.kitty_enhanced = enter_outer_modes(self.kitty_supported, self.mouse_capture)?;
-        KITTY_GRAPHICS_ACTIVE.store(self.kitty_graphics, Ordering::SeqCst);
+        KITTY_GRAPHICS_ACTIVE.store(self.kitty_cleanup, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -349,7 +356,7 @@ impl RenderThread {
         tab_numbers: bool,
         forward_notifications: bool,
         truecolor: bool,
-        kitty_graphics: bool,
+        image_protocol: ImageProtocol,
         icons: IconSet,
         on_pane_viewports: impl Fn(HashMap<String, (u16, u16)>) + Send + 'static,
     ) -> Result<Self> {
@@ -367,7 +374,7 @@ impl RenderThread {
                 let mut last_pane_rects: HashMap<String, (u16, u16)> = HashMap::new();
                 let mut last_notified_seq: u64 = 0;
                 let mut last_clipboard_seq: u64 = 0;
-                let mut kitty_gfx = KittyGraphicsRenderer::new(kitty_graphics);
+                let mut kitty_gfx = KittyGraphicsRenderer::new(image_protocol);
                 let mut next_wakeup: Option<Instant> = None;
                 let (lock, cv) = &*worker_box.inner;
 
@@ -457,6 +464,7 @@ impl RenderThread {
                                     terminal.backend_mut(),
                                     &snap,
                                     lay,
+                                    query_cell_px(),
                                     mode.is_overlay(),
                                     force_clear,
                                 );

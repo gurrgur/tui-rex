@@ -16,27 +16,62 @@ use std::{
 
 const MAX_CACHED_IMAGES: usize = 64;
 const CHUNK_BYTES: usize = 4096;
+const MAX_SIXEL_DIM: u32 = 1920;
 
-/// Probe whether the outer terminal supports the Kitty graphics protocol using the standard
-/// 1×1 query (`a=q`) followed by DA1 (`\x1b[c`). Must be called while the outer terminal is in
-/// raw mode and before any reader thread starts consuming stdin.
+/// Outer terminal graphics capabilities detected in a single startup probe.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GraphicsCaps {
+    pub kitty: bool,
+    pub sixel: bool,
+}
+
+/// Active image output protocol for the outer terminal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageProtocol {
+    #[default]
+    None,
+    Kitty,
+    Sixel,
+}
+
+impl ImageProtocol {
+    pub fn resolve(setting: &str, caps: GraphicsCaps) -> Self {
+        match setting {
+            "kitty" => Self::Kitty,
+            "sixel" => Self::Sixel,
+            "none" => Self::None,
+            _ => {
+                if caps.kitty {
+                    Self::Kitty
+                } else if caps.sixel {
+                    Self::Sixel
+                } else {
+                    Self::None
+                }
+            }
+        }
+    }
+}
+
+/// Probe whether the outer terminal supports Kitty graphics (`a=q`) and/or Sixel (DA1 attr `4`)
+/// in a single round-trip. Must be called in raw mode before any stdin reader starts.
 #[cfg(unix)]
-pub fn probe_kitty_graphics() -> bool {
+pub fn probe_graphics_caps() -> GraphicsCaps {
     let mut out = io::stdout();
-    // Query with an arbitrary ID (31337) and follow with DA1 so unsupported terminals still reply
-    // promptly instead of waiting for the full timeout.
+    // Query Kitty graphics with an arbitrary ID (31337) and follow with DA1 so we learn both
+    // Kitty and Sixel (`;4`) support in one round-trip and never hang on unsupported terminals.
     if out
         .write_all(b"\x1b_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c")
         .is_err()
         || out.flush().is_err()
     {
-        return false;
+        return GraphicsCaps::default();
     }
 
     let deadline = Instant::now() + Duration::from_millis(150);
     let mut buf = Vec::with_capacity(128);
     let mut tmp = [0u8; 64];
-    let mut saw_kitty_ok = false;
+    let mut caps = GraphicsCaps::default();
     loop {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
@@ -69,23 +104,28 @@ pub fn probe_kitty_graphics() -> bool {
             break;
         }
         buf.extend_from_slice(&tmp[..n as usize]);
-        if !saw_kitty_ok && buf.windows(14).any(|w| w == b"\x1b_Gi=31337;OK\x1b") {
-            saw_kitty_ok = true;
+        if !caps.kitty && buf.windows(14).any(|w| w == b"\x1b_Gi=31337;OK\x1b") {
+            caps.kitty = true;
         }
         // Wait for the trailing DA1 response (`\x1b[?...c`) so it never leaks into the first key
-        // read (especially over high-latency SSH links).
+        // read (especially over high-latency SSH links) and inspect it for Sixel (`4`).
         if let Some(da_pos) = buf.windows(3).position(|w| w == b"\x1b[?")
-            && buf[da_pos + 3..].contains(&b'c')
+            && let Some(rel_c) = buf[da_pos + 3..].iter().position(|&b| b == b'c')
         {
+            caps.sixel = da1_reports_sixel(&buf[da_pos + 3..da_pos + 3 + rel_c]);
             break;
         }
     }
-    saw_kitty_ok
+    caps
+}
+
+fn da1_reports_sixel(params: &[u8]) -> bool {
+    params.split(|&b| b == b';').any(|p| p == b"4")
 }
 
 #[cfg(not(unix))]
-pub fn probe_kitty_graphics() -> bool {
-    false
+pub fn probe_graphics_caps() -> GraphicsCaps {
+    GraphicsCaps::default()
 }
 
 type ImageKey = (String, u64, u32, u64);
@@ -104,41 +144,50 @@ struct OuterPlacement {
     z: i32,
 }
 
-/// Manages Kitty graphics uploads and placements on the outer terminal.
+type SixelCacheKey = (ImageKey, u32, u32, u32, u32, u32, u32);
+
+/// Manages Kitty or Sixel graphics output on the outer terminal.
 pub struct KittyGraphicsRenderer {
-    enabled: bool,
+    protocol: ImageProtocol,
     next_id: u32,
     uploaded: HashMap<ImageKey, u32>,
     lru: VecDeque<ImageKey>,
+    sixel_cache: HashMap<SixelCacheKey, String>,
+    sixel_lru: VecDeque<SixelCacheKey>,
     last_placements: Vec<OuterPlacement>,
 }
 
 impl KittyGraphicsRenderer {
-    pub fn new(enabled: bool) -> Self {
+    pub fn new(protocol: ImageProtocol) -> Self {
         Self {
-            enabled,
+            protocol,
             next_id: 1,
             uploaded: HashMap::new(),
             lru: VecDeque::new(),
+            sixel_cache: HashMap::new(),
+            sixel_lru: VecDeque::new(),
             last_placements: Vec::new(),
         }
     }
 
-    /// Synchronize outer terminal Kitty graphics with the current rendered frame.
+    /// Synchronize outer terminal graphics (Kitty or Sixel) with the current rendered frame.
     /// Must be called inside `BSU`/`ESU` after `terminal.draw(...)`.
     pub fn sync<W: Write>(
         &mut self,
         out: &mut W,
         snap: &HostSnapshot,
         layout: &ComputedLayout,
+        cell_px: Option<(u16, u16)>,
         overlay_active: bool,
         force_clear: bool,
     ) -> io::Result<()> {
-        if !self.enabled {
+        if self.protocol == ImageProtocol::None {
             return Ok(());
         }
         if force_clear {
-            out.write_all(b"\x1b_Ga=d,d=A,q=2\x1b\\")?;
+            if self.protocol == ImageProtocol::Kitty {
+                out.write_all(b"\x1b_Ga=d,d=A,q=2\x1b\\")?;
+            }
             self.uploaded.clear();
             self.lru.clear();
             self.last_placements.clear();
@@ -182,45 +231,106 @@ impl KittyGraphicsRenderer {
         }
 
         let desired_meta: Vec<OuterPlacement> = desired.iter().map(|(p, _)| p.clone()).collect();
-        if desired_meta == self.last_placements {
-            return Ok(());
-        }
-
-        // Clear previous placements (lowercase `a` keeps cached image data in the outer terminal).
-        if !self.last_placements.is_empty() {
-            out.write_all(b"\x1b_Ga=d,d=a,q=2\x1b\\")?;
-        }
-
-        if !desired.is_empty() {
-            let protected: HashSet<ImageKey> =
-                desired.iter().map(|(pl, _)| pl.key.clone()).collect();
-            // Save/restore outer cursor around CUP + `a=p` so `terminal.show_cursor()` stays on
-            // the pane's actual cursor instead of the last image's top-left cell.
-            out.write_all(b"\x1b7")?;
-            for (idx, (pl, img)) in desired.iter().enumerate() {
-                let outer_id = self.ensure_uploaded(out, &pl.key, img, &protected)?;
-                let pid = (idx + 1) as u32;
-                write!(
-                    out,
-                    "\x1b[{};{}H\x1b_Ga=p,i={outer_id},p={pid},c={},r={},x={},y={},w={},h={},z={},C=1,q=2\x1b\\",
-                    pl.outer_row, pl.outer_col, pl.cols, pl.rows, pl.src_x, pl.src_y, pl.src_w, pl.src_h, pl.z,
-                )?;
+        match self.protocol {
+            ImageProtocol::None => Ok(()),
+            ImageProtocol::Kitty => {
+                if desired_meta == self.last_placements {
+                    return Ok(());
+                }
+                // Clear previous placements (lowercase `a` keeps cached image data in the outer terminal).
+                if !self.last_placements.is_empty() {
+                    out.write_all(b"\x1b_Ga=d,d=a,q=2\x1b\\")?;
+                }
+                if !desired.is_empty() {
+                    let protected: HashSet<ImageKey> =
+                        desired.iter().map(|(pl, _)| pl.key.clone()).collect();
+                    // Save/restore outer cursor around CUP + `a=p` so `terminal.show_cursor()`
+                    // stays on the pane's actual cursor instead of the last image's top-left cell.
+                    out.write_all(b"\x1b7")?;
+                    for (idx, (pl, img)) in desired.iter().enumerate() {
+                        let outer_id = self.ensure_uploaded(out, &pl.key, img, &protected)?;
+                        let pid = (idx + 1) as u32;
+                        write!(
+                            out,
+                            "\x1b[{};{}H\x1b_Ga=p,i={outer_id},p={pid},c={},r={},x={},y={},w={},h={},z={},C=1,q=2\x1b\\",
+                            pl.outer_row, pl.outer_col, pl.cols, pl.rows, pl.src_x, pl.src_y, pl.src_w, pl.src_h, pl.z,
+                        )?;
+                    }
+                    out.write_all(b"\x1b8")?;
+                }
+                self.last_placements = desired_meta;
+                Ok(())
             }
-            out.write_all(b"\x1b8")?;
+            ImageProtocol::Sixel => {
+                // Sixel draws into the cell grid; re-emitting cached Sixel strings on dirty frames
+                // keeps images intact after partial cell repaints while encoding stays cached.
+                if !desired.is_empty() {
+                    let (cw, ch) = cell_px
+                        .filter(|&(w, h)| w > 0 && h > 0)
+                        .map(|(w, h)| (u32::from(w), u32::from(h)))
+                        .unwrap_or((8, 16));
+                    out.write_all(b"\x1b7")?;
+                    for (pl, img) in &desired {
+                        let dst_w = pl.cols.saturating_mul(cw).clamp(1, MAX_SIXEL_DIM);
+                        let dst_h = pl.rows.saturating_mul(ch).clamp(1, MAX_SIXEL_DIM);
+                        let cache_key = (
+                            pl.key.clone(),
+                            dst_w,
+                            dst_h,
+                            pl.src_x,
+                            pl.src_y,
+                            pl.src_w,
+                            pl.src_h,
+                        );
+                        if let Some(sixel) = self.get_or_encode_sixel(cache_key, img, pl, dst_w, dst_h) {
+                            write!(out, "\x1b[{};{}H", pl.outer_row, pl.outer_col)?;
+                            out.write_all(sixel.as_bytes())?;
+                        }
+                    }
+                    out.write_all(b"\x1b8")?;
+                }
+                self.last_placements = desired_meta;
+                Ok(())
+            }
         }
-
-        self.last_placements = desired_meta;
-        Ok(())
     }
 
     pub fn clear_all<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
-        if self.enabled && (!self.uploaded.is_empty() || !self.last_placements.is_empty()) {
+        if self.protocol == ImageProtocol::Kitty
+            && (!self.uploaded.is_empty() || !self.last_placements.is_empty())
+        {
             out.write_all(b"\x1b_Ga=d,d=A,q=2\x1b\\")?;
             self.uploaded.clear();
             self.lru.clear();
             self.last_placements.clear();
         }
         Ok(())
+    }
+
+    fn get_or_encode_sixel(
+        &mut self,
+        key: SixelCacheKey,
+        img: &KittyImageData,
+        pl: &OuterPlacement,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Option<&str> {
+        if self.sixel_cache.contains_key(&key) {
+            if let Some(pos) = self.sixel_lru.iter().position(|k| k == &key) {
+                self.sixel_lru.remove(pos);
+                self.sixel_lru.push_back(key.clone());
+            }
+            return self.sixel_cache.get(&key).map(String::as_str);
+        }
+        let encoded = encode_sixel(img, pl.src_x, pl.src_y, pl.src_w, pl.src_h, dst_w, dst_h)?;
+        while self.sixel_cache.len() >= MAX_CACHED_IMAGES {
+            if let Some(old) = self.sixel_lru.pop_front() {
+                self.sixel_cache.remove(&old);
+            }
+        }
+        self.sixel_lru.push_back(key.clone());
+        self.sixel_cache.insert(key.clone(), encoded);
+        self.sixel_cache.get(&key).map(String::as_str)
     }
 
     fn ensure_uploaded<W: Write>(
@@ -350,9 +460,184 @@ fn write_kitty_upload<W: Write>(out: &mut W, id: u32, img: &KittyImageData) -> i
     Ok(())
 }
 
+/// Convert a cropped region of a decoded Kitty image (RGB/RGBA) into a Sixel DCS string scaled
+/// to `dst_w × dst_h` pixels using 2×2 Bayer dithering over a 6×6×6 RGB palette.
+pub fn encode_sixel(
+    img: &KittyImageData,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<String> {
+    let bpp: usize = match img.format {
+        24 => 3,
+        32 => 4,
+        _ => return None,
+    };
+    if img.width == 0 || img.height == 0 || src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    let expected = (img.width as usize)
+        .checked_mul(img.height as usize)?
+        .checked_mul(bpp)?;
+    if img.pixels.len() < expected {
+        return None;
+    }
+
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    // Quantize scaled pixels into 6x6x6 RGB cube (0..215), with 255 = transparent.
+    const BAYER2: [[i16; 2]; 2] = [[-12, 12], [20, -4]];
+    let mut indexed = vec![255u8; dw * dh];
+    let mut used = [false; 216];
+    let max_x = img.width - 1;
+    let max_y = img.height - 1;
+
+    for y in 0..dh {
+        let sy = (src_y + ((y as u64 * u64::from(src_h)) / dst_h as u64) as u32).min(max_y) as usize;
+        let row_base = sy * (img.width as usize) * bpp;
+        let bayer_row = BAYER2[y & 1];
+        for x in 0..dw {
+            let sx = (src_x + ((x as u64 * u64::from(src_w)) / dst_w as u64) as u32).min(max_x) as usize;
+            let off = row_base + sx * bpp;
+            if bpp == 4 && img.pixels[off + 3] < 128 {
+                continue;
+            }
+            let d = bayer_row[x & 1];
+            let r = ((i16::from(img.pixels[off]) + d).clamp(0, 255) as u16 * 5 + 127) / 255;
+            let g = ((i16::from(img.pixels[off + 1]) + d).clamp(0, 255) as u16 * 5 + 127) / 255;
+            let b = ((i16::from(img.pixels[off + 2]) + d).clamp(0, 255) as u16 * 5 + 127) / 255;
+            let idx = (r * 36 + g * 6 + b) as u8;
+            indexed[y * dw + x] = idx;
+            used[usize::from(idx)] = true;
+        }
+    }
+
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(dw * dh / 2 + 256);
+    // P2=1 keeps terminal background for unset bits; "1;1;w;h sets 1:1 pixel aspect + raster size.
+    let _ = write!(out, "\x1bP0;1;0q\"1;1;{dst_w};{dst_h}");
+    for (idx, &is_used) in used.iter().enumerate() {
+        if !is_used {
+            continue;
+        }
+        let r_pct = (idx / 36) * 20;
+        let g_pct = ((idx / 6) % 6) * 20;
+        let b_pct = (idx % 6) * 20;
+        let _ = write!(out, "#{idx};2;{r_pct};{g_pct};{b_pct}");
+    }
+
+    let mut band_colors = Vec::with_capacity(32);
+    let mut band_seen = [false; 216];
+    let mut row_bits = vec![0u8; dw];
+    let num_bands = dh.div_ceil(6);
+
+    for band in 0..num_bands {
+        let y0 = band * 6;
+        let y1 = (y0 + 6).min(dh);
+        band_colors.clear();
+        for y in y0..y1 {
+            let row = &indexed[y * dw..(y + 1) * dw];
+            for &c in row {
+                if c < 216 && !band_seen[usize::from(c)] {
+                    band_seen[usize::from(c)] = true;
+                    band_colors.push(c);
+                }
+            }
+        }
+        for (ci, &color) in band_colors.iter().enumerate() {
+            if ci > 0 {
+                out.push('$');
+            }
+            let _ = write!(out, "#{color}");
+            let mut last_nonzero = 0usize;
+            for x in 0..dw {
+                let mut mask = 0u8;
+                for dy in 0..(y1 - y0) {
+                    if indexed[(y0 + dy) * dw + x] == color {
+                        mask |= 1u8 << dy;
+                    }
+                }
+                row_bits[x] = mask;
+                if mask != 0 {
+                    last_nonzero = x + 1;
+                }
+            }
+            push_sixel_rle(&mut out, &row_bits[..last_nonzero]);
+            band_seen[usize::from(color)] = false;
+        }
+        if band + 1 < num_bands {
+            out.push('-');
+        }
+    }
+    out.push_str("\x1b\\");
+    Some(out)
+}
+
+fn push_sixel_rle(out: &mut String, bits: &[u8]) {
+    use std::fmt::Write as _;
+    let mut i = 0;
+    while i < bits.len() {
+        let v = bits[i];
+        let mut run = 1;
+        while i + run < bits.len() && bits[i + run] == v {
+            run += 1;
+        }
+        let ch = char::from(b'?' + v);
+        if run >= 4 {
+            let _ = write!(out, "!{run}{ch}");
+        } else {
+            for _ in 0..run {
+                out.push(ch);
+            }
+        }
+        i += run;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn da1_sixel_detection_and_protocol_resolution() {
+        assert!(da1_reports_sixel(b"62;1;2;4;22"));
+        assert!(!da1_reports_sixel(b"62;1;2;22"));
+        assert!(!da1_reports_sixel(b"62;14;24"));
+
+        let both = GraphicsCaps { kitty: true, sixel: true };
+        let sixel_only = GraphicsCaps { kitty: false, sixel: true };
+        let none = GraphicsCaps::default();
+        assert_eq!(ImageProtocol::resolve("auto", both), ImageProtocol::Kitty);
+        assert_eq!(ImageProtocol::resolve("auto", sixel_only), ImageProtocol::Sixel);
+        assert_eq!(ImageProtocol::resolve("auto", none), ImageProtocol::None);
+        assert_eq!(ImageProtocol::resolve("sixel", both), ImageProtocol::Sixel);
+        assert_eq!(ImageProtocol::resolve("kitty", none), ImageProtocol::Kitty);
+        assert_eq!(ImageProtocol::resolve("none", both), ImageProtocol::None);
+    }
+
+    #[test]
+    fn encode_sixel_produces_valid_rle_dcs_with_transparency() {
+        let mut pixels = vec![0u8; 8 * 6 * 4];
+        for p in pixels.chunks_exact_mut(4) {
+            p.copy_from_slice(&[255, 0, 0, 255]);
+        }
+        // Make last pixel transparent.
+        pixels[47 * 4 + 3] = 0;
+        let img = KittyImageData {
+            width: 8,
+            height: 6,
+            format: 32,
+            pixels,
+        };
+        let sixel = encode_sixel(&img, 0, 0, 8, 6, 8, 6).expect("sixel output");
+        assert!(sixel.starts_with("\x1bP0;1;0q\"1;1;8;6"), "{sixel}");
+        assert!(sixel.contains("#180;2;100;0;0"), "pure red register: {sixel}");
+        assert!(sixel.contains("!7~"), "7 full-height columns RLE: {sixel}");
+        assert!(sixel.ends_with("\x1b\\"), "{sixel}");
+    }
 
     #[test]
     fn clip_placement_crops_scrolled_top_proportionally() {

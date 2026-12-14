@@ -69,7 +69,7 @@ tui-rex --check                # validate configuration and keymap
 
 ## Configuration
 
-Configuration is read from `~/.config/tui-rex/config.toml` (or `$XDG_CONFIG_HOME/tui-rex/config.toml`). Run `tui-rex --print-config` to see all available options and defaults.
+Configuration is read from `~/.config/tui-rex/config.toml` (or `$XDG_CONFIG_HOME/tui-rex/config.toml`). Run `tui-rex --print-config` to see all available options and defaults, including `[ui] image_protocol` (`"auto"`, `"kitty"`, `"sixel"`, or `"none"`).
 
 Ephemeral UI state (last viewed endpoint/session/window) is stored at `~/.local/state/tui-rex/state.json`.
 
