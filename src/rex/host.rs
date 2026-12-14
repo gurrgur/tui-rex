@@ -1791,7 +1791,8 @@ async fn run_connected_session(
                     }
                     HostCommand::NewWindow => {
                         if let Some(sid) = state.active_session_id.clone() {
-                            let inherited_cwd = state.active_window_cwd(Instant::now());
+                            let inherited_cwd =
+                                resolve_active_window_cwd(&mut client, &mut state, &sid).await;
                             let mut layout = Layout::shell();
                             if let Some(ref cwd) = inherited_cwd {
                                 layout = layout.cwd(cwd);
@@ -1841,9 +1842,11 @@ async fn run_connected_session(
                             state.apply_view(&session_id, reply.value.view, reply.seq);
                         }
                         let inherited_cwd =
-                            (state.active_session_id.as_deref() == Some(session_id.as_str()))
-                                .then(|| state.active_window_cwd(Instant::now()))
-                                .flatten();
+                            if state.active_session_id.as_deref() == Some(session_id.as_str()) {
+                                resolve_active_window_cwd(&mut client, &mut state, &session_id).await
+                            } else {
+                                None
+                            };
                         let mut layout = Layout::shell();
                         if let Some(ref cwd) = inherited_cwd {
                             layout = layout.cwd(cwd);
@@ -3253,6 +3256,51 @@ async fn hydrate_one_block(
     all_ok
 }
 
+/// Query the live working directory of the active window's focused (or first visible) terminal
+/// pane so new tabs inherit the current directory even after in-shell `cd` commands.
+async fn resolve_active_window_cwd(
+    client: &mut ControlClient,
+    state: &mut HostState,
+    session_id: &str,
+) -> Option<String> {
+    let mut candidates = state.visible_terminal_block_ids();
+    if let Some(focused) = state.active_block_id.as_deref()
+        && let Some(pos) = candidates.iter().position(|b| b == focused)
+        && pos > 0
+    {
+        let bid = candidates.remove(pos);
+        candidates.insert(0, bid);
+    }
+    for bid in candidates {
+        if let Ok(reply) = call_with_seq_timed(client, TerminalProcess::new().on(session_id, &bid)).await
+            && let Ok(val) = serde_json::to_value(&reply.value)
+        {
+            let info = parse_process_body(&val);
+            let cwd = info.cwd.clone();
+            if state.seq_floors.accept_block_read(&bid, "process", reply.seq) {
+                state.activity.hydrate_process(&bid, info);
+            }
+            if let Some(cwd) = cwd.filter(|s| !s.trim().is_empty()) {
+                return Some(cwd);
+            }
+        }
+        if let Ok(reply) = call_with_seq_timed(client, TerminalPwd::new().on(session_id, &bid)).await {
+            let pwd = reply.value.pwd.clone();
+            if state.seq_floors.accept_block_read(&bid, "pwd", reply.seq) {
+                state.activity.hydrate_pwd(&bid, pwd.clone());
+            }
+            if let Some(cwd) = pwd
+                .as_deref()
+                .map(crate::rex::activity::normalize_pwd)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(cwd);
+            }
+        }
+    }
+    state.active_window_cwd(Instant::now())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_control_event(
     config: &HostConfig,
@@ -3335,6 +3383,7 @@ async fn handle_control_event(
                     }
                     BlockEvent::Process(_) => Some("process"),
                     BlockEvent::Title(_) => Some("title"),
+                    BlockEvent::Pwd(_) => Some("pwd"),
                     BlockEvent::Progress(_) | BlockEvent::Bell | BlockEvent::Notification { .. } => {
                         None
                     }

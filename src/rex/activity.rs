@@ -206,6 +206,7 @@ pub enum BlockEvent {
     },
     Process(ProcessInfo),
     Title(String),
+    Pwd(Option<String>),
     Progress(Option<TerminalProgress>),
     Notification {
         title: String,
@@ -239,6 +240,13 @@ pub fn parse_block_event(payload: &Value, now: Instant) -> Option<(String, Block
         "title_changed" => {
             let title = body["title"].as_str().unwrap_or_default().trim().to_owned();
             BlockEvent::Title(title)
+        }
+        "pwd_changed" => {
+            let pwd = body["pwd"]
+                .as_str()
+                .map(normalize_pwd)
+                .filter(|s| !s.is_empty());
+            BlockEvent::Pwd(pwd)
         }
         "progress_report" => {
             let pct = body["progress"]
@@ -551,6 +559,13 @@ impl ActivityStore {
             }
             BlockEvent::Title(title) => {
                 entry.title = (!title.is_empty()).then_some(title);
+            }
+            BlockEvent::Pwd(pwd) => {
+                if pwd.is_some() {
+                    // A live OSC 7 pwd update is fresher than any earlier hydrated proc_cwd.
+                    entry.proc_cwd = None;
+                }
+                entry.osc7_pwd = pwd;
             }
             BlockEvent::Progress(prog) => {
                 entry.progress = prog;
