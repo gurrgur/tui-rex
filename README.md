@@ -25,7 +25,7 @@ A Herdr-inspired terminal user interface client for the [Rex](https://www.superl
 ## Requirements
 
 - [Rex](https://www.superlogical.com/rex) server (`rex`)
-- Rust 1.96+ (for building from source)
+- Rust 1.96+ and Zig 0.17.x (for building from source; required by `ghostty-vt-sys`)
 
 ## Build & Install
 
