@@ -15,6 +15,8 @@ use std::{
 };
 
 const MAX_CACHED_IMAGES: usize = 64;
+const MAX_SIXEL_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PROBE_BYTES: usize = 4096;
 const CHUNK_BYTES: usize = 4096;
 const MAX_SIXEL_DIM: u32 = 1920;
 
@@ -107,20 +109,40 @@ pub fn probe_graphics_caps() -> GraphicsCaps {
         if !caps.kitty && buf.windows(14).any(|w| w == b"\x1b_Gi=31337;OK\x1b") {
             caps.kitty = true;
         }
-        // Wait for the trailing DA1 response (`\x1b[?...c`) so it never leaks into the first key
-        // read (especially over high-latency SSH links) and inspect it for Sixel (`4`).
-        if let Some(da_pos) = buf.windows(3).position(|w| w == b"\x1b[?")
-            && let Some(rel_c) = buf[da_pos + 3..].iter().position(|&b| b == b'c')
-        {
-            caps.sixel = da1_reports_sixel(&buf[da_pos + 3..da_pos + 3 + rel_c]);
+        // Wait for a complete DA1 response (`\x1b[?<digits/;>c`) so it never leaks into the first
+        // key read (especially over SSH) and inspect Ps2.. for Sixel (`4`).
+        if let Some(params) = find_da1_params(&buf) {
+            caps.sixel = da1_reports_sixel(params);
+            break;
+        }
+        if buf.len() >= MAX_PROBE_BYTES {
             break;
         }
     }
     caps
 }
 
+fn find_da1_params(buf: &[u8]) -> Option<&[u8]> {
+    let mut i = 0;
+    while i + 3 < buf.len() {
+        if &buf[i..i + 3] == b"\x1b[?" {
+            let start = i + 3;
+            let mut j = start;
+            while j < buf.len() && (buf[j].is_ascii_digit() || buf[j] == b';') {
+                j += 1;
+            }
+            if j > start && j < buf.len() && buf[j] == b'c' {
+                return Some(&buf[start..j]);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn da1_reports_sixel(params: &[u8]) -> bool {
-    params.split(|&b| b == b';').any(|p| p == b"4")
+    // Ps1 is the conformance class; Sixel (4) only appears in extension attributes Ps2..
+    params.split(|&b| b == b';').skip(1).any(|p| p == b"4")
 }
 
 #[cfg(not(unix))]
@@ -154,6 +176,7 @@ pub struct KittyGraphicsRenderer {
     lru: VecDeque<ImageKey>,
     sixel_cache: HashMap<SixelCacheKey, String>,
     sixel_lru: VecDeque<SixelCacheKey>,
+    sixel_cache_bytes: usize,
     last_placements: Vec<OuterPlacement>,
 }
 
@@ -166,7 +189,35 @@ impl KittyGraphicsRenderer {
             lru: VecDeque::new(),
             sixel_cache: HashMap::new(),
             sixel_lru: VecDeque::new(),
+            sixel_cache_bytes: 0,
             last_placements: Vec::new(),
+        }
+    }
+
+    /// Invalidate ratatui's previous-frame buffer cells that were painted over by Sixel graphics
+    /// on the last frame so ratatui's diff repaints the true underlying text/background/overlays
+    /// before new Sixel placements are emitted (eliminating ghost Sixel artifacts).
+    pub fn invalidate_sixel_cells(&self, prev_buf: &mut ratatui::buffer::Buffer) {
+        if self.protocol != ImageProtocol::Sixel || self.last_placements.is_empty() {
+            return;
+        }
+        let area = *prev_buf.area();
+        for pl in &self.last_placements {
+            let x0 = pl.outer_col.saturating_sub(1);
+            let y0 = pl.outer_row.saturating_sub(1);
+            let x1 = x0
+                .saturating_add(pl.cols.min(u32::from(u16::MAX)) as u16)
+                .min(area.x.saturating_add(area.width));
+            let y1 = y0
+                .saturating_add(pl.rows.min(u32::from(u16::MAX)) as u16)
+                .min(area.y.saturating_add(area.height));
+            for y in y0.max(area.y)..y1 {
+                for x in x0.max(area.x)..x1 {
+                    if let Some(cell) = prev_buf.cell_mut((x, y)) {
+                        cell.set_symbol("\u{0000}");
+                    }
+                }
+            }
         }
     }
 
@@ -262,17 +313,17 @@ impl KittyGraphicsRenderer {
                 Ok(())
             }
             ImageProtocol::Sixel => {
-                // Sixel draws into the cell grid; re-emitting cached Sixel strings on dirty frames
-                // keeps images intact after partial cell repaints while encoding stays cached.
+                // Sort by z-order and emit cached Sixel placements (ratatui already repainted any
+                // invalidated cells from the previous frame via `invalidate_sixel_cells`).
                 if !desired.is_empty() {
+                    desired.sort_by_key(|(pl, _)| pl.z);
                     let (cw, ch) = cell_px
                         .filter(|&(w, h)| w > 0 && h > 0)
                         .map(|(w, h)| (u32::from(w), u32::from(h)))
                         .unwrap_or((8, 16));
                     out.write_all(b"\x1b7")?;
                     for (pl, img) in &desired {
-                        let dst_w = pl.cols.saturating_mul(cw).clamp(1, MAX_SIXEL_DIM);
-                        let dst_h = pl.rows.saturating_mul(ch).clamp(1, MAX_SIXEL_DIM);
+                        let (dst_w, dst_h) = sixel_target_dims(pl.cols, pl.rows, cw, ch);
                         let cache_key = (
                             pl.key.clone(),
                             dst_w,
@@ -289,7 +340,7 @@ impl KittyGraphicsRenderer {
                     }
                     out.write_all(b"\x1b8")?;
                 }
-                self.last_placements = desired_meta;
+                self.last_placements = desired.into_iter().map(|(p, _)| p).collect();
                 Ok(())
             }
         }
@@ -323,11 +374,20 @@ impl KittyGraphicsRenderer {
             return self.sixel_cache.get(&key).map(String::as_str);
         }
         let encoded = encode_sixel(img, pl.src_x, pl.src_y, pl.src_w, pl.src_h, dst_w, dst_h)?;
-        while self.sixel_cache.len() >= MAX_CACHED_IMAGES {
-            if let Some(old) = self.sixel_lru.pop_front() {
-                self.sixel_cache.remove(&old);
+        let entry_bytes = encoded.len();
+        while self.sixel_cache.len() >= MAX_CACHED_IMAGES
+            || (self.sixel_cache_bytes + entry_bytes > MAX_SIXEL_CACHE_BYTES
+                && !self.sixel_cache.is_empty())
+        {
+            if let Some(old) = self.sixel_lru.pop_front()
+                && let Some(removed) = self.sixel_cache.remove(&old)
+            {
+                self.sixel_cache_bytes = self.sixel_cache_bytes.saturating_sub(removed.len());
+            } else {
+                break;
             }
         }
+        self.sixel_cache_bytes += entry_bytes;
         self.sixel_lru.push_back(key.clone());
         self.sixel_cache.insert(key.clone(), encoded);
         self.sixel_cache.get(&key).map(String::as_str)
@@ -460,6 +520,23 @@ fn write_kitty_upload<W: Write>(out: &mut W, id: u32, img: &KittyImageData) -> i
     Ok(())
 }
 
+/// Compute target Sixel pixel dimensions preserving aspect ratio within `MAX_SIXEL_DIM` and
+/// rounding height down to a 6-pixel band multiple so bottom-row placements never overflow and
+/// scroll the alternate screen.
+fn sixel_target_dims(cols: u32, rows: u32, cw: u32, ch: u32) -> (u32, u32) {
+    let mut w = cols.saturating_mul(cw).max(1);
+    let mut h = rows.saturating_mul(ch).max(1);
+    let max_dim = w.max(h);
+    if max_dim > MAX_SIXEL_DIM {
+        w = ((u64::from(w) * u64::from(MAX_SIXEL_DIM)) / u64::from(max_dim)).max(1) as u32;
+        h = ((u64::from(h) * u64::from(MAX_SIXEL_DIM)) / u64::from(max_dim)).max(1) as u32;
+    }
+    if h >= 6 {
+        h -= h % 6;
+    }
+    (w, h)
+}
+
 /// Convert a cropped region of a decoded Kitty image (RGB/RGBA) into a Sixel DCS string scaled
 /// to `dst_w × dst_h` pixels using 2×2 Bayer dithering over a 6×6×6 RGB palette.
 pub fn encode_sixel(
@@ -529,44 +606,52 @@ pub fn encode_sixel(
         let _ = write!(out, "#{idx};2;{r_pct};{g_pct};{b_pct}");
     }
 
-    let mut band_colors = Vec::with_capacity(32);
-    let mut band_seen = [false; 216];
-    let mut row_bits = vec![0u8; dw];
+    // Single O(dw * 6) pass per band builds bitmasks for all active colors at once.
+    let mut color_slot = [u8::MAX; 216];
+    let mut band_colors: Vec<u8> = Vec::with_capacity(32);
+    let mut band_masks: Vec<Vec<u8>> = Vec::with_capacity(32);
+    let mut band_last: Vec<usize> = Vec::with_capacity(32);
     let num_bands = dh.div_ceil(6);
 
     for band in 0..num_bands {
         let y0 = band * 6;
         let y1 = (y0 + 6).min(dh);
         band_colors.clear();
-        for y in y0..y1 {
-            let row = &indexed[y * dw..(y + 1) * dw];
-            for &c in row {
-                if c < 216 && !band_seen[usize::from(c)] {
-                    band_seen[usize::from(c)] = true;
+        for dy in 0..(y1 - y0) {
+            let bit = 1u8 << dy;
+            let row = &indexed[(y0 + dy) * dw..(y0 + dy + 1) * dw];
+            for (x, &c) in row.iter().enumerate() {
+                if c >= 216 {
+                    continue;
+                }
+                let mut slot = color_slot[usize::from(c)];
+                if slot == u8::MAX {
+                    slot = band_colors.len() as u8;
+                    color_slot[usize::from(c)] = slot;
                     band_colors.push(c);
+                    let si = usize::from(slot);
+                    if si == band_masks.len() {
+                        band_masks.push(vec![0u8; dw]);
+                        band_last.push(0);
+                    } else {
+                        band_masks[si].fill(0);
+                        band_last[si] = 0;
+                    }
+                }
+                let si = usize::from(slot);
+                band_masks[si][x] |= bit;
+                if x + 1 > band_last[si] {
+                    band_last[si] = x + 1;
                 }
             }
         }
-        for (ci, &color) in band_colors.iter().enumerate() {
-            if ci > 0 {
+        for (si, &color) in band_colors.iter().enumerate() {
+            if si > 0 {
                 out.push('$');
             }
             let _ = write!(out, "#{color}");
-            let mut last_nonzero = 0usize;
-            for x in 0..dw {
-                let mut mask = 0u8;
-                for dy in 0..(y1 - y0) {
-                    if indexed[(y0 + dy) * dw + x] == color {
-                        mask |= 1u8 << dy;
-                    }
-                }
-                row_bits[x] = mask;
-                if mask != 0 {
-                    last_nonzero = x + 1;
-                }
-            }
-            push_sixel_rle(&mut out, &row_bits[..last_nonzero]);
-            band_seen[usize::from(color)] = false;
+            push_sixel_rle(&mut out, &band_masks[si][..band_last[si]]);
+            color_slot[usize::from(color)] = u8::MAX;
         }
         if band + 1 < num_bands {
             out.push('-');
@@ -604,8 +689,18 @@ mod tests {
     #[test]
     fn da1_sixel_detection_and_protocol_resolution() {
         assert!(da1_reports_sixel(b"62;1;2;4;22"));
+        assert!(!da1_reports_sixel(b"4;1;2"), "Ps1 conformance class is not Sixel attr");
         assert!(!da1_reports_sixel(b"62;1;2;22"));
         assert!(!da1_reports_sixel(b"62;14;24"));
+
+        // Preceding private CSI + stray 'c' must not fool DA1 parser.
+        assert_eq!(find_da1_params(b"\x1b[?0uc"), None);
+        assert_eq!(
+            find_da1_params(b"\x1b[?0u\x1b_Gi=31337;OK\x1b\\\x1b[?62;4;22c"),
+            Some(&b"62;4;22"[..])
+        );
+        assert_eq!(sixel_target_dims(10, 1, 8, 16), (80, 12));
+        assert_eq!(sixel_target_dims(300, 100, 10, 10), (1920, 636));
 
         let both = GraphicsCaps { kitty: true, sixel: true };
         let sixel_only = GraphicsCaps { kitty: false, sixel: true };

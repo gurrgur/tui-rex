@@ -103,7 +103,7 @@ fn main() -> Result<()> {
         endpoint.clone()
     };
 
-    let mut guard = TerminalGuard::enter(cfg.ui.mouse_capture)?;
+    let mut guard = TerminalGuard::enter(cfg.ui.mouse_capture, cfg.ui.image_protocol == "auto")?;
     if !guard.kitty_enhanced() && keymap.retain_legacy_safe() > 0 {
         warnings.push(
             "ctrl+shift letter shortcuts off (no kitty keyboard protocol); alt+shift+p for commands"

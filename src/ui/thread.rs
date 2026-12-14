@@ -136,7 +136,7 @@ pub struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    pub fn enter(mouse_capture: bool) -> Result<Self> {
+    pub fn enter(mouse_capture: bool, probe_graphics: bool) -> Result<Self> {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             restore_outer_terminal();
@@ -146,7 +146,11 @@ impl TerminalGuard {
         let (kitty_supported, graphics_caps) = {
             enable_raw_mode()?;
             let kb = supports_keyboard_enhancement().unwrap_or(false);
-            let caps = probe_graphics_caps();
+            let caps = if probe_graphics {
+                probe_graphics_caps()
+            } else {
+                GraphicsCaps::default()
+            };
             let _ = disable_raw_mode();
             (kb, caps)
         };
@@ -453,6 +457,7 @@ impl RenderThread {
                             }
 
                             let _ = terminal.backend_mut().write_all(BSU);
+                            kitty_gfx.invalidate_sixel_cells(terminal.current_buffer_mut());
                             let mut cursor_out: Option<OuterCursor> = None;
                             let _ = terminal.draw(|f| {
                                 let (lay, cur) = draw_workspace(f, &snap, &mode, &render_cfg);
