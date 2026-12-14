@@ -3867,15 +3867,16 @@ async fn run_block_stream(
             }
         };
 
+        let mut bg_img_rx: Option<mpsc::UnboundedReceiver<(Vec<crate::rex::terminal::FramePlacement>, Option<(usize, usize)>)>> = None;
+        let mut bg_img_cancel: Option<Arc<std::sync::atomic::AtomicBool>> = None;
+
         loop {
-            let decoding = shared
-                .borrow()
-                .stream
-                .as_ref()
-                .is_some_and(TerminalStream::is_decoding_snapshot);
             tokio::select! {
                 biased;
                 _ = &mut cancel_rx => {
+                    if let Some(flag) = bg_img_cancel.take() {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let _ = close_socket_normal(&mut socket).await;
                     return;
                 }
@@ -3890,24 +3891,40 @@ async fn run_block_stream(
                                 .and_then(|s| s.feed(&bytes));
                             match res {
                                 Ok(()) => {
+                                    let job = guard
+                                        .stream
+                                        .as_mut()
+                                        .and_then(TerminalStream::take_background_image_job);
                                     if guard.stream.as_ref().is_some_and(TerminalStream::is_ready) {
                                         guard.dirty = true;
-                                        Ok(true)
+                                        Ok((true, job))
                                     } else {
-                                        Ok(false)
+                                        Ok((false, job))
                                     }
                                 }
                                 Err(err) => Err(err),
                             }
                         };
                         match feed_res {
-                            Ok(true) => {
-                                let _ = sig_tx.send(StreamSignal::BytesReady {
-                                    block_id: block_id.clone(),
-                                });
+                            Ok((ready, job)) => {
+                                if let Some(job) = job {
+                                    if let Some(flag) = bg_img_cancel.take() {
+                                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    let (rx, cancel) = spawn_background_image_decoder(job);
+                                    bg_img_rx = Some(rx);
+                                    bg_img_cancel = Some(cancel);
+                                }
+                                if ready {
+                                    let _ = sig_tx.send(StreamSignal::BytesReady {
+                                        block_id: block_id.clone(),
+                                    });
+                                }
                             }
-                            Ok(false) => {}
                             Err(err) => {
+                                if let Some(flag) = bg_img_cancel.take() {
+                                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
                                 let _ = close_socket_normal(&mut socket).await;
                                 let _ = sig_tx.send(StreamSignal::Error {
                                     block_id: block_id.clone(),
@@ -3918,6 +3935,9 @@ async fn run_block_stream(
                         }
                     }
                     Err(err) => {
+                        if let Some(flag) = bg_img_cancel.take() {
+                            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         if let Some(closed) = err.downcast_ref::<DataClosed>()
                             && closed.is_terminal_ref_error()
                         {
@@ -3931,51 +3951,38 @@ async fn run_block_stream(
                         break;
                     }
                 },
-                _ = tokio::time::sleep(Duration::from_millis(8)), if decoding => {
-                    let step_res = {
-                        let mut guard = shared.borrow_mut();
-                        let start = Instant::now();
-                        let mut progressed = false;
-                        let mut err = None;
-                        if let Some(stream) = guard.stream.as_mut() {
-                            while stream.is_decoding_snapshot() {
-                                match stream.step_snapshot_decode() {
-                                    Ok(true) => {
-                                        progressed = true;
-                                        if start.elapsed() >= Duration::from_millis(4) {
-                                            break;
-                                        }
-                                    }
-                                    Ok(false) => break,
-                                    Err(e) => {
-                                        err = Some(e);
-                                        break;
-                                    }
+                update = async { bg_img_rx.as_mut().unwrap().recv().await }, if bg_img_rx.is_some() => {
+                    match update {
+                        Some((placements, loading)) => {
+                            let done = loading.is_none();
+                            {
+                                let mut guard = shared.borrow_mut();
+                                if let Some(stream) = guard.stream.as_mut() {
+                                    stream.set_background_images(placements, loading);
+                                    guard.dirty = true;
                                 }
                             }
-                        }
-                        if progressed {
-                            guard.dirty = true;
-                        }
-                        match err {
-                            Some(e) => Err(e),
-                            None => Ok(progressed),
-                        }
-                    };
-                    match step_res {
-                        Ok(true) => {
+                            if done {
+                                bg_img_rx = None;
+                                bg_img_cancel = None;
+                            }
                             let _ = sig_tx.send(StreamSignal::BytesReady {
                                 block_id: block_id.clone(),
                             });
                         }
-                        Ok(false) => {}
-                        Err(err) => {
-                            let _ = close_socket_normal(&mut socket).await;
-                            let _ = sig_tx.send(StreamSignal::Error {
-                                block_id: block_id.clone(),
-                                message: format!("terminal decode error: {err:#}"),
-                            });
-                            return;
+                        None => {
+                            bg_img_rx = None;
+                            bg_img_cancel = None;
+                            let mut guard = shared.borrow_mut();
+                            if let Some(stream) = guard.stream.as_mut()
+                                && stream.image_loading_progress().is_some()
+                            {
+                                stream.set_background_images(Vec::new(), None);
+                                guard.dirty = true;
+                                let _ = sig_tx.send(StreamSignal::BytesReady {
+                                    block_id: block_id.clone(),
+                                });
+                            }
                         }
                     }
                 }
@@ -3986,6 +3993,98 @@ async fn run_block_stream(
             _ = tokio::time::sleep(Duration::from_millis(200)) => {}
         }
     }
+}
+
+/// Decode heavy Kitty image records from a snapshot on a dedicated OS thread so the host
+/// `LocalSet` never blocks keyboard/mouse input or live VT updates.
+fn spawn_background_image_decoder(
+    job: crate::rex::wire::BackgroundImageJob,
+) -> (
+    mpsc::UnboundedReceiver<(Vec<crate::rex::terminal::FramePlacement>, Option<(usize, usize)>)>,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+
+    let _ = std::thread::Builder::new()
+        .name("tui-rex-img".to_owned())
+        .spawn(move || {
+            use std::sync::atomic::Ordering;
+            if install_thread_local_kitty_decoder().is_err() {
+                return;
+            }
+            let Ok(mut decoder) = ghostty_vt::snapshot::Decoder::new(&job.snap_bytes[..job.expected_end]) else {
+                return;
+            };
+            if decoder.ready().is_err() {
+                return;
+            }
+            let Ok(mut placement_iter) = ghostty_vt::kitty::graphics::PlacementIterator::new() else {
+                return;
+            };
+            let mut image_cache = HashMap::new();
+            let mut decoded_images = 0usize;
+
+            loop {
+                if cancel_bg.load(Ordering::Relaxed) {
+                    return;
+                }
+                let prev_gen = decoder
+                    .terminal()
+                    .and_then(|t| t.kitty_graphics().ok())
+                    .and_then(|g| g.generation().ok())
+                    .unwrap_or(0);
+                match decoder.next_record() {
+                    Ok(true) => {
+                        let next_gen = decoder
+                            .terminal()
+                            .and_then(|t| t.kitty_graphics().ok())
+                            .and_then(|g| g.generation().ok())
+                            .unwrap_or(prev_gen);
+                        if next_gen != prev_gen {
+                            decoded_images = (decoded_images + 1).min(job.total_images);
+                            let placements = decoder
+                                .terminal()
+                                .map(|t| {
+                                    crate::rex::terminal::extract_placements_with_cache(
+                                        t,
+                                        &mut placement_iter,
+                                        &mut image_cache,
+                                    )
+                                })
+                                .unwrap_or_default();
+                            if tx
+                                .send((placements, Some((decoded_images, job.total_images))))
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    Ok(false) => {
+                        let placements = decoder
+                            .terminal()
+                            .map(|t| {
+                                crate::rex::terminal::extract_placements_with_cache(
+                                    t,
+                                    &mut placement_iter,
+                                    &mut image_cache,
+                                )
+                            })
+                            .unwrap_or_default();
+                        let _ = tx.send((placements, None));
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = tx.send((Vec::new(), None));
+                        return;
+                    }
+                }
+            }
+        });
+
+    (rx, cancel)
 }
 
 async fn close_socket_normal(socket: &mut transport::Socket) -> anyhow::Result<()> {

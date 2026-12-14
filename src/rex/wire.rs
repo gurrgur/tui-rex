@@ -12,6 +12,7 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 pub const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
 const SNAPSHOT_MAGIC: &[u8; 10] = b"GHOSTSNP\x01\x00";
 const SNAPSHOT_TAG_FINISH: u16 = 6;
+const SNAPSHOT_TAG_KITTY_PLACEMENT: u16 = 8;
 const SNAPSHOT_TAG_KITTY_IMAGE: u16 = 9;
 
 /// Server rejection code from a `0x82 || u8` data handshake frame.
@@ -138,77 +139,58 @@ pub async fn next_binary(socket: &mut Socket) -> Result<Bytes> {
     }
 }
 
-/// Incremental `GHOSTSNP` decoder whose active viewport is already decoded and live, while
-/// scrollback pages and Kitty images are restored one record at a time via [`Self::step`].
-pub struct PendingSnapshot {
-    decoder: Option<snapshot::Decoder<'static>>,
-    expected_end: usize,
-    total_images: usize,
-    decoded_images: usize,
+/// Raw snapshot payload handed to a background OS thread so heavy Kitty image records decode
+/// completely off the host `LocalSet` thread without ever stalling keyboard/mouse input.
+pub struct BackgroundImageJob {
+    pub snap_bytes: Vec<u8>,
+    pub expected_end: usize,
+    pub total_images: usize,
 }
 
-impl PendingSnapshot {
-    pub fn terminal(&self) -> Option<&Terminal> {
-        self.decoder.as_ref()?.terminal()
+/// Copy a `GHOSTSNP` byte stream omitting Kitty placement/image records (tags 8 & 9) so the text
+/// viewport and scrollback pages can be restored synchronously in a few milliseconds.
+pub fn strip_kitty_records(snap: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(snap.len().min(1024 * 1024));
+    if snap.len() < SNAPSHOT_MAGIC.len() {
+        return out;
     }
-
-    pub fn terminal_mut(&mut self) -> Option<&mut Terminal> {
-        self.decoder.as_mut()?.terminal_mut()
-    }
-
-    /// `(decoded_images, total_images)` while Kitty images are still loading; `None` if the
-    /// snapshot carries no images.
-    pub fn image_progress(&self) -> Option<(usize, usize)> {
-        (self.total_images > 0).then_some((self.decoded_images, self.total_images))
-    }
-
-    /// Decode one trailing record (scrollback page or Kitty image). Returns `Ok(Some(terminal))`
-    /// once the validated `FINISH` boundary is reached, or `Ok(None)` when more records remain.
-    pub fn step(&mut self) -> Result<Option<Terminal>> {
-        let Some(decoder) = self.decoder.as_mut() else {
-            return Ok(None);
-        };
-        let prev_gen = decoder
-            .terminal()
-            .and_then(|t| t.kitty_graphics().ok())
-            .and_then(|g| g.generation().ok())
-            .unwrap_or(0);
-        if decoder.next_record()? {
-            let next_gen = decoder
-                .terminal()
-                .and_then(|t| t.kitty_graphics().ok())
-                .and_then(|g| g.generation().ok())
-                .unwrap_or(prev_gen);
-            if next_gen != prev_gen && self.decoded_images < self.total_images {
-                self.decoded_images += 1;
-            }
-            return Ok(None);
+    out.extend_from_slice(&snap[..SNAPSHOT_MAGIC.len()]);
+    let mut pos = SNAPSHOT_MAGIC.len();
+    while snap.len() >= pos + 10 {
+        let tag = u16::from_le_bytes([snap[pos], snap[pos + 1]]);
+        let len = u32::from_le_bytes([snap[pos + 2], snap[pos + 3], snap[pos + 4], snap[pos + 5]]) as usize;
+        let end = pos + 10 + len;
+        if end > snap.len() {
+            break;
         }
-        ensure!(
-            decoder.source_offset()? == Some(self.expected_end),
-            "snapshot decoder stopped before FINISH boundary"
-        );
-        let terminal = self
-            .decoder
-            .take()
-            .and_then(snapshot::Decoder::into_terminal)
-            .context("snapshot decoder returned no terminal")?;
-        Ok(Some(terminal))
-    }
-
-    /// Finish decoding all remaining records synchronously (for tests).
-    pub fn finish_all(mut self) -> Result<Terminal> {
-        loop {
-            if let Some(t) = self.step()? {
-                return Ok(t);
-            }
+        if tag != SNAPSHOT_TAG_KITTY_PLACEMENT && tag != SNAPSHOT_TAG_KITTY_IMAGE {
+            out.extend_from_slice(&snap[pos..end]);
+        }
+        pos = end;
+        if tag == SNAPSHOT_TAG_FINISH {
+            break;
         }
     }
+    out
+}
+
+/// Decode a complete `GHOSTSNP` slice synchronously into a `Terminal`.
+fn decode_snapshot_slice(bytes: &[u8]) -> Result<Terminal> {
+    let mut decoder = snapshot::Decoder::new(bytes)?;
+    let _ = decoder.ready()?;
+    while decoder.next_record()? {}
+    ensure!(
+        decoder.source_offset()? == Some(bytes.len()),
+        "snapshot decoder stopped before FINISH boundary"
+    );
+    decoder
+        .into_terminal()
+        .context("snapshot decoder returned no terminal")
 }
 
 /// Buffers a `GHOSTSNP\x01\x00` snapshot across arbitrary WebSocket frames, locates the `FINISH`
-/// record (tag 6), decodes the renderable prefix immediately via `Decoder::ready()`, and returns a
-/// [`PendingSnapshot`] so remaining scrollback pages and Kitty images can decode lazily.
+/// record (tag 6), restores text+scrollback immediately (stripping Kitty image records when
+/// present), and returns an optional [`BackgroundImageJob`] to decode images off-thread.
 #[derive(Default)]
 pub struct SnapshotBuffer {
     bytes: Vec<u8>,
@@ -217,7 +199,10 @@ pub struct SnapshotBuffer {
 }
 
 impl SnapshotBuffer {
-    pub fn push(&mut self, chunk: &[u8]) -> Result<Option<(PendingSnapshot, Vec<u8>)>> {
+    pub fn push(
+        &mut self,
+        chunk: &[u8],
+    ) -> Result<Option<(Terminal, Option<BackgroundImageJob>, Vec<u8>)>> {
         ensure!(
             self.bytes.len().saturating_add(chunk.len()) <= MAX_SNAPSHOT_BYTES,
             "snapshot exceeds 256 MiB limit"
@@ -259,17 +244,19 @@ impl SnapshotBuffer {
                 self.scan = 0;
                 self.image_records = 0;
 
-                let mut decoder = snapshot::Decoder::new(std::io::Cursor::new(snap_bytes))?;
-                let _ = decoder.ready()?;
-                return Ok(Some((
-                    PendingSnapshot {
-                        decoder: Some(decoder),
+                if total_images > 0 {
+                    let text_only = strip_kitty_records(&snap_bytes);
+                    let terminal = decode_snapshot_slice(&text_only)?;
+                    let job = BackgroundImageJob {
+                        snap_bytes,
                         expected_end: end,
                         total_images,
-                        decoded_images: 0,
-                    },
-                    rest,
-                )));
+                    };
+                    return Ok(Some((terminal, Some(job), rest)));
+                }
+
+                let terminal = decode_snapshot_slice(&snap_bytes)?;
+                return Ok(Some((terminal, None, rest)));
             }
         }
         Ok(None)
@@ -474,12 +461,13 @@ mod tests {
         for chunk in wire.chunks(7) {
             if decoded.is_some() {
                 remaining.extend_from_slice(chunk);
-            } else if let Some((t, rest)) = buf.push(chunk).unwrap() {
+            } else if let Some((t, job, rest)) = buf.push(chunk).unwrap() {
+                assert!(job.is_none());
                 decoded = Some(t);
                 remaining.extend_from_slice(&rest);
             }
         }
-        let restored = decoded.expect("snapshot must decode").finish_all().unwrap();
+        let restored = decoded.expect("snapshot must decode");
         assert_eq!(restored.cols().unwrap(), 20);
         assert_eq!(restored.rows().unwrap(), 5);
         assert_eq!(remaining, b"tail-bytes");
