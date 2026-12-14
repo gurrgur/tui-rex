@@ -1083,6 +1083,39 @@ impl HostState {
         })
     }
 
+    /// Working directory to inherit when opening a new tab in the active window:
+    /// prefers the focused pane's cwd, falling back to the first visible pane with a cwd.
+    pub fn active_window_cwd(&self, now: Instant) -> Option<String> {
+        let win = self.active_window()?;
+        let cwd_for = |bid: &str| {
+            self.activity
+                .summary(bid, now)
+                .cwd
+                .filter(|p| !p.trim().is_empty())
+        };
+        if let Some(bid) = self.active_block_id.as_deref()
+            && find_visible_block_in_window(win, bid).is_some()
+            && let Some(cwd) = cwd_for(bid)
+        {
+            return Some(cwd);
+        }
+        if let Some(layer) = tiled_layer(win) {
+            for b in &layer.blocks {
+                if let Some(bid) = b.block_id.as_deref()
+                    && let Some(cwd) = cwd_for(bid)
+                {
+                    return Some(cwd);
+                }
+            }
+        }
+        win.layers
+            .iter()
+            .filter(|l| is_floating_layer(l) && !is_layer_minimized(l))
+            .flat_map(|l| l.blocks.iter())
+            .filter_map(|b| b.block_id.as_deref())
+            .find_map(cwd_for)
+    }
+
     pub fn visible_terminal_block_ids(&self) -> Vec<String> {
         let Some(win) = self.active_window() else {
             return Vec::new();
@@ -1333,6 +1366,13 @@ mod tests {
         let entries = state.goto_entries(now);
         assert!(entries.iter().any(|e| e.block_id == "b2" && e.window_label == "work/tui-rex"));
         assert_eq!(tab_directory(["/home/me/one", "/home/me/two"].into_iter()), Some("/home/me/one"));
+
+        // Active window cwd prefers the focused pane, falling back to another visible pane.
+        state.active_window_id = Some("w1".into());
+        state.active_block_id = Some("b2".into());
+        assert_eq!(state.active_window_cwd(now).as_deref(), Some("/home/me/work/tui-rex/tests"));
+        state.active_block_id = Some("missing".into());
+        assert_eq!(state.active_window_cwd(now).as_deref(), Some("/home/me/work/tui-rex/src"));
     }
 
     #[test]

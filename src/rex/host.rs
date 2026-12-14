@@ -1791,10 +1791,24 @@ async fn run_connected_session(
                     }
                     HostCommand::NewWindow => {
                         if let Some(sid) = state.active_session_id.clone() {
+                            let inherited_cwd = state.active_window_cwd(Instant::now());
+                            let mut layout = Layout::shell();
+                            if let Some(ref cwd) = inherited_cwd {
+                                layout = layout.cwd(cwd);
+                            }
                             let mut req = NewWindow::new(&sid);
-                            req.layout = Some(Layout::shell());
+                            req.layout = Some(layout);
                             req.focus = Some(true);
-                            match call_timed(&mut client, req).await {
+                            let res = match call_timed(&mut client, req).await {
+                                Err(_) if inherited_cwd.is_some() => {
+                                    let mut fallback = NewWindow::new(&sid);
+                                    fallback.layout = Some(Layout::shell());
+                                    fallback.focus = Some(true);
+                                    call_timed(&mut client, fallback).await
+                                }
+                                other => other,
+                            };
+                            match res {
                                 Ok(resp) => {
                                     if let Ok(view_reply) = call_with_seq_timed(&mut client, SessionView::new(&sid)).await {
                                         state.apply_view(&sid, view_reply.value, view_reply.seq);
@@ -1826,10 +1840,27 @@ async fn run_connected_session(
                             state.attached_sessions.insert(session_id.clone());
                             state.apply_view(&session_id, reply.value.view, reply.seq);
                         }
+                        let inherited_cwd =
+                            (state.active_session_id.as_deref() == Some(session_id.as_str()))
+                                .then(|| state.active_window_cwd(Instant::now()))
+                                .flatten();
+                        let mut layout = Layout::shell();
+                        if let Some(ref cwd) = inherited_cwd {
+                            layout = layout.cwd(cwd);
+                        }
                         let mut req = NewWindow::new(&session_id);
-                        req.layout = Some(Layout::shell());
+                        req.layout = Some(layout);
                         req.focus = Some(true);
-                        match call_timed(&mut client, req).await {
+                        let res = match call_timed(&mut client, req).await {
+                            Err(_) if inherited_cwd.is_some() => {
+                                let mut fallback = NewWindow::new(&session_id);
+                                fallback.layout = Some(Layout::shell());
+                                fallback.focus = Some(true);
+                                call_timed(&mut client, fallback).await
+                            }
+                            other => other,
+                        };
+                        match res {
                             Ok(resp) => {
                                 if let Ok(view_reply) = call_with_seq_timed(
                                     &mut client,
