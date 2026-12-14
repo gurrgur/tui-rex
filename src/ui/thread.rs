@@ -5,7 +5,9 @@ use crate::{
         icons::IconSet,
         kitty_gfx::{KittyGraphicsRenderer, probe_kitty_graphics},
         layout::{ChromeLayoutConfig, ComputedLayout, PointerUi},
-        terminal::{OuterCursor, UiRenderConfig, draw_workspace, sanitize_label},
+        terminal::{
+            OuterCursor, RESTORE_NOTICE_DELAY, UiRenderConfig, draw_workspace, sanitize_label,
+        },
     },
 };
 use anyhow::Result;
@@ -365,16 +367,18 @@ impl RenderThread {
                 let mut last_notified_seq: u64 = 0;
                 let mut last_clipboard_seq: u64 = 0;
                 let mut kitty_gfx = KittyGraphicsRenderer::new(kitty_graphics);
-                let mut animate_spinner = false;
+                let mut next_wakeup: Option<Duration> = None;
                 let (lock, cv) = &*worker_box.inner;
 
                 loop {
                     let (snap, mode, chrome_cfg, pointer, force_clear) = {
                         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while (!guard.dirty || guard.paused) && !guard.shutdown {
-                            if animate_spinner && !guard.paused {
+                            if let Some(delay) = next_wakeup
+                                && !guard.paused
+                            {
                                 let (g, timed_out) = cv
-                                    .wait_timeout(guard, Duration::from_millis(80))
+                                    .wait_timeout(guard, delay)
                                     .unwrap_or_else(|e| e.into_inner());
                                 guard = g;
                                 if timed_out.timed_out() {
@@ -402,7 +406,21 @@ impl RenderThread {
                         (s, m, c, p, fc)
                     };
 
-                    animate_spinner = snap.frames.values().any(|f| f.images_loading.is_some());
+                    let spinner_delay = snap
+                        .frames
+                        .values()
+                        .any(|f| f.images_loading.is_some())
+                        .then_some(Duration::from_millis(80));
+                    let restore_delay = snap
+                        .restoring_since
+                        .values()
+                        .filter_map(|since| RESTORE_NOTICE_DELAY.checked_sub(since.elapsed()))
+                        .min()
+                        .map(|d| d.max(Duration::from_millis(5)));
+                    next_wakeup = match (spinner_delay, restore_delay) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
 
                     let render_cfg = UiRenderConfig {
                         chrome: chrome_cfg,

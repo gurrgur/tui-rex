@@ -147,6 +147,9 @@ pub struct HostSnapshot {
     pub floating_layers: Vec<FloatingLayerInfo>,
     pub panes: HashMap<String, PaneInfo>,
     pub frames: HashMap<String, Arc<Frame>>,
+    /// Timestamp when each not-yet-ready pane stream started loading (for delaying the
+    /// "Restoring" placeholder so fast tab switches don't flicker).
+    pub restoring_since: HashMap<String, Instant>,
     pub target: Option<ActiveTarget>,
     pub active_session_label: Option<String>,
     pub active_session_raw_label: Option<String>,
@@ -195,6 +198,7 @@ impl HostSnapshot {
             floating_layers: Vec::new(),
             panes: HashMap::new(),
             frames: HashMap::new(),
+            restoring_since: HashMap::new(),
             target: None,
             active_session_label: None,
             active_session_raw_label: None,
@@ -570,6 +574,7 @@ enum StreamSignal {
 
 struct ActiveStreamTask {
     session_id: String,
+    started_at: Instant,
     shared: Rc<RefCell<StreamShared>>,
     cancel_tx: Option<oneshot::Sender<()>>,
     abort: tokio::task::AbortHandle,
@@ -3719,6 +3724,7 @@ async fn ensure_active_streams(
             bid,
             ActiveStreamTask {
                 session_id: sid.clone(),
+                started_at: Instant::now(),
                 shared,
                 cancel_tx: Some(cancel_tx),
                 abort: handle.abort_handle(),
@@ -4122,9 +4128,12 @@ fn publish_snapshot(
         .is_some_and(|t| t.owner.as_deref() == Some(state.client_id.as_str()));
 
     let mut frames = HashMap::with_capacity(active_streams.len());
+    let mut restoring_since = HashMap::new();
     for (bid, task) in active_streams {
         if let Some(frame) = task.shared.borrow().last_published_frame.clone() {
             frames.insert(bid.clone(), frame);
+        } else {
+            restoring_since.insert(bid.clone(), task.started_at);
         }
     }
     let focused_frame = target
@@ -4185,6 +4194,7 @@ fn publish_snapshot(
         floating_layers: state.active_floating_layers(),
         panes: state.active_window_panes(stream_errors, now),
         frames,
+        restoring_since,
         target,
         active_session_label: state.active_session_label(),
         active_session_raw_label: state.active_session_raw_label(),

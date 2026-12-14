@@ -44,6 +44,10 @@ pub const ACTIVE_STYLE: Style = Style::new()
     .bg(Color::Indexed(24))
     .add_modifier(Modifier::BOLD);
 
+/// Grace period before showing the "Restoring terminal snapshot..." placeholder so fast tab
+/// switches render content directly without a 1-frame flash.
+pub const RESTORE_NOTICE_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
+
 #[derive(Clone, Debug)]
 pub struct UiRenderConfig {
     pub chrome: ChromeLayoutConfig,
@@ -262,6 +266,7 @@ pub fn draw_workspace(
                     pane.content_rect,
                     info,
                     frame,
+                    snap.restoring_since.get(&pane.block_id).copied(),
                     cfg.truecolor,
                     copy_cursor,
                 );
@@ -377,6 +382,7 @@ fn draw_floating_layer(
             pane.content_rect,
             info,
             frame,
+            snap.restoring_since.get(&pane.block_id).copied(),
             cfg.truecolor,
             copy_cursor,
         );
@@ -676,6 +682,7 @@ fn draw_pane_content(
     area: Rect,
     info: Option<&PaneInfo>,
     frame: Option<&Frame>,
+    restoring_since: Option<std::time::Instant>,
     truecolor: bool,
     copy_cursor: Option<(u16, u16)>,
 ) -> Option<OuterCursor> {
@@ -717,6 +724,8 @@ fn draw_pane_content(
 
     if let Some(fr) = frame {
         draw_terminal_frame(f, area, fr, truecolor, copy_cursor)
+    } else if restoring_since.is_some_and(|s| s.elapsed() < RESTORE_NOTICE_DELAY) {
+        None
     } else {
         draw_notice(f, area, "Restoring", "Restoring terminal snapshot...");
         None
@@ -1411,6 +1420,50 @@ mod pointer_tests {
         snap.endpoint = "tcp://devbox:7000".into();
         let bar = render_bar(&snap, false, PointerUi::default());
         assert!(bar.contains(" devbox / tui-rex "), "{bar}");
+    }
+
+    #[test]
+    fn restoring_notice_is_suppressed_during_grace_period() {
+        let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
+        snap.status = ConnectionStatus::Connected;
+        snap.layout_root = Some(ViewLayoutNode {
+            block_id: Some("b1".into()),
+            ..Default::default()
+        });
+        let cfg = UiRenderConfig {
+            chrome: ChromeLayoutConfig {
+                sidebar_visible: false,
+                sidebar_width: 20,
+                sidebar_auto_collapse_cols: 0,
+                pane_headers: PaneHeaderMode::Always,
+                pane_scrollbars: false,
+            },
+            tab_numbers: true,
+            truecolor: true,
+            icons: IconSet::Unicode,
+            pointer: PointerUi::default(),
+        };
+        let render = |snap: &HostSnapshot| -> String {
+            let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
+            term.draw(|f| {
+                draw_workspace(f, snap, &UiMode::Terminal, &cfg);
+            })
+            .unwrap();
+            term.backend().buffer().content().iter().map(|c| c.symbol()).collect()
+        };
+
+        // Freshly started stream: no "Restoring" flash.
+        snap.restoring_since.insert("b1".into(), std::time::Instant::now());
+        let text = render(&snap);
+        assert!(!text.contains("Restoring terminal snapshot"), "{text}");
+
+        // Past the grace period: shows "Restoring terminal snapshot...".
+        snap.restoring_since.insert(
+            "b1".into(),
+            std::time::Instant::now() - RESTORE_NOTICE_DELAY - std::time::Duration::from_millis(20),
+        );
+        let text = render(&snap);
+        assert!(text.contains("Restoring terminal snapshot"), "{text}");
     }
 
     /// Peeking draws the other tab's layout (and its hit-test slots); previews and hover never
