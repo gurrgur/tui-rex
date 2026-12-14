@@ -106,19 +106,46 @@ pub fn default_socket_path() -> PathBuf {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let dir = std::env::var_os("XDG_RUNTIME_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let uid = unsafe { libc::geteuid() };
-                PathBuf::from(format!("/run/user/{uid}"))
-            });
-        dir.join("rex/server.sock")
+        let uid = unsafe { libc::geteuid() };
+        resolve_unix_socket_path(
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+            std::env::var_os("HOME").map(PathBuf::from),
+            uid,
+        )
     }
     #[cfg(not(unix))]
     {
         PathBuf::from("/rex/server.sock")
     }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn resolve_unix_socket_path(
+    xdg_runtime_dir: Option<PathBuf>,
+    xdg_state_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    uid: u32,
+) -> PathBuf {
+    let runtime = xdg_runtime_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|d| d.join("rex/server.sock"));
+    let state = xdg_state_home
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            home.filter(|p| !p.as_os_str().is_empty())
+                .map(|h| h.join(".local/state"))
+        })
+        .map(|d| d.join("rex/run/server.sock"));
+    let candidates: Vec<PathBuf> = runtime.into_iter().chain(state).collect();
+
+    if let Some(existing) = candidates.iter().find(|p| p.exists()) {
+        return existing.clone();
+    }
+    candidates
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| PathBuf::from(format!("/run/user/{uid}/rex/server.sock")))
 }
 
 /// If `endpoint` points to a local Unix socket that does not yet exist and `autostart` is enabled,
@@ -416,4 +443,57 @@ pub fn parse_detached_response<T: serde::de::DeserializeOwned>(text: &str) -> Re
     }
     env.payload
         .context("Rex response missing both payload and error")
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_socket_path_falls_back_to_state_dir_and_prefers_existing_socket() {
+        let root = std::env::temp_dir().join(format!("tui-rex-sock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let runtime = root.join("runtime");
+        let state = root.join("state");
+        let home = root.join("home");
+
+        // Neither exists: prefers XDG_RUNTIME_DIR when set, else XDG_STATE_HOME / HOME/.local/state,
+        // else /run/user/<uid>.
+        assert_eq!(
+            resolve_unix_socket_path(Some(runtime.clone()), None, Some(home.clone()), 1000),
+            runtime.join("rex/server.sock"),
+        );
+        assert_eq!(
+            resolve_unix_socket_path(None, None, Some(home.clone()), 1000),
+            home.join(".local/state/rex/run/server.sock"),
+        );
+        assert_eq!(
+            resolve_unix_socket_path(None, Some(state.clone()), Some(home.clone()), 1000),
+            state.join("rex/run/server.sock"),
+        );
+        assert_eq!(
+            resolve_unix_socket_path(None, None, None, 1000),
+            PathBuf::from("/run/user/1000/rex/server.sock"),
+        );
+
+        // When only the state-dir socket exists (even if XDG_RUNTIME_DIR is set), prefer it.
+        let state_sock = home.join(".local/state/rex/run/server.sock");
+        std::fs::create_dir_all(state_sock.parent().unwrap()).unwrap();
+        std::fs::write(&state_sock, b"").unwrap();
+        assert_eq!(
+            resolve_unix_socket_path(Some(runtime.clone()), None, Some(home.clone()), 1000),
+            state_sock,
+        );
+
+        // When the runtime-dir socket also exists, runtime-dir wins.
+        let runtime_sock = runtime.join("rex/server.sock");
+        std::fs::create_dir_all(runtime_sock.parent().unwrap()).unwrap();
+        std::fs::write(&runtime_sock, b"").unwrap();
+        assert_eq!(
+            resolve_unix_socket_path(Some(runtime.clone()), None, Some(home.clone()), 1000),
+            runtime_sock,
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
