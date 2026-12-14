@@ -2172,11 +2172,33 @@ async fn run_connected_session(
                         anchor_block_id,
                     } => {
                         if let Some(target) = state.active_target() {
-                            let mut req = NewSplit::new(&target.session_id, direction, side, Layout::shell());
                             let anchor = anchor_block_id.unwrap_or(target.block_id.clone());
+                            let inherited_cwd =
+                                resolve_block_cwd(&mut client, &mut state, &target.session_id, &anchor)
+                                    .await
+                                    .or_else(|| state.active_window_cwd(Instant::now()));
+                            let mut layout = Layout::shell();
+                            if let Some(ref cwd) = inherited_cwd {
+                                layout = layout.cwd(cwd);
+                            }
+                            let mut req = NewSplit::new(&target.session_id, direction, side, layout);
                             req.anchor_id = Some(anchor.clone());
                             req.focus = Some(true);
-                            match call_timed(&mut client, req).await {
+                            let res = match call_timed(&mut client, req).await {
+                                Err(_) if inherited_cwd.is_some() => {
+                                    let mut fallback = NewSplit::new(
+                                        &target.session_id,
+                                        direction,
+                                        side,
+                                        Layout::shell(),
+                                    );
+                                    fallback.anchor_id = Some(anchor.clone());
+                                    fallback.focus = Some(true);
+                                    call_timed(&mut client, fallback).await
+                                }
+                                other => other,
+                            };
+                            match res {
                                 Ok(resp) => {
                                     if let Ok(view_reply) = call_with_seq_timed(&mut client, SessionView::new(&target.session_id)).await {
                                         state.apply_view(&target.session_id, view_reply.value, view_reply.seq);
@@ -3256,6 +3278,41 @@ async fn hydrate_one_block(
     all_ok
 }
 
+/// Query the live working directory of a specific terminal block from Rex.
+async fn resolve_block_cwd(
+    client: &mut ControlClient,
+    state: &mut HostState,
+    session_id: &str,
+    block_id: &str,
+) -> Option<String> {
+    if let Ok(reply) = call_with_seq_timed(client, TerminalProcess::new().on(session_id, block_id)).await
+        && let Ok(val) = serde_json::to_value(&reply.value)
+    {
+        let info = parse_process_body(&val);
+        let cwd = info.cwd.clone();
+        if state.seq_floors.accept_block_read(block_id, "process", reply.seq) {
+            state.activity.hydrate_process(block_id, info);
+        }
+        if let Some(cwd) = cwd.filter(|s| !s.trim().is_empty()) {
+            return Some(cwd);
+        }
+    }
+    if let Ok(reply) = call_with_seq_timed(client, TerminalPwd::new().on(session_id, block_id)).await {
+        let pwd = reply.value.pwd.clone();
+        if state.seq_floors.accept_block_read(block_id, "pwd", reply.seq) {
+            state.activity.hydrate_pwd(block_id, pwd.clone());
+        }
+        if let Some(cwd) = pwd
+            .as_deref()
+            .map(crate::rex::activity::normalize_pwd)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(cwd);
+        }
+    }
+    None
+}
+
 /// Query the live working directory of the active window's focused (or first visible) terminal
 /// pane so new tabs inherit the current directory even after in-shell `cd` commands.
 async fn resolve_active_window_cwd(
@@ -3272,30 +3329,8 @@ async fn resolve_active_window_cwd(
         candidates.insert(0, bid);
     }
     for bid in candidates {
-        if let Ok(reply) = call_with_seq_timed(client, TerminalProcess::new().on(session_id, &bid)).await
-            && let Ok(val) = serde_json::to_value(&reply.value)
-        {
-            let info = parse_process_body(&val);
-            let cwd = info.cwd.clone();
-            if state.seq_floors.accept_block_read(&bid, "process", reply.seq) {
-                state.activity.hydrate_process(&bid, info);
-            }
-            if let Some(cwd) = cwd.filter(|s| !s.trim().is_empty()) {
-                return Some(cwd);
-            }
-        }
-        if let Ok(reply) = call_with_seq_timed(client, TerminalPwd::new().on(session_id, &bid)).await {
-            let pwd = reply.value.pwd.clone();
-            if state.seq_floors.accept_block_read(&bid, "pwd", reply.seq) {
-                state.activity.hydrate_pwd(&bid, pwd.clone());
-            }
-            if let Some(cwd) = pwd
-                .as_deref()
-                .map(crate::rex::activity::normalize_pwd)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(cwd);
-            }
+        if let Some(cwd) = resolve_block_cwd(client, state, session_id, &bid).await {
+            return Some(cwd);
         }
     }
     state.active_window_cwd(Instant::now())

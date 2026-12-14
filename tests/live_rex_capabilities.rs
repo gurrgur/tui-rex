@@ -291,3 +291,30 @@ async fn session_move_semantics() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn shell_cwd_option_sets_new_window_and_split_working_directory() {
+    use rexrs::api::{BlockMethod, session::NewSplit, terminal};
+    live("tui-rex-cap-cwd", |mut c, created| async move {
+        let sid = two_pane_session(&mut c, &created, "tui-rex-cap-cwd").await;
+        let mut req = NewWindow::new(&sid);
+        req.layout = Some(Layout::shell().cwd("/tmp"));
+        req.focus = Some(true);
+        let resp = c.call(req).await.expect("new_window with cwd");
+        let bid = resp.block_ids[0].clone().unwrap();
+
+        let mut split = NewSplit::new(&sid, Direction::Horizontal, Side::After, Layout::shell().cwd("/tmp"));
+        split.anchor_id = Some(bid.clone());
+        let split_resp = c.call(split).await.expect("new_split with cwd");
+        let split_bid = split_resp.block_ids[0].clone().unwrap();
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        for b in [&bid, &split_bid] {
+            let proc_resp = c.call(terminal::Process::new().on(&sid, b)).await.expect("terminal.process");
+            let proc_val = serde_json::to_value(&proc_resp).unwrap();
+            let parsed = tui_rex::rex::activity::parse_process_body(&proc_val);
+            assert_eq!(parsed.cwd.as_deref(), Some("/tmp"));
+        }
+    })
+    .await;
+}
