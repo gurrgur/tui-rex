@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.96"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/gurrgur/tui-rex"
 description = "Herdr-like terminal user interface client for the Rex terminal multiplexer"
 keywords = ["tui", "terminal", "multiplexer", "rex", "ratatui"]
 categories = ["command-line-utilities"]
