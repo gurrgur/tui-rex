@@ -1867,6 +1867,8 @@ mod tests {
             search_total: 0,
             search_index: None,
             search_cursor: None,
+            placements: Vec::new(),
+            images_loading: None,
         })
     }
 

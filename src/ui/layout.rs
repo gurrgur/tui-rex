@@ -1198,6 +1198,8 @@ mod tests {
             search_total: 0,
             search_index: None,
             search_cursor: None,
+            placements: Vec::new(),
+            images_loading: None,
         };
         let rect = Rect::new(10, 5, 8, 4); // Larger than 4x2 server frame.
         // Wide tail at col 12 -> snaps to head x=1.

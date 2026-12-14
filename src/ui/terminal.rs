@@ -853,6 +853,31 @@ fn draw_terminal_frame(
         return None;
     }
 
+    if let Some((done, total)) = frame.images_loading
+        && area.width >= 16
+        && area.height >= 1
+    {
+        const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let spin = FRAMES[((ms / 80) as usize) % FRAMES.len()];
+        let label = format!(" {spin} images {done}/{total} ");
+        let w = label.chars().count() as u16;
+        if w <= area.width {
+            let x = area.x + area.width - w;
+            buf.set_string(
+                x,
+                area.y,
+                &label,
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+    }
+
     gate_cursor(frame.cursor, area, row_start, vis_cols, vis_rows)
 }
 
@@ -1171,6 +1196,8 @@ mod tests {
             search_total: 0,
             search_index: None,
             search_cursor: None,
+            placements: Vec::new(),
+            images_loading: None,
         });
         let mut snap = HostSnapshot::initial("unix:///tmp/rex.sock".into());
         snap.status = ConnectionStatus::Connected;

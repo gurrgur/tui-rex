@@ -1,4 +1,5 @@
 pub mod icons;
+pub mod kitty_gfx;
 pub mod layout;
 pub mod overlays;
 pub mod sidebar;

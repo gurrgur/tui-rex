@@ -12,6 +12,7 @@ pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 pub const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
 const SNAPSHOT_MAGIC: &[u8; 10] = b"GHOSTSNP\x01\x00";
 const SNAPSHOT_TAG_FINISH: u16 = 6;
+const SNAPSHOT_TAG_KITTY_IMAGE: u16 = 9;
 
 /// Server rejection code from a `0x82 || u8` data handshake frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,16 +138,86 @@ pub async fn next_binary(socket: &mut Socket) -> Result<Bytes> {
     }
 }
 
+/// Incremental `GHOSTSNP` decoder whose active viewport is already decoded and live, while
+/// scrollback pages and Kitty images are restored one record at a time via [`Self::step`].
+pub struct PendingSnapshot {
+    decoder: Option<snapshot::Decoder<'static>>,
+    expected_end: usize,
+    total_images: usize,
+    decoded_images: usize,
+}
+
+impl PendingSnapshot {
+    pub fn terminal(&self) -> Option<&Terminal> {
+        self.decoder.as_ref()?.terminal()
+    }
+
+    pub fn terminal_mut(&mut self) -> Option<&mut Terminal> {
+        self.decoder.as_mut()?.terminal_mut()
+    }
+
+    /// `(decoded_images, total_images)` while Kitty images are still loading; `None` if the
+    /// snapshot carries no images.
+    pub fn image_progress(&self) -> Option<(usize, usize)> {
+        (self.total_images > 0).then_some((self.decoded_images, self.total_images))
+    }
+
+    /// Decode one trailing record (scrollback page or Kitty image). Returns `Ok(Some(terminal))`
+    /// once the validated `FINISH` boundary is reached, or `Ok(None)` when more records remain.
+    pub fn step(&mut self) -> Result<Option<Terminal>> {
+        let Some(decoder) = self.decoder.as_mut() else {
+            return Ok(None);
+        };
+        let prev_gen = decoder
+            .terminal()
+            .and_then(|t| t.kitty_graphics().ok())
+            .and_then(|g| g.generation().ok())
+            .unwrap_or(0);
+        if decoder.next_record()? {
+            let next_gen = decoder
+                .terminal()
+                .and_then(|t| t.kitty_graphics().ok())
+                .and_then(|g| g.generation().ok())
+                .unwrap_or(prev_gen);
+            if next_gen != prev_gen && self.decoded_images < self.total_images {
+                self.decoded_images += 1;
+            }
+            return Ok(None);
+        }
+        ensure!(
+            decoder.source_offset()? == Some(self.expected_end),
+            "snapshot decoder stopped before FINISH boundary"
+        );
+        let terminal = self
+            .decoder
+            .take()
+            .and_then(snapshot::Decoder::into_terminal)
+            .context("snapshot decoder returned no terminal")?;
+        Ok(Some(terminal))
+    }
+
+    /// Finish decoding all remaining records synchronously (for tests).
+    pub fn finish_all(mut self) -> Result<Terminal> {
+        loop {
+            if let Some(t) = self.step()? {
+                return Ok(t);
+            }
+        }
+    }
+}
+
 /// Buffers a `GHOSTSNP\x01\x00` snapshot across arbitrary WebSocket frames, locates the `FINISH`
-/// record (tag 6), decodes into a `ghostty_vt::Terminal`, and enforces exact byte-boundary match.
+/// record (tag 6), decodes the renderable prefix immediately via `Decoder::ready()`, and returns a
+/// [`PendingSnapshot`] so remaining scrollback pages and Kitty images can decode lazily.
 #[derive(Default)]
 pub struct SnapshotBuffer {
     bytes: Vec<u8>,
     scan: usize,
+    image_records: usize,
 }
 
 impl SnapshotBuffer {
-    pub fn push(&mut self, chunk: &[u8]) -> Result<Option<(Terminal, Vec<u8>)>> {
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Option<(PendingSnapshot, Vec<u8>)>> {
         ensure!(
             self.bytes.len().saturating_add(chunk.len()) <= MAX_SNAPSHOT_BYTES,
             "snapshot exceeds 256 MiB limit"
@@ -176,22 +247,29 @@ impl SnapshotBuffer {
             if end > self.bytes.len() {
                 return Ok(None);
             }
+            if tag == SNAPSHOT_TAG_KITTY_IMAGE {
+                self.image_records += 1;
+            }
             self.scan = end;
             if tag == SNAPSHOT_TAG_FINISH {
-                let mut decoder = snapshot::Decoder::new(&self.bytes[..end])?;
-                let _ = decoder.ready()?;
-                while decoder.next_record()? {}
-                ensure!(
-                    decoder.source_offset()? == Some(end),
-                    "snapshot decoder stopped before FINISH boundary"
-                );
-                let terminal = decoder
-                    .into_terminal()
-                    .context("snapshot decoder returned no terminal")?;
                 let rest = self.bytes[end..].to_vec();
-                self.bytes.clear();
+                let mut snap_bytes = std::mem::take(&mut self.bytes);
+                snap_bytes.truncate(end);
+                let total_images = self.image_records;
                 self.scan = 0;
-                return Ok(Some((terminal, rest)));
+                self.image_records = 0;
+
+                let mut decoder = snapshot::Decoder::new(std::io::Cursor::new(snap_bytes))?;
+                let _ = decoder.ready()?;
+                return Ok(Some((
+                    PendingSnapshot {
+                        decoder: Some(decoder),
+                        expected_end: end,
+                        total_images,
+                        decoded_images: 0,
+                    },
+                    rest,
+                )));
             }
         }
         Ok(None)
@@ -401,7 +479,7 @@ mod tests {
                 remaining.extend_from_slice(&rest);
             }
         }
-        let restored = decoded.expect("snapshot must decode");
+        let restored = decoded.expect("snapshot must decode").finish_all().unwrap();
         assert_eq!(restored.cols().unwrap(), 20);
         assert_eq!(restored.rows().unwrap(), 5);
         assert_eq!(remaining, b"tail-bytes");

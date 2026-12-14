@@ -3,6 +3,7 @@ use crate::{
     rex::{host::HostSnapshot, terminal::CursorShape},
     ui::{
         icons::IconSet,
+        kitty_gfx::{KittyGraphicsRenderer, probe_kitty_graphics},
         layout::{ChromeLayoutConfig, ComputedLayout, PointerUi},
         terminal::{OuterCursor, UiRenderConfig, draw_workspace, sanitize_label},
     },
@@ -31,12 +32,14 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::Duration,
 };
 
 const BSU: &[u8] = b"\x1b[?2026h";
 const ESU: &[u8] = b"\x1b[?2026l";
 
 static KITTY_PUSHED: AtomicBool = AtomicBool::new(false);
+static KITTY_GRAPHICS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MOUSE_ENABLED: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STDOUT_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
@@ -100,6 +103,9 @@ pub fn restore_outer_terminal() {
     }
     let mut out = io::stdout();
     let _ = out.write_all(ESU);
+    if KITTY_GRAPHICS_ACTIVE.swap(false, Ordering::SeqCst) {
+        let _ = out.write_all(b"\x1b_Ga=d,d=A,q=2\x1b\\");
+    }
     if KITTY_PUSHED.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
@@ -122,6 +128,7 @@ pub fn restore_outer_terminal() {
 pub struct TerminalGuard {
     kitty_supported: bool,
     kitty_enhanced: bool,
+    kitty_graphics: bool,
     mouse_capture: bool,
 }
 
@@ -133,23 +140,30 @@ impl TerminalGuard {
             prev(info);
         }));
 
-        let kitty_supported = {
+        let (kitty_supported, kitty_graphics) = {
             enable_raw_mode()?;
-            let supported = supports_keyboard_enhancement().unwrap_or(false);
+            let kb = supports_keyboard_enhancement().unwrap_or(false);
+            let gfx = probe_kitty_graphics();
             let _ = disable_raw_mode();
-            supported
+            (kb, gfx)
         };
 
         let kitty_enhanced = enter_outer_modes(kitty_supported, mouse_capture)?;
+        KITTY_GRAPHICS_ACTIVE.store(kitty_graphics, Ordering::SeqCst);
         Ok(Self {
             kitty_supported,
             kitty_enhanced,
+            kitty_graphics,
             mouse_capture,
         })
     }
 
     pub fn kitty_enhanced(&self) -> bool {
         self.kitty_enhanced
+    }
+
+    pub fn kitty_graphics(&self) -> bool {
+        self.kitty_graphics
     }
 
     /// Re-enter outer terminal modes after `SIGCONT`. No-op if already active.
@@ -332,6 +346,7 @@ impl RenderThread {
         tab_numbers: bool,
         forward_notifications: bool,
         truecolor: bool,
+        kitty_graphics: bool,
         icons: IconSet,
         on_pane_viewports: impl Fn(HashMap<String, (u16, u16)>) + Send + 'static,
     ) -> Result<Self> {
@@ -349,15 +364,32 @@ impl RenderThread {
                 let mut last_pane_rects: HashMap<String, (u16, u16)> = HashMap::new();
                 let mut last_notified_seq: u64 = 0;
                 let mut last_clipboard_seq: u64 = 0;
+                let mut kitty_gfx = KittyGraphicsRenderer::new(kitty_graphics);
+                let mut animate_spinner = false;
                 let (lock, cv) = &*worker_box.inner;
 
                 loop {
                     let (snap, mode, chrome_cfg, pointer, force_clear) = {
                         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while (!guard.dirty || guard.paused) && !guard.shutdown {
-                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            if animate_spinner && !guard.paused {
+                                let (g, timed_out) = cv
+                                    .wait_timeout(guard, Duration::from_millis(80))
+                                    .unwrap_or_else(|e| e.into_inner());
+                                guard = g;
+                                if timed_out.timed_out() {
+                                    break;
+                                }
+                            } else {
+                                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
                         }
                         if guard.shutdown {
+                            let _io_guard = lock_stdout();
+                            if TERMINAL_ACTIVE.load(Ordering::SeqCst) {
+                                let _ = kitty_gfx.clear_all(terminal.backend_mut());
+                                let _ = terminal.backend_mut().flush();
+                            }
                             break;
                         }
                         let s = guard.snapshot.clone();
@@ -369,6 +401,8 @@ impl RenderThread {
                         guard.rendering = true;
                         (s, m, c, p, fc)
                     };
+
+                    animate_spinner = snap.frames.values().any(|f| f.images_loading.is_some());
 
                     let render_cfg = UiRenderConfig {
                         chrome: chrome_cfg,
@@ -394,6 +428,15 @@ impl RenderThread {
                                 computed = Some(lay);
                                 cursor_out = cur;
                             });
+                            if let Some(lay) = computed.as_ref() {
+                                let _ = kitty_gfx.sync(
+                                    terminal.backend_mut(),
+                                    &snap,
+                                    lay,
+                                    mode.is_overlay(),
+                                    force_clear,
+                                );
+                            }
 
                             if let Some(c) = cursor_out {
                                 let key = (c.shape, c.blinking);

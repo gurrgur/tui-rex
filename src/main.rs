@@ -139,6 +139,7 @@ fn main() -> Result<()> {
         cfg.ui.tab_numbers,
         cfg.ui.forward_notifications,
         truecolor,
+        guard.kitty_graphics(),
         IconSet::parse(&cfg.ui.icons),
         move |rects| {
             let _ = vp_tx.send((rects, query_cell_px()));

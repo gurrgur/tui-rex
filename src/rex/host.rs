@@ -3868,7 +3868,13 @@ async fn run_block_stream(
         };
 
         loop {
+            let decoding = shared
+                .borrow()
+                .stream
+                .as_ref()
+                .is_some_and(TerminalStream::is_decoding_snapshot);
             tokio::select! {
+                biased;
                 _ = &mut cancel_rx => {
                     let _ = close_socket_normal(&mut socket).await;
                     return;
@@ -3923,6 +3929,54 @@ async fn run_block_stream(
                         }
                         resume_state = Some((welcome, Instant::now()));
                         break;
+                    }
+                },
+                _ = tokio::time::sleep(Duration::from_millis(8)), if decoding => {
+                    let step_res = {
+                        let mut guard = shared.borrow_mut();
+                        let start = Instant::now();
+                        let mut progressed = false;
+                        let mut err = None;
+                        if let Some(stream) = guard.stream.as_mut() {
+                            while stream.is_decoding_snapshot() {
+                                match stream.step_snapshot_decode() {
+                                    Ok(true) => {
+                                        progressed = true;
+                                        if start.elapsed() >= Duration::from_millis(4) {
+                                            break;
+                                        }
+                                    }
+                                    Ok(false) => break,
+                                    Err(e) => {
+                                        err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if progressed {
+                            guard.dirty = true;
+                        }
+                        match err {
+                            Some(e) => Err(e),
+                            None => Ok(progressed),
+                        }
+                    };
+                    match step_res {
+                        Ok(true) => {
+                            let _ = sig_tx.send(StreamSignal::BytesReady {
+                                block_id: block_id.clone(),
+                            });
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            let _ = close_socket_normal(&mut socket).await;
+                            let _ = sig_tx.send(StreamSignal::Error {
+                                block_id: block_id.clone(),
+                                message: format!("terminal decode error: {err:#}"),
+                            });
+                            return;
+                        }
                     }
                 }
             }

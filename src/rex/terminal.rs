@@ -1,10 +1,12 @@
-use crate::rex::wire::{ApcParser, Chunk, SnapshotBuffer};
+use crate::rex::wire::{ApcParser, Chunk, PendingSnapshot, SnapshotBuffer};
 use anyhow::Result;
 use ghostty_vt::{
     RenderState, Terminal,
     alloc::Allocator,
     fmt::{Format as VtFormat, Formatter, FormatterOptions},
-    kitty::graphics::{self, DecodePng, DecodedImage, RustPngDecoder},
+    kitty::graphics::{
+        self, DecodePng, DecodedImage, ImageFormat, PlacementIterator, RustPngDecoder,
+    },
     render::{CellIterator, CursorVisualStyle, RowIterator},
     screen::{CellWide, Screen, TrackedGridRef},
     search::{Scroll as SearchScroll, Search},
@@ -13,7 +15,11 @@ use ghostty_vt::{
     terminal::{ClipboardWritePolicy, Mode, Point, PointCoordinate, PointSpace, ScrollViewport},
 };
 use serde_json::Value;
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub const KITTY_IMAGE_LIMIT: u64 = 64 * 1024 * 1024;
 pub const SYNC_OUTPUT_HOLD_LIMIT: Duration = Duration::from_secs(1);
@@ -129,6 +135,65 @@ pub struct Frame {
     pub search_index: Option<usize>,
     /// Viewport `(x, y)` of the currently selected search match, if visible in the viewport.
     pub search_cursor: Option<(u16, u16)>,
+    /// Visible Kitty graphics placements in this pane's viewport.
+    pub placements: Vec<FramePlacement>,
+    /// `(decoded_images, total_images)` while snapshot Kitty images are still decoding lazily.
+    pub images_loading: Option<(usize, usize)>,
+}
+
+/// Decoded Kitty image pixel payload shared via `Arc` across frames.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KittyImageData {
+    pub width: u32,
+    pub height: u32,
+    /// Kitty graphics `f=` format code: `24` (RGB), `32` (RGBA), or `100` (PNG).
+    pub format: u8,
+    pub pixels: Vec<u8>,
+}
+
+/// One visible Kitty graphics placement in viewport coordinates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FramePlacement {
+    pub image_id: u32,
+    pub placement_id: u32,
+    pub image_generation: u64,
+    /// Viewport-relative top-left cell (may be negative if scrolled partly off the top).
+    pub col: i32,
+    pub row: i32,
+    /// Rendered grid size in cells.
+    pub cols: u32,
+    pub rows: u32,
+    /// Source crop rectangle in image pixels.
+    pub src_x: u32,
+    pub src_y: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+    pub z: i32,
+    pub image: Arc<KittyImageData>,
+}
+
+enum StreamTerminal {
+    Buffering,
+    Decoding(PendingSnapshot),
+    Ready(Terminal),
+}
+
+impl StreamTerminal {
+    fn terminal(&self) -> Option<&Terminal> {
+        match self {
+            Self::Buffering => None,
+            Self::Decoding(pending) => pending.terminal(),
+            Self::Ready(terminal) => Some(terminal),
+        }
+    }
+
+    fn terminal_mut(&mut self) -> Option<&mut Terminal> {
+        match self {
+            Self::Buffering => None,
+            Self::Decoding(pending) => pending.terminal_mut(),
+            Self::Ready(terminal) => Some(terminal),
+        }
+    }
 }
 
 /// Per-block `!Send` terminal stream state: snapshot decode, live VT feed, APC handling, and
@@ -136,7 +201,7 @@ pub struct Frame {
 pub struct TerminalStream {
     snapshot: SnapshotBuffer,
     parser: ApcParser,
-    terminal: Option<Terminal>,
+    state: StreamTerminal,
     search: Option<Search>,
     /// Tracked selection anchor pinned to text (not viewport row/col) so selections survive
     /// scrolling, `PgUp`/`Ctrl+u`/`g`, and live output at the bottom of the terminal.
@@ -155,7 +220,7 @@ impl TerminalStream {
         Self {
             snapshot: SnapshotBuffer::default(),
             parser: ApcParser::new(nonce),
-            terminal: None,
+            state: StreamTerminal::Buffering,
             search: None,
             selection_anchor: None,
             search_cursor: None,
@@ -169,20 +234,51 @@ impl TerminalStream {
     }
 
     pub fn terminal(&self) -> Option<&Terminal> {
-        self.terminal.as_ref()
+        match &self.state {
+            StreamTerminal::Buffering => None,
+            StreamTerminal::Decoding(pending) => pending.terminal(),
+            StreamTerminal::Ready(terminal) => Some(terminal),
+        }
     }
 
     pub fn terminal_mut(&mut self) -> Option<&mut Terminal> {
-        self.terminal.as_mut()
+        match &mut self.state {
+            StreamTerminal::Buffering => None,
+            StreamTerminal::Decoding(pending) => pending.terminal_mut(),
+            StreamTerminal::Ready(terminal) => Some(terminal),
+        }
     }
 
     pub fn is_ready(&self) -> bool {
-        self.terminal.is_some()
+        self.terminal().is_some()
+    }
+
+    pub fn is_decoding_snapshot(&self) -> bool {
+        matches!(self.state, StreamTerminal::Decoding(_))
+    }
+
+    pub fn image_loading_progress(&self) -> Option<(usize, usize)> {
+        match &self.state {
+            StreamTerminal::Decoding(pending) => pending.image_progress(),
+            _ => None,
+        }
+    }
+
+    /// Decode one pending background snapshot record (scrollback page or Kitty image).
+    /// Returns `Ok(true)` if progress was made or decoding completed.
+    pub fn step_snapshot_decode(&mut self) -> Result<bool> {
+        let StreamTerminal::Decoding(pending) = &mut self.state else {
+            return Ok(false);
+        };
+        if let Some(terminal) = pending.step()? {
+            self.state = StreamTerminal::Ready(terminal);
+        }
+        Ok(true)
     }
 
     /// Scroll the local `ghostty_vt` viewport into scrollback (`delta < 0` scrolls up, `> 0` down).
     pub fn scroll_viewport(&mut self, delta: isize) -> bool {
-        let Some(terminal) = self.terminal.as_mut() else {
+        let Some(terminal) = self.state.terminal_mut() else {
             return false;
         };
         terminal.scroll_viewport(ScrollViewport::Delta(delta));
@@ -190,7 +286,7 @@ impl TerminalStream {
     }
 
     pub fn scroll_top(&mut self) -> bool {
-        let Some(terminal) = self.terminal.as_mut() else {
+        let Some(terminal) = self.state.terminal_mut() else {
             return false;
         };
         terminal.scroll_viewport(ScrollViewport::Top);
@@ -198,7 +294,7 @@ impl TerminalStream {
     }
 
     pub fn scroll_bottom(&mut self) -> bool {
-        let Some(terminal) = self.terminal.as_mut() else {
+        let Some(terminal) = self.state.terminal_mut() else {
             return false;
         };
         terminal.scroll_viewport(ScrollViewport::Bottom);
@@ -207,7 +303,7 @@ impl TerminalStream {
 
     /// Jump across OSC 133 semantic prompts (`delta < 0` older, `> 0` newer).
     pub fn scroll_prompt(&mut self, delta: isize) -> bool {
-        let Some(terminal) = self.terminal.as_mut() else {
+        let Some(terminal) = self.state.terminal_mut() else {
             return false;
         };
         terminal.scroll_viewport(ScrollViewport::DeltaPrompt(delta));
@@ -222,7 +318,7 @@ impl TerminalStream {
         linewise: bool,
         rectangular: bool,
     ) -> bool {
-        let Some(terminal) = self.terminal.as_ref() else {
+        let Some(terminal) = self.state.terminal() else {
             return false;
         };
         let Ok(tracked) = terminal.track_grid_ref(Point::Viewport(PointCoordinate {
@@ -242,7 +338,7 @@ impl TerminalStream {
         linewise: bool,
         rectangular: bool,
     ) -> bool {
-        let Some(terminal) = self.terminal.as_ref() else {
+        let Some(terminal) = self.state.terminal() else {
             return false;
         };
         let Some(anchor_tracked) = self.selection_anchor.as_ref() else {
@@ -300,7 +396,7 @@ impl TerminalStream {
         end: (u16, u16),
         rectangular: bool,
     ) -> bool {
-        let Some(terminal) = self.terminal.as_ref() else {
+        let Some(terminal) = self.state.terminal() else {
             return false;
         };
         let Ok(g1) = terminal.grid_ref(Point::Viewport(PointCoordinate {
@@ -322,7 +418,7 @@ impl TerminalStream {
     pub fn clear_selection(&mut self) -> bool {
         self.selection_anchor = None;
         self.search_cursor = None;
-        let Some(terminal) = self.terminal.as_ref() else {
+        let Some(terminal) = self.state.terminal() else {
             return false;
         };
         terminal.set_selection(None).is_ok()
@@ -331,7 +427,7 @@ impl TerminalStream {
     /// Extract the currently selected text from the local terminal, unwrapping soft wraps and
     /// trimming trailing cell padding (matching `rex-rune` and avoiding broken URLs/commands).
     pub fn format_selection(&self) -> Option<String> {
-        let terminal = self.terminal.as_ref()?;
+        let terminal = self.state.terminal()?;
         let bytes = terminal
             .format_selection_alloc(
                 SelectionFormatOptions::new()
@@ -344,7 +440,7 @@ impl TerminalStream {
 
     /// Extract plain trimmed text for a single viewport row `y`.
     pub fn format_viewport_line(&self, y: u16) -> Option<String> {
-        let terminal = self.terminal.as_ref()?;
+        let terminal = self.state.terminal()?;
         let cols = terminal.cols().ok()?.saturating_sub(1);
         let g1 = terminal
             .grid_ref(Point::Viewport(PointCoordinate { x: 0, y: u32::from(y) }))
@@ -371,7 +467,7 @@ impl TerminalStream {
 
     /// Extract plain trimmed text of the visible viewport (fallback when server lacks `area` API 37).
     pub fn format_viewport_screen(&self) -> Option<String> {
-        let terminal = self.terminal.as_ref()?;
+        let terminal = self.state.terminal()?;
         let cols = terminal.cols().ok()?.saturating_sub(1);
         let rows = terminal.rows().ok()?.saturating_sub(1);
         let g1 = terminal
@@ -400,7 +496,7 @@ impl TerminalStream {
     /// Extract plain trimmed text of the full screen + scrollback from the local VT buffer,
     /// capped at `max_bytes` so huge scrollbacks never exhaust memory. Returns `(text, truncated)`.
     pub fn format_all_local(&self, max_bytes: usize) -> Option<(String, bool)> {
-        let terminal = self.terminal.as_ref()?;
+        let terminal = self.state.terminal()?;
         let mut fmt = Formatter::new(
             terminal,
             FormatterOptions::new()
@@ -421,7 +517,7 @@ impl TerminalStream {
 
     /// Set or clear a local `ghostty_vt::search::Search` needle and jump to the first match.
     pub fn search_set(&mut self, needle: Option<&str>, backward: bool) -> (usize, Option<usize>) {
-        let Some(terminal) = self.terminal.as_ref() else {
+        let Some(terminal) = self.state.terminal() else {
             self.search = None;
             self.search_cursor = None;
             return (0, None);
@@ -472,7 +568,7 @@ impl TerminalStream {
 
     /// Step the active `ghostty_vt::search::Search` to the next (`older = true`) or previous match.
     pub fn search_step(&mut self, older: bool) -> (usize, Option<usize>) {
-        let (Some(terminal), Some(search)) = (self.terminal.as_ref(), self.search.as_mut()) else {
+        let (Some(terminal), Some(search)) = (self.state.terminal(), self.search.as_mut()) else {
             return (0, None);
         };
         let _ = search.run(terminal);
@@ -505,7 +601,7 @@ impl TerminalStream {
 
     /// Update `screen_epoch` whenever the terminal transitions between primary and alternate screens.
     pub fn sync_screen_epoch(&mut self) {
-        let Some(terminal) = self.terminal.as_ref() else {
+        let Some(terminal) = self.state.terminal() else {
             return;
         };
         if let Ok(screen) = terminal.active_screen() {
@@ -526,7 +622,7 @@ impl TerminalStream {
     /// Returns `true` if the pane is currently holding output inside DEC mode 2026 (`SYNC_OUTPUT`)
     /// within the 1-second safety cap. Once the cap expires, clears the mode so the frame draws.
     pub fn render_held(&mut self, now: Instant) -> Result<bool> {
-        let Some(terminal) = self.terminal.as_mut() else {
+        let Some(terminal) = self.state.terminal_mut() else {
             return Ok(false);
         };
         if !terminal.mode(Mode::SYNC_OUTPUT)? {
@@ -545,36 +641,42 @@ impl TerminalStream {
     pub fn feed(&mut self, bytes: &[u8]) -> Result<()> {
         self.received_bytes = self.received_bytes.saturating_add(bytes.len() as u64);
         let tail;
-        let live_bytes = if self.terminal.is_none() {
-            let Some((mut terminal, rest)) = self.snapshot.push(bytes)? else {
+        let live_bytes = if matches!(self.state, StreamTerminal::Buffering) {
+            let Some((mut pending, rest)) = self.snapshot.push(bytes)? else {
                 return Ok(());
             };
             // Post-decode preconditions (must run before feeding any live bytes).
-            terminal.set_clipboard_write_policy(ClipboardWritePolicy::Deny);
-            terminal.set_size_reports(false);
-            configure_kitty_limits(&mut terminal)?;
-            drop(terminal.events());
+            if let Some(terminal) = pending.terminal_mut() {
+                terminal.set_clipboard_write_policy(ClipboardWritePolicy::Deny);
+                terminal.set_size_reports(false);
+                configure_kitty_limits(terminal)?;
+                drop(terminal.events());
+                let new_alt = terminal
+                    .active_screen()
+                    .ok()
+                    .map(|s| s == Screen::Alternate);
+                if let (Some(prev), Some(curr)) = (self.last_alt_screen, new_alt)
+                    && prev != curr
+                {
+                    self.screen_epoch = self.screen_epoch.saturating_add(1);
+                }
+                self.last_alt_screen = new_alt;
+            }
             self.search = None;
             self.selection_anchor = None;
             self.search_cursor = None;
-            let new_alt = terminal
-                .active_screen()
-                .ok()
-                .map(|s| s == Screen::Alternate);
-            if let (Some(prev), Some(curr)) = (self.last_alt_screen, new_alt)
-                && prev != curr
-            {
-                self.screen_epoch = self.screen_epoch.saturating_add(1);
-            }
-            self.last_alt_screen = new_alt;
-            self.terminal = Some(terminal);
+            self.state = StreamTerminal::Decoding(pending);
             tail = rest;
             &tail[..]
         } else {
             bytes
         };
 
-        let terminal = self.terminal.as_mut().expect("terminal installed");
+        let terminal = match &mut self.state {
+            StreamTerminal::Decoding(p) => p.terminal_mut().expect("ready terminal"),
+            StreamTerminal::Ready(t) => t,
+            StreamTerminal::Buffering => unreachable!(),
+        };
         let parser = &mut self.parser;
         let exit_code = &mut self.exit_code;
         let last_resize_px = &mut self.last_resize_px;
@@ -609,7 +711,7 @@ impl TerminalStream {
             self.search = None;
             self.selection_anchor = None;
             self.search_cursor = None;
-            if let Some(t) = self.terminal.as_ref() {
+            if let Some(t) = self.state.terminal() {
                 let _ = t.set_selection(None);
             }
         }
@@ -696,6 +798,8 @@ pub struct FrameExtractor {
     state: RenderState,
     rows: RowIterator,
     cells: CellIterator,
+    placements: PlacementIterator,
+    image_cache: HashMap<(u32, u64), Arc<KittyImageData>>,
 }
 
 impl FrameExtractor {
@@ -704,6 +808,8 @@ impl FrameExtractor {
             state: RenderState::new()?,
             rows: RowIterator::new()?,
             cells: CellIterator::new()?,
+            placements: PlacementIterator::new()?,
+            image_cache: HashMap::new(),
         })
     }
 
@@ -813,6 +919,7 @@ impl FrameExtractor {
         };
         let (search_total, search_index) = stream.search_stats();
         snapshot.clean()?;
+        let placements = self.extract_placements(terminal);
 
         Ok(Some(Frame {
             cols,
@@ -836,8 +943,105 @@ impl FrameExtractor {
             search_total,
             search_index,
             search_cursor: stream.search_cursor,
+            placements,
+            images_loading: stream.image_loading_progress(),
         }))
     }
+
+    fn extract_placements(&mut self, terminal: &Terminal) -> Vec<FramePlacement> {
+        let Ok(graphics) = terminal.kitty_graphics() else {
+            return Vec::new();
+        };
+        let Ok(mut iter) = self.placements.update(&graphics) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut live_keys = Vec::new();
+        while let Some(p) = iter.next() {
+            if p.is_virtual().unwrap_or(true) {
+                continue;
+            }
+            let Ok(image_id) = p.image_id() else {
+                continue;
+            };
+            let Some(img) = graphics.image(image_id) else {
+                continue;
+            };
+            let Ok(info) = p.placement_render_info(&img, terminal) else {
+                continue;
+            };
+            if !info.viewport_visible || info.grid_cols == 0 || info.grid_rows == 0 {
+                continue;
+            }
+            let img_gen = img.generation().unwrap_or(0);
+            let key = (image_id, img_gen);
+            live_keys.push(key);
+            let data = if let Some(cached) = self.image_cache.get(&key) {
+                Arc::clone(cached)
+            } else {
+                let Some(built) = build_kitty_image_data(&img) else {
+                    continue;
+                };
+                let arc = Arc::new(built);
+                self.image_cache.insert(key, Arc::clone(&arc));
+                arc
+            };
+            out.push(FramePlacement {
+                image_id,
+                placement_id: p.placement_id().unwrap_or(0),
+                image_generation: img_gen,
+                col: info.viewport_col,
+                row: info.viewport_row,
+                cols: info.grid_cols,
+                rows: info.grid_rows,
+                src_x: info.source_x,
+                src_y: info.source_y,
+                src_w: info.source_width,
+                src_h: info.source_height,
+                z: p.z().unwrap_or(0),
+                image: data,
+            });
+        }
+        if self.image_cache.len() > 64 {
+            self.image_cache.retain(|k, _| live_keys.contains(k));
+        }
+        out
+    }
+}
+
+fn build_kitty_image_data(img: &graphics::Image<'_>) -> Option<KittyImageData> {
+    let width = img.width().ok()?;
+    let height = img.height().ok()?;
+    let raw = img.data().ok()?;
+    if width == 0 || height == 0 || raw.is_empty() {
+        return None;
+    }
+    let (format, pixels) = match img.format().ok()? {
+        ImageFormat::Rgb => (24, raw.to_vec()),
+        ImageFormat::Rgba => (32, raw.to_vec()),
+        ImageFormat::Png => (100, raw.to_vec()),
+        ImageFormat::Gray => {
+            let mut rgb = Vec::with_capacity(raw.len() * 3);
+            for &g in raw {
+                rgb.extend_from_slice(&[g, g, g]);
+            }
+            (24, rgb)
+        }
+        ImageFormat::GrayAlpha => {
+            let mut rgba = Vec::with_capacity(raw.len() * 2);
+            for chunk in raw.chunks_exact(2) {
+                rgba.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
+            }
+            (32, rgba)
+        }
+        _ => return None,
+    };
+    Some(KittyImageData {
+        width,
+        height,
+        format,
+        pixels,
+    })
 }
 
 #[cfg(test)]

@@ -219,6 +219,11 @@ impl<'a> Decoder<'a> {
     }
 
     /// The terminal produced by [`Decoder::ready`], if any.
+    pub fn terminal(&self) -> Option<&Terminal> {
+        self.terminal.as_ref()
+    }
+
+    /// The terminal produced by [`Decoder::ready`], if any.
     ///
     /// It may be rendered, resized and fed live input between
     /// [`Decoder::next_page`] calls.
