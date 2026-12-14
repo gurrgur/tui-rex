@@ -63,10 +63,6 @@ Configuration is read from `~/.config/tui-rex/config.toml` (or `$XDG_CONFIG_HOME
 
 Ephemeral UI state (last viewed endpoint/session/window) is stored at `~/.local/state/tui-rex/state.json`.
 
-## Architecture
-
-See [DESIGN.md](DESIGN.md) for the architecture, protocol lifecycle, and rendering details.
-
 ## License
 
 Licensed under the [MIT License](LICENSE).
