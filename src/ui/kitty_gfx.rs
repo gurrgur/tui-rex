@@ -8,7 +8,7 @@ use crate::{
 use base64::Engine as _;
 use ratatui::layout::Rect;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{self, Write},
     sync::Arc,
     time::{Duration, Instant},
@@ -36,6 +36,7 @@ pub fn probe_kitty_graphics() -> bool {
     let deadline = Instant::now() + Duration::from_millis(150);
     let mut buf = Vec::with_capacity(128);
     let mut tmp = [0u8; 64];
+    let mut saw_kitty_ok = false;
     loop {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
@@ -48,46 +49,38 @@ pub fn probe_kitty_graphics() -> bool {
         };
         let timeout_ms = rem.as_millis().min(150) as libc::c_int;
         let ready = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
-        if ready <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+        if ready < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        if ready == 0 || (pfd.revents & libc::POLLIN) == 0 {
             break;
         }
         let n = unsafe { libc::read(libc::STDIN_FILENO, tmp.as_mut_ptr().cast(), tmp.len()) };
-        if n <= 0 {
+        if n < 0 {
+            if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
             break;
         }
         buf.extend_from_slice(&tmp[..n as usize]);
-        if buf.windows(14).any(|w| w == b"\x1b_Gi=31337;OK\x1b") {
-            // Drain any trailing DA1 bytes briefly so they don't leak into the first key read.
-            drain_stdin_briefly();
-            return true;
+        if !saw_kitty_ok && buf.windows(14).any(|w| w == b"\x1b_Gi=31337;OK\x1b") {
+            saw_kitty_ok = true;
         }
-        // Stop early once a DA1 response (`\x1b[?...c`) arrives without a Kitty reply.
-        if buf.windows(3).any(|w| w == b"\x1b[?") && buf.ends_with(b"c") {
+        // Wait for the trailing DA1 response (`\x1b[?...c`) so it never leaks into the first key
+        // read (especially over high-latency SSH links).
+        if let Some(da_pos) = buf.windows(3).position(|w| w == b"\x1b[?")
+            && buf[da_pos + 3..].contains(&b'c')
+        {
             break;
         }
     }
-    false
-}
-
-#[cfg(unix)]
-fn drain_stdin_briefly() {
-    let deadline = Instant::now() + Duration::from_millis(20);
-    let mut tmp = [0u8; 64];
-    while Instant::now() < deadline {
-        let mut pfd = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let ready = unsafe { libc::poll(&raw mut pfd, 1, 5) };
-        if ready <= 0 || (pfd.revents & libc::POLLIN) == 0 {
-            break;
-        }
-        let n = unsafe { libc::read(libc::STDIN_FILENO, tmp.as_mut_ptr().cast(), tmp.len()) };
-        if n <= 0 {
-            break;
-        }
-    }
+    saw_kitty_ok
 }
 
 #[cfg(not(unix))]
@@ -95,7 +88,7 @@ pub fn probe_kitty_graphics() -> bool {
     false
 }
 
-type ImageKey = (String, u32, u64);
+type ImageKey = (String, u64, u32, u64);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OuterPlacement {
@@ -152,16 +145,37 @@ impl KittyGraphicsRenderer {
         }
 
         let mut desired: Vec<(OuterPlacement, Arc<KittyImageData>)> = Vec::new();
-        if !overlay_active && !layout.peeked {
+        if !overlay_active && !layout.peeked && layout.panes_rendered {
+            let occluders: Vec<Rect> = layout
+                .floating_layers
+                .iter()
+                .map(|l| l.outer_rect)
+                .collect();
             for pane in &layout.panes {
                 if let Some(frame) = snap.frames.get(&pane.block_id) {
-                    collect_pane_placements(&pane.block_id, pane.content_rect, &frame.placements, &mut desired);
+                    collect_pane_placements(
+                        &pane.block_id,
+                        pane.content_rect,
+                        &frame.placements,
+                        &occluders,
+                        &mut desired,
+                    );
                 }
             }
-            for layer in &layout.floating_layers {
+            for (idx, layer) in layout.floating_layers.iter().enumerate() {
+                let upper: Vec<Rect> = layout.floating_layers[idx + 1..]
+                    .iter()
+                    .map(|l| l.outer_rect)
+                    .collect();
                 for pane in &layer.panes {
                     if let Some(frame) = snap.frames.get(&pane.block_id) {
-                        collect_pane_placements(&pane.block_id, pane.content_rect, &frame.placements, &mut desired);
+                        collect_pane_placements(
+                            &pane.block_id,
+                            pane.content_rect,
+                            &frame.placements,
+                            &upper,
+                            &mut desired,
+                        );
                     }
                 }
             }
@@ -177,14 +191,22 @@ impl KittyGraphicsRenderer {
             out.write_all(b"\x1b_Ga=d,d=a,q=2\x1b\\")?;
         }
 
-        for (idx, (pl, img)) in desired.iter().enumerate() {
-            let outer_id = self.ensure_uploaded(out, &pl.key, img)?;
-            let pid = (idx + 1) as u32;
-            write!(
-                out,
-                "\x1b[{};{}H\x1b_Ga=p,i={outer_id},p={pid},c={},r={},x={},y={},w={},h={},z={},C=1,q=2\x1b\\",
-                pl.outer_row, pl.outer_col, pl.cols, pl.rows, pl.src_x, pl.src_y, pl.src_w, pl.src_h, pl.z,
-            )?;
+        if !desired.is_empty() {
+            let protected: HashSet<ImageKey> =
+                desired.iter().map(|(pl, _)| pl.key.clone()).collect();
+            // Save/restore outer cursor around CUP + `a=p` so `terminal.show_cursor()` stays on
+            // the pane's actual cursor instead of the last image's top-left cell.
+            out.write_all(b"\x1b7")?;
+            for (idx, (pl, img)) in desired.iter().enumerate() {
+                let outer_id = self.ensure_uploaded(out, &pl.key, img, &protected)?;
+                let pid = (idx + 1) as u32;
+                write!(
+                    out,
+                    "\x1b[{};{}H\x1b_Ga=p,i={outer_id},p={pid},c={},r={},x={},y={},w={},h={},z={},C=1,q=2\x1b\\",
+                    pl.outer_row, pl.outer_col, pl.cols, pl.rows, pl.src_x, pl.src_y, pl.src_w, pl.src_h, pl.z,
+                )?;
+            }
+            out.write_all(b"\x1b8")?;
         }
 
         self.last_placements = desired_meta;
@@ -206,12 +228,21 @@ impl KittyGraphicsRenderer {
         out: &mut W,
         key: &ImageKey,
         img: &KittyImageData,
+        protected: &HashSet<ImageKey>,
     ) -> io::Result<u32> {
         if let Some(&id) = self.uploaded.get(key) {
+            // Refresh LRU recency on hit.
+            if let Some(pos) = self.lru.iter().position(|k| k == key) {
+                self.lru.remove(pos);
+                self.lru.push_back(key.clone());
+            }
             return Ok(id);
         }
         while self.uploaded.len() >= MAX_CACHED_IMAGES {
-            if let Some(old_key) = self.lru.pop_front()
+            let Some(pos) = self.lru.iter().position(|k| !protected.contains(k)) else {
+                break;
+            };
+            if let Some(old_key) = self.lru.remove(pos)
                 && let Some(old_id) = self.uploaded.remove(&old_key)
             {
                 write!(out, "\x1b_Ga=d,d=I,i={old_id},q=2\x1b\\")?;
@@ -230,6 +261,7 @@ fn collect_pane_placements(
     block_id: &str,
     content_rect: Rect,
     placements: &[FramePlacement],
+    occluders: &[Rect],
     out: &mut Vec<(OuterPlacement, Arc<KittyImageData>)>,
 ) {
     if content_rect.width == 0 || content_rect.height == 0 {
@@ -237,9 +269,25 @@ fn collect_pane_placements(
     }
     for p in placements {
         if let Some(clipped) = clip_placement(block_id, content_rect, p) {
+            let pl_rect = Rect::new(
+                clipped.outer_col.saturating_sub(1),
+                clipped.outer_row.saturating_sub(1),
+                clipped.cols.min(u32::from(u16::MAX)) as u16,
+                clipped.rows.min(u32::from(u16::MAX)) as u16,
+            );
+            if occluders.iter().any(|o| rects_overlap(*o, pl_rect)) {
+                continue;
+            }
             out.push((clipped, Arc::clone(&p.image)));
         }
     }
+}
+
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.x < b.x.saturating_add(b.width)
+        && b.x < a.x.saturating_add(a.width)
+        && a.y < b.y.saturating_add(b.height)
+        && b.y < a.y.saturating_add(a.height)
 }
 
 fn clip_placement(block_id: &str, content: Rect, p: &FramePlacement) -> Option<OuterPlacement> {
@@ -264,7 +312,7 @@ fn clip_placement(block_id: &str, content: Rect, p: &FramePlacement) -> Option<O
     let src_h = ((u64::from(p.src_h) * u64::from(vis_rows)) / u64::from(p.rows)).max(1) as u32;
 
     Some(OuterPlacement {
-        key: (block_id.to_owned(), p.image_id, p.image_generation),
+        key: (block_id.to_owned(), p.source_id, p.image_id, p.image_generation),
         outer_col: content.x + left as u16 + 1,
         outer_row: content.y + top as u16 + 1,
         cols: vis_cols,
@@ -315,6 +363,7 @@ mod tests {
             pixels: vec![0; 100 * 200 * 4],
         });
         let p = FramePlacement {
+            source_id: 1,
             image_id: 7,
             placement_id: 1,
             image_generation: 2,

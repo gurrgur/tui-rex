@@ -52,7 +52,7 @@ pub fn install_thread_local_kitty_decoder() -> Result<()> {
     Ok(())
 }
 
-fn configure_kitty_limits(terminal: &mut Terminal) -> Result<()> {
+pub fn configure_kitty_limits(terminal: &mut Terminal) -> Result<()> {
     terminal.set_kitty_image_storage_limit(KITTY_IMAGE_LIMIT)?;
     terminal.set_kitty_image_from_file_allowed(false)?;
     terminal.set_kitty_image_temp_directory(None)?;
@@ -154,6 +154,8 @@ pub struct KittyImageData {
 /// One visible Kitty graphics placement in viewport coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FramePlacement {
+    /// Distinguishes live stream images from background snapshot images and across reconnects.
+    pub source_id: u64,
     pub image_id: u32,
     pub placement_id: u32,
     pub image_generation: u64,
@@ -177,9 +179,11 @@ pub struct FramePlacement {
 pub struct TerminalStream {
     snapshot: SnapshotBuffer,
     parser: ApcParser,
+    stream_nonce: u64,
     terminal: Option<Terminal>,
     pending_bg_job: Option<BackgroundImageJob>,
     bg_placements: Vec<FramePlacement>,
+    bg_base_scrollback_total: u64,
     bg_images_loading: Option<(usize, usize)>,
     search: Option<Search>,
     /// Tracked selection anchor pinned to text (not viewport row/col) so selections survive
@@ -199,9 +203,11 @@ impl TerminalStream {
         Self {
             snapshot: SnapshotBuffer::default(),
             parser: ApcParser::new(nonce),
+            stream_nonce: nonce,
             terminal: None,
             pending_bg_job: None,
             bg_placements: Vec::new(),
+            bg_base_scrollback_total: 0,
             bg_images_loading: None,
             search: None,
             selection_anchor: None,
@@ -635,6 +641,10 @@ impl TerminalStream {
             self.last_alt_screen = new_alt;
             self.bg_images_loading = bg_job.as_ref().map(|j| (0, j.total_images));
             self.bg_placements.clear();
+            self.bg_base_scrollback_total = match terminal.scrollbar() {
+                Ok(bar) if bar.total > bar.len => bar.total.saturating_sub(bar.len),
+                _ => 0,
+            };
             self.pending_bg_job = bg_job;
             self.terminal = Some(terminal);
             tail = rest;
@@ -650,6 +660,7 @@ impl TerminalStream {
         let last_alt_screen = &mut self.last_alt_screen;
         let screen_epoch = &mut self.screen_epoch;
         let mut screen_changed = false;
+        let mut resized = false;
 
         let res = parser.feed_with(live_bytes, |chunk| {
             let value = match chunk {
@@ -672,8 +683,14 @@ impl TerminalStream {
                 }
                 Chunk::Metadata(v) => v,
             };
+            if value["type"].as_str() == Some("resize") {
+                resized = true;
+            }
             apply_apc_metadata(terminal, &value, exit_code, last_resize_px)
         });
+        if resized {
+            self.bg_placements.clear();
+        }
         if screen_changed {
             self.search = None;
             self.selection_anchor = None;
@@ -886,12 +903,14 @@ impl FrameExtractor {
         };
         let (search_total, search_index) = stream.search_stats();
         snapshot.clean()?;
-        let mut placements = self.extract_placements(terminal);
+        let mut placements = self.extract_placements(terminal, stream.stream_nonce);
         if !alt_screen && !stream.bg_placements.is_empty() {
-            let scroll_shift = scrollback_offset.min(i32::MAX as u64) as i32;
+            let new_lines = scrollback_total.saturating_sub(stream.bg_base_scrollback_total);
+            let row_delta = (scrollback_offset as i64).saturating_sub(new_lines as i64);
+            let row_delta = row_delta.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             for p in &stream.bg_placements {
                 let mut shifted = p.clone();
-                shifted.row = shifted.row.saturating_add(scroll_shift);
+                shifted.row = shifted.row.saturating_add(row_delta);
                 if shifted.row + shifted.rows as i32 > 0 && shifted.row < i32::from(row_count) {
                     placements.push(shifted);
                 }
@@ -925,8 +944,13 @@ impl FrameExtractor {
         }))
     }
 
-    fn extract_placements(&mut self, terminal: &Terminal) -> Vec<FramePlacement> {
-        extract_placements_with_cache(terminal, &mut self.placements, &mut self.image_cache)
+    fn extract_placements(&mut self, terminal: &Terminal, source_id: u64) -> Vec<FramePlacement> {
+        extract_placements_with_cache(
+            terminal,
+            source_id,
+            &mut self.placements,
+            &mut self.image_cache,
+        )
     }
 }
 
@@ -934,6 +958,7 @@ impl FrameExtractor {
 /// `image_cache`. Usable both on the host VT thread and on background snapshot decode threads.
 pub fn extract_placements_with_cache(
     terminal: &Terminal,
+    source_id: u64,
     placement_iter: &mut PlacementIterator,
     image_cache: &mut HashMap<(u32, u64), Arc<KittyImageData>>,
 ) -> Vec<FramePlacement> {
@@ -975,6 +1000,7 @@ pub fn extract_placements_with_cache(
             arc
         };
         out.push(FramePlacement {
+            source_id,
             image_id,
             placement_id: p.placement_id().unwrap_or(0),
             image_generation: img_gen,

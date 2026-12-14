@@ -205,6 +205,8 @@ pub struct ComputedLayout {
     pub overlay_scroll: usize,
     /// Drawn from a peeked tab during a pane drag: pane slots are not the active window's.
     pub peeked: bool,
+    /// True when `draw_workspace` actually rendered pane contents (false on disconnect/empty notices).
+    pub panes_rendered: bool,
     /// Rendered dialog identity, primary button, and cancel button.
     pub dialog_buttons: Option<(DialogId, Rect, Rect)>,
     pub context_menu_rect: Option<Rect>,

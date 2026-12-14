@@ -34,7 +34,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const BSU: &[u8] = b"\x1b[?2026h";
@@ -174,6 +174,7 @@ impl TerminalGuard {
             return Ok(());
         }
         self.kitty_enhanced = enter_outer_modes(self.kitty_supported, self.mouse_capture)?;
+        KITTY_GRAPHICS_ACTIVE.store(self.kitty_graphics, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -367,21 +368,25 @@ impl RenderThread {
                 let mut last_notified_seq: u64 = 0;
                 let mut last_clipboard_seq: u64 = 0;
                 let mut kitty_gfx = KittyGraphicsRenderer::new(kitty_graphics);
-                let mut next_wakeup: Option<Duration> = None;
+                let mut next_wakeup: Option<Instant> = None;
                 let (lock, cv) = &*worker_box.inner;
 
                 loop {
                     let (snap, mode, chrome_cfg, pointer, force_clear) = {
                         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while (!guard.dirty || guard.paused) && !guard.shutdown {
-                            if let Some(delay) = next_wakeup
+                            if let Some(deadline) = next_wakeup
                                 && !guard.paused
                             {
+                                let rem = deadline.saturating_duration_since(Instant::now());
+                                if rem.is_zero() {
+                                    break;
+                                }
                                 let (g, timed_out) = cv
-                                    .wait_timeout(guard, delay)
+                                    .wait_timeout(guard, rem)
                                     .unwrap_or_else(|e| e.into_inner());
                                 guard = g;
-                                if timed_out.timed_out() {
+                                if timed_out.timed_out() && !guard.paused {
                                     break;
                                 }
                             } else {
@@ -406,6 +411,7 @@ impl RenderThread {
                         (s, m, c, p, fc)
                     };
 
+                    let now = Instant::now();
                     let spinner_delay = snap
                         .frames
                         .values()
@@ -418,8 +424,8 @@ impl RenderThread {
                         .min()
                         .map(|d| d.max(Duration::from_millis(5)));
                     next_wakeup = match (spinner_delay, restore_delay) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
+                        (Some(a), Some(b)) => Some(now + a.min(b)),
+                        (a, b) => a.or(b).map(|d| now + d),
                     };
 
                     let render_cfg = UiRenderConfig {

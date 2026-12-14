@@ -235,6 +235,7 @@ pub fn draw_workspace(
             );
         }
         _ => {
+            layout.panes_rendered = true;
             draw_dividers(f, &layout.dividers);
             let any_zoomed =
                 snap.zoomed_block_id.is_some() || snap.floating_zoomed_block_id.is_some();

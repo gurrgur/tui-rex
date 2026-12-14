@@ -3874,15 +3874,13 @@ async fn run_block_stream(
         };
 
         let mut bg_img_rx: Option<mpsc::UnboundedReceiver<(Vec<crate::rex::terminal::FramePlacement>, Option<(usize, usize)>)>> = None;
-        let mut bg_img_cancel: Option<Arc<std::sync::atomic::AtomicBool>> = None;
+        let mut _bg_img_cancel: Option<CancelOnDrop> = None;
 
         loop {
             tokio::select! {
                 biased;
                 _ = &mut cancel_rx => {
-                    if let Some(flag) = bg_img_cancel.take() {
-                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
+                    _bg_img_cancel = None;
                     let _ = close_socket_normal(&mut socket).await;
                     return;
                 }
@@ -3914,12 +3912,11 @@ async fn run_block_stream(
                         match feed_res {
                             Ok((ready, job)) => {
                                 if let Some(job) = job {
-                                    if let Some(flag) = bg_img_cancel.take() {
-                                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                                    }
-                                    let (rx, cancel) = spawn_background_image_decoder(job);
+                                    let bg_source_id = welcome.nonce ^ (1u64 << 63);
+                                    let (rx, cancel) =
+                                        spawn_background_image_decoder(job, bg_source_id);
                                     bg_img_rx = Some(rx);
-                                    bg_img_cancel = Some(cancel);
+                                    _bg_img_cancel = Some(cancel);
                                 }
                                 if ready {
                                     let _ = sig_tx.send(StreamSignal::BytesReady {
@@ -3928,9 +3925,7 @@ async fn run_block_stream(
                                 }
                             }
                             Err(err) => {
-                                if let Some(flag) = bg_img_cancel.take() {
-                                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                                }
+                                _bg_img_cancel = None;
                                 let _ = close_socket_normal(&mut socket).await;
                                 let _ = sig_tx.send(StreamSignal::Error {
                                     block_id: block_id.clone(),
@@ -3941,9 +3936,7 @@ async fn run_block_stream(
                         }
                     }
                     Err(err) => {
-                        if let Some(flag) = bg_img_cancel.take() {
-                            flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
+                        _bg_img_cancel = None;
                         if let Some(closed) = err.downcast_ref::<DataClosed>()
                             && closed.is_terminal_ref_error()
                         {
@@ -3970,7 +3963,7 @@ async fn run_block_stream(
                             }
                             if done {
                                 bg_img_rx = None;
-                                bg_img_cancel = None;
+                                _bg_img_cancel = None;
                             }
                             let _ = sig_tx.send(StreamSignal::BytesReady {
                                 block_id: block_id.clone(),
@@ -3978,7 +3971,7 @@ async fn run_block_stream(
                         }
                         None => {
                             bg_img_rx = None;
-                            bg_img_cancel = None;
+                            _bg_img_cancel = None;
                             let mut guard = shared.borrow_mut();
                             if let Some(stream) = guard.stream.as_mut()
                                 && stream.image_loading_progress().is_some()
@@ -4001,13 +3994,22 @@ async fn run_block_stream(
     }
 }
 
+struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Decode heavy Kitty image records from a snapshot on a dedicated OS thread so the host
 /// `LocalSet` never blocks keyboard/mouse input or live VT updates.
 fn spawn_background_image_decoder(
     job: crate::rex::wire::BackgroundImageJob,
+    source_id: u64,
 ) -> (
     mpsc::UnboundedReceiver<(Vec<crate::rex::terminal::FramePlacement>, Option<(usize, usize)>)>,
-    Arc<std::sync::atomic::AtomicBool>,
+    CancelOnDrop,
 ) {
     let (tx, rx) = mpsc::unbounded_channel();
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4023,7 +4025,10 @@ fn spawn_background_image_decoder(
             let Ok(mut decoder) = ghostty_vt::snapshot::Decoder::new(&job.snap_bytes[..job.expected_end]) else {
                 return;
             };
-            if decoder.ready().is_err() {
+            let Ok(term) = decoder.ready() else {
+                return;
+            };
+            if crate::rex::terminal::configure_kitty_limits(term).is_err() {
                 return;
             }
             let Ok(mut placement_iter) = ghostty_vt::kitty::graphics::PlacementIterator::new() else {
@@ -4055,6 +4060,7 @@ fn spawn_background_image_decoder(
                                 .map(|t| {
                                     crate::rex::terminal::extract_placements_with_cache(
                                         t,
+                                        source_id,
                                         &mut placement_iter,
                                         &mut image_cache,
                                     )
@@ -4074,6 +4080,7 @@ fn spawn_background_image_decoder(
                             .map(|t| {
                                 crate::rex::terminal::extract_placements_with_cache(
                                     t,
+                                    source_id,
                                     &mut placement_iter,
                                     &mut image_cache,
                                 )
@@ -4090,7 +4097,7 @@ fn spawn_background_image_decoder(
             }
         });
 
-    (rx, cancel)
+    (rx, CancelOnDrop(cancel))
 }
 
 async fn close_socket_normal(socket: &mut transport::Socket) -> anyhow::Result<()> {
