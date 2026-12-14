@@ -2,7 +2,12 @@
 name = "tui-rex"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+readme = "README.md"
 description = "Herdr-like terminal user interface client for the Rex terminal multiplexer"
+keywords = ["tui", "terminal", "multiplexer", "rex", "ratatui"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 anyhow = "1"
