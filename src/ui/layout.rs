@@ -93,15 +93,13 @@ impl PaneSlot {
     }
 }
 
-/// Mouse feedback the render thread draws (hover highlight + hint, drag preview, tab peek).
+/// Mouse feedback the render thread draws (hover, drag preview, tab peek).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PointerUi {
-    /// Hovered button and its status-bar hint (`Split Pane Right · ctrl+shift+d`).
-    pub hover: Option<(Rect, String)>,
     /// Scrollbar lane under the pointer.
     pub hovered_scrollbar: Option<Rect>,
-    /// Where the pointer is, at least to the pane: that pane's header shows buttons even when it
-    /// isn't focused. A position, so it stays right when the layout changes under the pointer.
+    /// Where the pointer is, at least to the pane and the button or row in it. The renderer works
+    /// out what that is on every frame, so it stays right when the layout changes underneath.
     pub position: Option<(u16, u16)>,
     pub drop: Option<DropPreview>,
     /// Window drawn instead of the active one while a pane drag dwells on its tab (client-local).
@@ -292,6 +290,15 @@ impl DialogId {
 }
 
 impl ComputedLayout {
+    /// Whether `rect` is one of the sidebar's rows.
+    pub fn is_sidebar_row(&self, rect: Rect) -> bool {
+        self.agents_header == Some(rect)
+            || self.sidebar_more.contains(&rect)
+            || self.sidebar_agents.iter().any(|a| a.rect == rect)
+            || self.sidebar_rows.iter().any(|s| s.rect == rect)
+            || self.sidebar_hosts.iter().any(|h| h.rect == rect)
+    }
+
     pub fn pane_for_block(&self, block_id: &str) -> Option<&PaneSlot> {
         for layer in self.floating_layers.iter().rev() {
             if let Some(p) = layer.panes.iter().find(|p| p.block_id == block_id) {

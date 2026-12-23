@@ -1,6 +1,6 @@
 use crate::{
     commands::{Command, key_hint},
-    input::keys::UiMode,
+    input::{keys::UiMode, mouse::hover_target},
     rex::{
         activity::ProgramState,
         host::{ConnectionStatus, HostSnapshot},
@@ -335,7 +335,8 @@ pub fn draw_workspace(
     if layout.status_bar_rect.height > 0 {
         draw_status_bar(f, &mut layout, snap, mode, cfg);
     }
-    draw_pointer(f, &cfg.pointer);
+    let hover = hovered(&layout, snap, mode, cfg);
+    draw_pointer(f, &cfg.pointer, hover.map(|(rect, _)| rect), &layout);
 
     // Overlays draw last and own the outer cursor (e.g., Prompt input bar).
     let overlay_cursor = draw_overlay(
@@ -566,15 +567,42 @@ pub(crate) fn draw_scrollbar_track(
     }
 }
 
+/// What the pointer is on, unless a dialog or a drag has its attention.
+fn hovered(
+    layout: &ComputedLayout,
+    snap: &HostSnapshot,
+    mode: &UiMode,
+    cfg: &UiRenderConfig,
+) -> Option<(Rect, String)> {
+    let (x, y) = cfg.pointer.position?;
+    if mode.is_overlay() || cfg.pointer.drop.is_some() {
+        return None;
+    }
+    hover_target(layout, snap, x, y)
+}
+
 /// Hover highlight and drag preview, drawn over the workspace (below overlays).
-fn draw_pointer(f: &mut RatatuiFrame<'_>, pointer: &PointerUi) {
+fn draw_pointer(
+    f: &mut RatatuiFrame<'_>,
+    pointer: &PointerUi,
+    hover: Option<Rect>,
+    layout: &ComputedLayout,
+) {
     let buf = f.buffer_mut();
     let area = *buf.area();
     let clip = |r: Rect| r.intersection(area);
-    if let Some((r, _)) = &pointer.hover {
-        for p in clip(*r).positions() {
+    if let Some(r) = hover {
+        // Sidebar rows are wide: a hint of a highlight is enough, and their colours mean something.
+        // The active session keeps its stronger one.
+        let row = layout.is_sidebar_row(r);
+        let active = theme().active().bg;
+        for p in clip(r).positions() {
             if let Some(cell) = buf.cell_mut(p) {
-                cell.set_style(theme().hover());
+                if !row {
+                    cell.set_style(theme().hover());
+                } else if Some(cell.bg) != active {
+                    cell.set_style(theme().row_hover());
+                }
             }
         }
     }
@@ -1090,9 +1118,9 @@ fn draw_status_bar(
                 theme().danger_badge()
             },
         ));
-    } else if let Some((_, hint)) = &cfg.pointer.hover {
+    } else if let Some((_, hint)) = hovered(layout, snap, mode, cfg) {
         spans.push(Span::styled(
-            format!(" {} ", sanitize_label(hint, 120)),
+            format!(" {} ", sanitize_label(&hint, 120)),
             theme().bar(),
         ));
     } else if let Some(notice) = snap.notice.as_deref() {
@@ -1492,6 +1520,62 @@ mod pointer_tests {
     }
 
     #[test]
+    fn hover_stays_under_the_pointer_when_sidebar_rows_move() {
+        let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
+        snap.status = ConnectionStatus::Connected;
+        snap.sessions = vec![crate::rex::state::SessionItem {
+            session_id: "s1".into(),
+            label: "work".into(),
+            active: false,
+            state: ProgramState::Idle,
+            attention_state: None,
+            blocked_kind: None,
+            progress: None,
+            unseen_bell: false,
+            attention_count: 0,
+        }];
+        snap.goto_entries = vec![crate::rex::activity::GotoEntry {
+            block_label: "pi".into(),
+            app_name: Some("pi".into()),
+            ..Default::default()
+        }];
+        // Rows with the hover look, given the pointer's row.
+        let hovered = |y: u16, agents_collapsed| -> Vec<u16> {
+            let cfg = UiRenderConfig {
+                chrome: ChromeLayoutConfig {
+                    sidebar_visible: true,
+                    sidebar_width: 20,
+                    sidebar_auto_collapse_cols: 0,
+                    pane_headers: PaneHeaderMode::Always,
+                    pane_scrollbars: true,
+                    agents_collapsed,
+                },
+                tab_numbers: true,
+                truecolor: true,
+                icons: IconSet::Unicode,
+                pointer: PointerUi {
+                    position: Some((5, y)),
+                    ..Default::default()
+                },
+            };
+            let mut term = Terminal::new(TestBackend::new(100, 12)).unwrap();
+            term.draw(|f| {
+                draw_workspace(f, &snap, &UiMode::Terminal, &cfg);
+            })
+            .unwrap();
+            let look = theme().row_hover().add_modifier;
+            (0..12)
+                .filter(|&y| term.backend().buffer()[(5, y)].modifier.contains(look))
+                .collect()
+        };
+        assert_eq!(hovered(1, false), [1], "sessions highlight too");
+        // The heading was clicked: it moves down and the pointer is on nothing.
+        assert_eq!(hovered(9, false), [9]);
+        assert!(hovered(9, true).is_empty());
+        assert_eq!(hovered(10, true), [10]);
+    }
+
+    #[test]
     fn failed_first_connection_shows_reason_endpoint_and_keys() {
         let mut snap = HostSnapshot::initial("ws://nowhere:1".into());
         snap.status = ConnectionStatus::Reconnecting("connection refused".into());
@@ -1566,7 +1650,7 @@ mod pointer_tests {
 
         let btn = lay.palette_btns[0];
         let hover = PointerUi {
-            hover: Some((btn, "Show All Commands".into())),
+            position: Some((btn.x, btn.y)),
             ..Default::default()
         };
         term.draw(|f| {
@@ -1777,7 +1861,6 @@ mod pointer_tests {
             pointer,
         };
         let peek = PointerUi {
-            hover: Some((Rect::new(70, 5, 2, 1), "Split Pane Right".into())),
             drop: Some(DropPreview {
                 rect: Rect::new(60, 3, 30, 10),
                 marker: false,
@@ -1786,7 +1869,7 @@ mod pointer_tests {
             }),
             peek_window: Some("w2".into()),
             hovered_scrollbar: None,
-            position: None,
+            position: Some((70, 5)),
         };
         for (w, h) in [(100, 30), (40, 10), (12, 4), (1, 1)] {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();

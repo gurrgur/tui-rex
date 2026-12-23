@@ -117,7 +117,7 @@ accent = "#ff8800"         # override any color: "#rrggbb", 0-255 or a name
 
 `auto` uses `dark` or `light` to match the terminal's background, and `terminal` (the terminal's own 16 colors) when the terminal doesn't report it.
 
-Theme colors: `bg`, `text`, `dim`, `border`, `accent`, `active_bg`, `active_text`, `hover_bg`, `bar_bg`, `bar_text`, `button_bg`, `button_text`, `success`, `warning`, `error`, `badge_text`, `danger_bg`, `danger_text`, `selection_bg`, `selection_text`, `scroll_track`, `scroll_thumb`, `scroll_thumb_focused`, `drop_valid`, `drop_invalid`. They apply to what `tui-rex` draws; programs in panes keep their own colors.
+Theme colors: `bg`, `text`, `dim`, `border`, `accent`, `active_bg`, `active_text`, `hover_bg`, `row_hover_bg`, `bar_bg`, `bar_text`, `button_bg`, `button_text`, `success`, `warning`, `error`, `badge_text`, `danger_bg`, `danger_text`, `selection_bg`, `selection_text`, `scroll_track`, `scroll_thumb`, `scroll_thumb_focused`, `drop_valid`, `drop_invalid`. They apply to what `tui-rex` draws; programs in panes keep their own colors.
 
 The last viewed server, session and tab are stored in `~/.local/state/tui-rex/state.json` (or `$XDG_STATE_HOME/tui-rex/state.json`).
 

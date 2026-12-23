@@ -61,8 +61,10 @@ roles! {
     /// The selected row, active tab and focused pane header.
     active_bg,
     active_text,
-    /// Whatever clickable thing is under the pointer (with `active_text`).
+    /// The button under the pointer (with `active_text`).
     hover_bg,
+    /// The sidebar row under the pointer, which keeps its text colours.
+    row_hover_bg,
     /// Tab bar, status bar and the headers of unfocused panes.
     bar_bg,
     bar_text,
@@ -97,6 +99,8 @@ static TERMINAL: Theme = Theme {
     active_bg: Color::DarkGray,
     active_text: Color::White,
     hover_bg: Color::Indexed(244),
+    // Unknown background: `row_hover` underlines instead.
+    row_hover_bg: Color::Reset,
     bar_bg: Color::Black,
     bar_text: Color::Gray,
     button_bg: Color::DarkGray,
@@ -127,6 +131,7 @@ const DARK: Theme = Theme {
     active_bg: rgb(0x45454b),
     active_text: rgb(0xffffff),
     hover_bg: rgb(0x5a5a61),
+    row_hover_bg: rgb(0x323237),
     bar_bg: rgb(0x2e2e32),
     bar_text: rgb(0xc0c0c5),
     button_bg: rgb(0x3d3d42),
@@ -155,6 +160,7 @@ const LIGHT: Theme = Theme {
     active_bg: rgb(0xd6d6da),
     active_text: rgb(0x1a1a1e),
     hover_bg: rgb(0xc4c4c9),
+    row_hover_bg: rgb(0xe8e8eb),
     bar_bg: rgb(0xebebed),
     bar_text: rgb(0x505056),
     button_bg: rgb(0xdedee2),
@@ -248,6 +254,14 @@ impl Theme {
 
     pub fn hover(&self) -> Style {
         Style::new().fg(self.active_text).bg(self.hover_bg)
+    }
+
+    /// Changes only the background, or underlines where that isn't known.
+    pub fn row_hover(&self) -> Style {
+        match self.row_hover_bg {
+            Color::Reset => Style::new().add_modifier(Modifier::UNDERLINED),
+            bg => Style::new().bg(bg),
+        }
     }
 
     /// Bold section heading.
@@ -362,6 +376,9 @@ mod tests {
                 ("bar", t.bar_text, t.bar_bg, 4.5),
                 ("bar warning", t.warning, t.bar_bg, 4.5),
                 ("bar error", t.error, t.bar_bg, 4.5),
+                ("row hover", t.text, t.row_hover_bg, 4.5),
+                ("row hover dim", t.dim, t.row_hover_bg, 4.0),
+                ("row hover warning", t.warning, t.row_hover_bg, 4.5),
                 ("hover", t.active_text, t.hover_bg, 4.5),
                 ("button", t.button_text, t.button_bg, 4.5),
                 ("accent badge", t.badge_text, t.accent, 4.5),

@@ -94,6 +94,10 @@ pub struct MouseController {
     pointer_dirty: bool,
     /// Last click `(when, target key)`, for double-click detection.
     last_click: Option<(Instant, String)>,
+    /// What the pointer was on after its last move.
+    last_hover: Option<(Rect, String)>,
+    /// Position the renderer knows.
+    sent_position: Option<(u16, u16)>,
     /// `(host, view revision)` the hover was computed against.
     last_view: Option<(String, u64)>,
 }
@@ -149,7 +153,10 @@ impl MouseController {
 
     /// Pointer feedback changed since the last call (send it to the render thread).
     pub fn take_pointer(&mut self) -> Option<PointerUi> {
-        std::mem::take(&mut self.pointer_dirty).then(|| self.pointer.clone())
+        std::mem::take(&mut self.pointer_dirty).then(|| {
+            self.sent_position = self.pointer.position;
+            self.pointer.clone()
+        })
     }
 
     fn set_pointer(&mut self, pointer: PointerUi) {
@@ -159,9 +166,10 @@ impl MouseController {
         }
     }
 
+    /// Redraw when the pointer moved onto something else.
     fn set_hover(&mut self, hover: Option<(Rect, String)>) {
-        if self.pointer.hover != hover {
-            self.pointer.hover = hover;
+        if self.last_hover != hover {
+            self.last_hover = hover;
             self.pointer_dirty = true;
         }
     }
@@ -228,7 +236,6 @@ impl MouseController {
         let view = (snap.host_id.clone(), snap.view_revision);
         if self.last_view.as_ref() != Some(&view) {
             self.last_view = Some(view);
-            self.set_hover(None);
             self.set_scrollbar_hover(None);
             // Which pane is under the pointer may have changed.
             self.pointer_dirty |= self.pointer.position.is_some();
@@ -258,8 +265,20 @@ impl MouseController {
         if layout.peeked && !self.is_dragging() && matches!(event.kind, MouseEventKind::Down(_)) {
             return MouseOutcome::None;
         }
+        // Moves within a button or row aren't worth a frame, but a click may change what is there.
+        if matches!(event.kind, MouseEventKind::Down(_) | MouseEventKind::Up(_))
+            && !self.is_dragging()
+            && self.sent_position != Some((col, row))
+        {
+            self.pointer.position = Some((col, row));
+            self.pointer_dirty = true;
+        }
         if router.mode().is_overlay() {
-            self.set_hover(None);
+            if matches!(event.kind, MouseEventKind::Moved) {
+                // For when the overlay closes.
+                self.pointer.position = Some((col, row));
+                self.pointer_dirty = true;
+            }
             let track = if router.mode().has_scroll_list() {
                 let dragging_sb = matches!(self.drag, Some(ActiveDrag::ListScrollbar { .. }));
                 layout
@@ -1548,8 +1567,8 @@ fn header_button_command(b: HeaderButton) -> Command {
     }
 }
 
-/// The button under the pointer and its status-bar hint.
-fn hover_target(
+/// The button or row under the pointer and its status-bar hint.
+pub(crate) fn hover_target(
     layout: &ComputedLayout,
     snap: &HostSnapshot,
     col: u16,
@@ -1567,6 +1586,18 @@ fn hover_target(
             *r,
             command_hint(Command::SessionNew, &Target::Focused, snap),
         ));
+    }
+    if let Some(h) = layout.sidebar_hosts.iter().find(|h| hit(&h.rect)) {
+        let group = snap.host_groups.iter().find(|g| g.host_id == h.host_id)?;
+        let verb = if group.collapsed {
+            "Expand"
+        } else {
+            "Collapse"
+        };
+        return Some((h.rect, format!("{verb} {}", group.label)));
+    }
+    if let Some(row) = layout.sidebar_rows.iter().find(|r| hit(&r.rect)) {
+        return Some((row.rect, session_hint(snap, &row.host_id, &row.session_id)?));
     }
     if let Some(a) = layout.sidebar_agents.iter().find(|a| hit(&a.rect)) {
         return Some((a.rect, a.description.clone()));
@@ -1608,6 +1639,20 @@ fn hover_target(
     let &(b, r) = buttons.find(|(_, r)| hit(r))?;
     let target = block_target(snap, &pane.block_id);
     Some((r, command_hint(header_button_command(b), &target, snap)))
+}
+
+/// Untruncated session name, and its state if it has one.
+fn session_hint(snap: &HostSnapshot, host_id: &str, session_id: &str) -> Option<String> {
+    let sessions = snap
+        .host_groups
+        .iter()
+        .find(|g| g.host_id == host_id)
+        .map_or(&snap.sessions, |g| &g.sessions);
+    let s = sessions.iter().find(|s| s.session_id == session_id)?;
+    Some(match s.state.short_word() {
+        "" => s.label.clone(),
+        state => format!("{} · {state}", s.label),
+    })
 }
 
 /// Status-bar hint for a command button: `Split Pane Right · ctrl+shift+d`.
@@ -1711,10 +1756,9 @@ mod tests {
             &mut router,
         );
         let pointer = mouse.take_pointer().expect("hover changed");
-        assert_eq!(
-            pointer.hover.as_ref().map(|(_, h)| h.as_str()),
-            Some("Split Pane Right")
-        );
+        assert_eq!(pointer.position, Some((r.x, r.y)));
+        let (_, hint) = hover_target(&layout, &snap, r.x, r.y).unwrap();
+        assert_eq!(hint, "Split Pane Right");
         assert!(
             mouse.take_pointer().is_none(),
             "unchanged hover is not resent"
@@ -1869,7 +1913,8 @@ mod tests {
         };
         moved(&mut mouse, r.x, r.y);
         let pointer = mouse.take_pointer().expect("entered a pane");
-        assert_eq!(pointer.hover.map(|(rect, _)| rect), Some(r));
+        assert_eq!(pointer.position, Some((r.x, r.y)));
+        assert_eq!(mouse.last_hover.as_ref().map(|(rect, _)| *rect), Some(r));
         moved(&mut mouse, 5, 5);
         mouse.take_pointer();
         moved(&mut mouse, 6, 6);
@@ -2063,7 +2108,9 @@ mod tests {
             &mut router,
         );
         let p = mouse.take_pointer().unwrap();
-        assert_eq!(p.hover.map(|(_, h)| h), Some("Close Tab · w2".into()));
+        let (x, y) = p.position.unwrap();
+        let (_, hint) = hover_target(&layout, &snap, x, y).unwrap();
+        assert_eq!(hint, "Close Tab · w2");
         assert!(closes(mouse.handle_mouse(
             left(MouseEventKind::Down(MouseButton::Left), 11, 0),
             &layout,
