@@ -1,6 +1,10 @@
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -460,7 +464,8 @@ struct SeenRecord {
 pub struct ActivityStore {
     blocks: HashMap<String, BlockActivityData>,
     seen_done: HashMap<(String, String), SeenRecord>,
-    done_ttl: Option<Duration>,
+    /// Seconds until an unseen `Done` fades; 0 = never. Shared with the live settings.
+    pub done_ttl_secs: Arc<AtomicU64>,
 }
 
 impl ActivityStore {
@@ -468,7 +473,7 @@ impl ActivityStore {
         Self {
             blocks: HashMap::new(),
             seen_done: HashMap::new(),
-            done_ttl: (done_badge_ttl_secs > 0).then(|| Duration::from_secs(done_badge_ttl_secs)),
+            done_ttl_secs: Arc::new(AtomicU64::new(done_badge_ttl_secs)),
         }
     }
 
@@ -730,9 +735,8 @@ impl ActivityStore {
         if !rec.live {
             return false;
         }
-        if let Some(ttl) = self.done_ttl
-            && now.saturating_duration_since(rec.observed_at) >= ttl
-        {
+        let ttl = self.done_ttl_secs.load(Ordering::Relaxed);
+        if ttl > 0 && now.saturating_duration_since(rec.observed_at) >= Duration::from_secs(ttl) {
             return false;
         }
         match self

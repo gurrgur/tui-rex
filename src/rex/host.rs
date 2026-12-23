@@ -1,5 +1,6 @@
 use crate::{
     clipboard,
+    config::Config,
     rex::{
         activity::{
             BlockEvent, GotoEntry, ProgramState, StatusRecord, parse_block_event,
@@ -46,7 +47,10 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -438,6 +442,37 @@ pub enum HostCommand {
     Shutdown,
 }
 
+/// Settings every host thread reads when it needs them, so changes apply at once.
+#[derive(Debug)]
+pub struct HostSettings {
+    /// Start a missing local server (only where `HostConfig::autostart` allows it).
+    pub autostart: AtomicBool,
+    pub done_badge_ttl_secs: Arc<AtomicU64>,
+    pub osc52_clipboard: AtomicBool,
+    pub osc52_max_bytes: AtomicUsize,
+}
+
+impl HostSettings {
+    pub fn new(cfg: &Config) -> Arc<Self> {
+        let out = Self {
+            autostart: AtomicBool::default(),
+            done_badge_ttl_secs: Arc::default(),
+            osc52_clipboard: AtomicBool::default(),
+            osc52_max_bytes: AtomicUsize::default(),
+        };
+        out.update(cfg);
+        Arc::new(out)
+    }
+
+    pub fn update(&self, cfg: &Config) {
+        self.autostart.store(cfg.connection.autostart, Relaxed);
+        self.done_badge_ttl_secs
+            .store(cfg.ui.done_badge_ttl_secs, Relaxed);
+        self.osc52_clipboard.store(cfg.ui.osc52_clipboard, Relaxed);
+        self.osc52_max_bytes.store(cfg.ui.osc52_max_bytes, Relaxed);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HostConfig {
     pub host_id: String,
@@ -458,9 +493,7 @@ pub struct HostConfig {
     pub shortcut_specs: Vec<String>,
     /// One-time status notice shown on start (config warnings, legacy-terminal limits).
     pub startup_notice: Option<String>,
-    pub done_badge_ttl_secs: u64,
-    pub osc52_clipboard: bool,
-    pub osc52_max_bytes: usize,
+    pub settings: Arc<HostSettings>,
     pub client_label: String,
 }
 
@@ -705,7 +738,12 @@ async fn run_host_loop(
             );
         }
 
-        if let Err(err) = transport::ensure_local_server(&config.endpoint, config.autostart).await {
+        if let Err(err) = transport::ensure_local_server(
+            &config.endpoint,
+            config.autostart && config.settings.autostart.load(Relaxed),
+        )
+        .await
+        {
             publish_status(
                 &snapshot_tx,
                 &config.host_id,
@@ -889,7 +927,7 @@ async fn run_connected_session(
     is_passive: &mut bool,
 ) -> bool {
     let api_revision = client.welcome().api_revision;
-    let mut state = HostState::new(config.done_badge_ttl_secs);
+    let mut state = HostState::sharing_ttl(Arc::clone(&config.settings.done_badge_ttl_secs));
     let mut input_queue = InputQueue::new();
     let mut bootstrap_tickets: HashMap<String, String> = HashMap::new();
     let mut active_streams: HashMap<String, ActiveStreamTask> = HashMap::new();
@@ -1570,8 +1608,8 @@ async fn run_connected_session(
                             Ok((content, upstream_truncated)) => {
                                 let outcome = clipboard::dispatch_clipboard(
                                     content,
-                                    config.osc52_clipboard,
-                                    config.osc52_max_bytes,
+                                    config.settings.osc52_clipboard.load(Relaxed),
+                                    config.settings.osc52_max_bytes.load(Relaxed),
                                     upstream_truncated,
                                 );
                                 if let Some(osc52) = outcome.osc52_text {
@@ -3500,8 +3538,8 @@ async fn handle_control_event(
                 {
                     let outcome = clipboard::dispatch_clipboard(
                         text,
-                        config.osc52_clipboard,
-                        config.osc52_max_bytes,
+                        config.settings.osc52_clipboard.load(Relaxed),
+                        config.settings.osc52_max_bytes.load(Relaxed),
                         false,
                     );
                     if let Some(osc52) = outcome.osc52_text {
@@ -4723,9 +4761,7 @@ mod tests {
             preferred_window: None,
             shortcut_specs: vec![],
             startup_notice: None,
-            done_badge_ttl_secs: 0,
-            osc52_clipboard: false,
-            osc52_max_bytes: 0,
+            settings: HostSettings::new(&Config::default()),
             client_label: "test".into(),
         };
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();

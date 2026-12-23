@@ -13,17 +13,19 @@ use tui_rex::{
         mouse::{MouseController, MouseOutcome},
     },
     rex::{
-        host::{HostCommand, HostConfig, HostSnapshot},
+        host::{HostCommand, HostConfig, HostSettings, HostSnapshot},
         manager::HostManager,
         transport::resolve_endpoint,
     },
     state_store::UiStateStore,
     ui::{
         icons::IconSet,
+        kitty_gfx::ImageProtocol,
         layout::{ChromeLayoutConfig, PaneHeaderMode, find_neighbor_block},
         theme::{Theme, set_theme},
         thread::{
-            RenderMailbox, RenderThread, TerminalGuard, query_cell_px, restore_outer_terminal,
+            RenderMailbox, RenderSettings, RenderThread, TerminalGuard, query_cell_px,
+            restore_outer_terminal,
         },
     },
 };
@@ -135,8 +137,7 @@ fn main() -> Result<()> {
         endpoint.clone()
     };
 
-    let probe = cfg.ui.image_protocol == "auto" || cfg.theme.name == "auto";
-    let mut guard = TerminalGuard::enter(cfg.ui.mouse_capture, probe)?;
+    let mut guard = TerminalGuard::enter(cfg.ui.mouse_capture)?;
     set_theme(Theme::from_config(
         &cfg.theme,
         truecolor,
@@ -155,7 +156,7 @@ fn main() -> Result<()> {
             host_id: "local".to_owned(),
             host_label: primary_label,
             endpoint: endpoint.clone(),
-            autostart: cfg.connection.autostart,
+            autostart: true,
             discover_hosts: true,
             passive: false,
             preferred_session,
@@ -163,28 +164,21 @@ fn main() -> Result<()> {
             preferred_window,
             shortcut_specs,
             startup_notice: (!warnings.is_empty()).then(|| warnings.join(" · ")),
-            done_badge_ttl_secs: cfg.ui.done_badge_ttl_secs,
-            osc52_clipboard: cfg.ui.osc52_clipboard,
-            osc52_max_bytes: cfg.ui.osc52_max_bytes,
+            settings: HostSettings::new(&cfg),
             client_label,
         },
         persisted.last_host_id.clone(),
     );
 
-    let image_protocol =
-        tui_rex::ui::kitty_gfx::ImageProtocol::resolve(&cfg.ui.image_protocol, guard.caps());
-    guard.set_kitty_graphics_active(image_protocol == tui_rex::ui::kitty_gfx::ImageProtocol::Kitty);
+    let settings = render_settings(&cfg, &guard);
+    guard.set_kitty_graphics_active(settings.image_protocol == ImageProtocol::Kitty);
 
     let (vp_tx, vp_rx) = mpsc::unbounded_channel::<ViewportUpdate>();
     let mut render = RenderThread::spawn(
         manager.latest(),
         chrome,
-        cfg.ui.tab_numbers,
-        cfg.ui.forward_notifications,
-        cfg.ui.terminal_title,
+        settings,
         truecolor,
-        image_protocol,
-        IconSet::parse(&cfg.ui.icons),
         move |rects| {
             let _ = vp_tx.send((rects, query_cell_px()));
         },
@@ -235,6 +229,16 @@ fn main() -> Result<()> {
     drop(guard);
     manager.shutdown_with_timeout(Duration::from_secs(1));
     res
+}
+
+fn render_settings(cfg: &Config, guard: &TerminalGuard) -> RenderSettings {
+    RenderSettings {
+        tab_numbers: cfg.ui.tab_numbers,
+        forward_notifications: cfg.ui.forward_notifications,
+        terminal_title: cfg.ui.terminal_title,
+        image_protocol: ImageProtocol::resolve(&cfg.ui.image_protocol, guard.caps()),
+        icons: IconSet::parse(&cfg.ui.icons),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

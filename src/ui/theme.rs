@@ -8,18 +8,18 @@ use ratatui::{
     style::{Color, Modifier, Style},
     widgets::{Block, Clear},
 };
-use std::sync::OnceLock;
+use std::sync::RwLock;
 
-static THEME: OnceLock<Theme> = OnceLock::new();
+static THEME: RwLock<&Theme> = RwLock::new(&TERMINAL);
 
-/// Set the theme once at startup, before anything is drawn.
+/// Change the theme; the next frame uses it. Leaks a few bytes, once per change the user makes.
 pub fn set_theme(theme: Theme) {
-    let _ = THEME.set(theme);
+    *THEME.write().unwrap_or_else(|e| e.into_inner()) = Box::leak(Box::new(theme));
 }
 
 /// The active theme.
 pub fn theme() -> &'static Theme {
-    THEME.get_or_init(|| TERMINAL)
+    *THEME.read().unwrap_or_else(|e| e.into_inner())
 }
 
 macro_rules! roles {
@@ -88,7 +88,7 @@ roles! {
 }
 
 /// The terminal's own colours, for terminals whose background is unknown or unusual.
-const TERMINAL: Theme = Theme {
+static TERMINAL: Theme = Theme {
     bg: Color::Reset,
     text: Color::Reset,
     dim: Color::DarkGray,
@@ -187,14 +187,11 @@ impl Theme {
         truecolor: bool,
         background: Option<(u8, u8, u8)>,
     ) -> Result<Self> {
-        let mut theme = match cfg.name.as_str() {
-            "auto" => match background {
-                Some((r, g, b)) => {
-                    let luma = 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b);
-                    if luma > 127_500 { LIGHT } else { DARK }
-                }
-                None => TERMINAL,
-            },
+        let name = match cfg.name.as_str() {
+            "auto" => Self::matching(background),
+            name => name,
+        };
+        let mut theme = match name {
             "terminal" => TERMINAL,
             "dark" => DARK,
             "light" => LIGHT,
@@ -214,6 +211,17 @@ impl Theme {
             Color::Rgb(r, g, b) => rgb_to_color(u32::from_be_bytes([0, r, g, b]), truecolor),
             c => c,
         }))
+    }
+
+    /// The theme `auto` picks for a terminal with this background.
+    pub fn matching(background: Option<(u8, u8, u8)>) -> &'static str {
+        match background {
+            Some((r, g, b)) => {
+                let luma = 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b);
+                if luma > 127_500 { "light" } else { "dark" }
+            }
+            None => "terminal",
+        }
     }
 
     /// The one "active" look shared by the active session row, active tab and focused pane header.

@@ -5,10 +5,14 @@ use rexrs::api::{
 };
 use std::time::{Duration, Instant};
 use tui_rex::{
+    config::Config,
     input::keys::key_event_to_rex_payload,
     rex::{
         activity::{BlockedKind, ProgramState, TerminalProgress},
-        host::{ConnectionStatus, HostCommand, HostConfig, HostHandle, HostSnapshot, YankScope},
+        host::{
+            ConnectionStatus, HostCommand, HostConfig, HostHandle, HostSettings, HostSnapshot,
+            YankScope,
+        },
         transport::{ControlClient, connect_control, default_local_endpoint, default_socket_path},
     },
 };
@@ -70,9 +74,7 @@ async fn run_roundtrip(endpoint: &str, session_id: &str) -> Result<(), String> {
         preferred_window: None,
         shortcut_specs: vec!["ctrl+b".to_owned()],
         startup_notice: None,
-        done_badge_ttl_secs: 3600,
-        osc52_clipboard: true,
-        osc52_max_bytes: 65_536,
+        settings: HostSettings::new(&Config::default()),
         client_label: "tui-rex-m1-test".to_owned(),
     });
 
@@ -213,9 +215,7 @@ async fn run_m2_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         preferred_window: None,
         shortcut_specs: vec!["ctrl+b".to_owned()],
         startup_notice: None,
-        done_badge_ttl_secs: 3600,
-        osc52_clipboard: true,
-        osc52_max_bytes: 65_536,
+        settings: HostSettings::new(&Config::default()),
         client_label: "tui-rex-m2-test".to_owned(),
     });
 
@@ -412,9 +412,7 @@ async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         preferred_window: None,
         shortcut_specs: vec!["ctrl+b".to_owned()],
         startup_notice: None,
-        done_badge_ttl_secs: 3600,
-        osc52_clipboard: true,
-        osc52_max_bytes: 65_536,
+        settings: HostSettings::new(&Config::default()),
         client_label: "tui-rex-m3-test".to_owned(),
     });
 
@@ -602,9 +600,7 @@ async fn run_m4_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         preferred_window: None,
         shortcut_specs: vec!["ctrl+b".to_owned()],
         startup_notice: None,
-        done_badge_ttl_secs: 3600,
-        osc52_clipboard: true,
-        osc52_max_bytes: 65_536,
+        settings: HostSettings::new(&Config::default()),
         client_label: "tui-rex-m4-test".to_owned(),
     });
 
@@ -847,9 +843,7 @@ async fn run_reconnect_flow(sock: &std::path::Path, session_id: &str) -> Result<
         preferred_window: None,
         shortcut_specs: vec![],
         startup_notice: None,
-        done_badge_ttl_secs: 3600,
-        osc52_clipboard: true,
-        osc52_max_bytes: 65_536,
+        settings: HostSettings::new(&Config::default()),
         client_label: "tui-rex-reconnect-test".to_owned(),
     });
 
@@ -940,9 +934,7 @@ async fn run_preview_flow(endpoint: &str, session_id: &str) -> Result<(), String
         preferred_window: None,
         shortcut_specs: vec![],
         startup_notice: None,
-        done_badge_ttl_secs: 3600,
-        osc52_clipboard: true,
-        osc52_max_bytes: 65_536,
+        settings: HostSettings::new(&Config::default()),
         client_label: "tui-rex-preview-test".to_owned(),
     });
     let result = async {

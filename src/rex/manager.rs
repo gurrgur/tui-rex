@@ -364,9 +364,7 @@ impl HostManager {
                     preferred_window: None,
                     shortcut_specs: self.base_config.shortcut_specs.clone(),
                     startup_notice: None,
-                    done_badge_ttl_secs: self.base_config.done_badge_ttl_secs,
-                    osc52_clipboard: self.base_config.osc52_clipboard,
-                    osc52_max_bytes: self.base_config.osc52_max_bytes,
+                    settings: Arc::clone(&self.base_config.settings),
                     client_label: self.base_config.client_label.clone(),
                 };
                 let handle = HostHandle::spawn_with_wake(cfg, Some(self.wake_tx.clone()));

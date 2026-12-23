@@ -4,6 +4,7 @@ use crate::rex::activity::{
 use rexrs::api::session::{LayerBlock, Session, ViewLayoutNode, ViewResponse, Window};
 use std::{
     collections::{HashMap, HashSet},
+    sync::{Arc, atomic::AtomicU64},
     time::Instant,
 };
 
@@ -240,6 +241,13 @@ impl Default for HostState {
 }
 
 impl HostState {
+    /// Unseen `Done` badges fade after `ttl_secs`, which may change later.
+    pub fn sharing_ttl(ttl_secs: Arc<AtomicU64>) -> Self {
+        let mut state = Self::new(0);
+        state.activity.done_ttl_secs = ttl_secs;
+        state
+    }
+
     pub fn new(done_badge_ttl_secs: u64) -> Self {
         Self {
             client_id: String::new(),

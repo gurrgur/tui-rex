@@ -141,7 +141,7 @@ pub struct TerminalGuard {
 }
 
 impl TerminalGuard {
-    pub fn enter(mouse_capture: bool, probe: bool) -> Result<Self> {
+    pub fn enter(mouse_capture: bool) -> Result<Self> {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             restore_outer_terminal();
@@ -154,7 +154,7 @@ impl TerminalGuard {
             save_title();
             let keyboard = supports_keyboard_enhancement();
             // Don't ask a terminal that just failed to answer, nor read replies from a pipe.
-            let caps = if probe && keyboard.is_ok() && io::stdin().is_terminal() {
+            let caps = if keyboard.is_ok() && io::stdin().is_terminal() {
                 probe_terminal()
             } else {
                 TerminalCaps::default()
@@ -236,10 +236,21 @@ fn enter_outer_modes(kitty_supported: bool, mouse_capture: bool) -> Result<bool>
     Ok(false)
 }
 
+/// Settings the render thread applies from the next frame on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RenderSettings {
+    pub tab_numbers: bool,
+    pub forward_notifications: bool,
+    pub terminal_title: bool,
+    pub image_protocol: ImageProtocol,
+    pub icons: IconSet,
+}
+
 struct MailboxInner {
     snapshot: HostSnapshot,
     mode: UiMode,
     chrome: ChromeLayoutConfig,
+    settings: RenderSettings,
     pointer: PointerUi,
     force_clear: bool,
     paused: bool,
@@ -255,13 +266,18 @@ pub struct RenderMailbox {
 }
 
 impl RenderMailbox {
-    pub fn new(initial: HostSnapshot, chrome: ChromeLayoutConfig) -> Self {
+    pub fn new(
+        initial: HostSnapshot,
+        chrome: ChromeLayoutConfig,
+        settings: RenderSettings,
+    ) -> Self {
         Self {
             inner: Arc::new((
                 Mutex::new(MailboxInner {
                     snapshot: initial,
                     mode: UiMode::Terminal,
                     chrome,
+                    settings,
                     pointer: PointerUi::default(),
                     force_clear: false,
                     paused: false,
@@ -328,6 +344,15 @@ impl RenderMailbox {
         }
     }
 
+    /// Apply settings, and redraw everything because the theme may have changed too.
+    pub fn set_settings(&self, settings: RenderSettings) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.settings = settings;
+        guard.dirty = true;
+        cv.notify_all();
+    }
+
     pub fn request_full_repaint(&self) {
         let (lock, cv) = &*self.inner;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -375,15 +400,11 @@ impl RenderThread {
     pub fn spawn(
         initial: HostSnapshot,
         chrome: ChromeLayoutConfig,
-        tab_numbers: bool,
-        forward_notifications: bool,
-        set_title: bool,
+        settings: RenderSettings,
         truecolor: bool,
-        image_protocol: ImageProtocol,
-        icons: IconSet,
         on_pane_viewports: impl Fn(HashMap<String, (u16, u16)>) + Send + 'static,
     ) -> Result<Self> {
-        let mailbox = RenderMailbox::new(initial, chrome);
+        let mailbox = RenderMailbox::new(initial, chrome, settings);
         let worker_box = mailbox.clone();
 
         let join = thread::Builder::new()
@@ -398,12 +419,13 @@ impl RenderThread {
                 let mut last_title = String::new();
                 let mut last_notified_seq: u64 = 0;
                 let mut last_clipboard_seq: u64 = 0;
-                let mut kitty_gfx = KittyGraphicsRenderer::new(image_protocol);
+                let mut kitty_gfx = KittyGraphicsRenderer::new(settings.image_protocol);
+                let mut last_settings = settings;
                 let mut next_wakeup: Option<Instant> = None;
                 let (lock, cv) = &*worker_box.inner;
 
                 loop {
-                    let (snap, mode, chrome_cfg, pointer, force_clear) = {
+                    let (snap, mode, chrome_cfg, settings, pointer, mut force_clear) = {
                         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while (!guard.dirty || guard.paused) && !guard.shutdown {
                             if let Some(deadline) = next_wakeup
@@ -435,11 +457,12 @@ impl RenderThread {
                         let s = guard.snapshot.clone();
                         let m = guard.mode.clone();
                         let c = guard.chrome;
+                        let st = guard.settings;
                         let p = guard.pointer.clone();
                         let fc = std::mem::take(&mut guard.force_clear);
                         guard.dirty = false;
                         guard.rendering = true;
-                        (s, m, c, p, fc)
+                        (s, m, c, st, p, fc)
                     };
 
                     let now = Instant::now();
@@ -461,9 +484,9 @@ impl RenderThread {
 
                     let render_cfg = UiRenderConfig {
                         chrome: chrome_cfg,
-                        tab_numbers,
+                        tab_numbers: settings.tab_numbers,
                         truecolor,
-                        icons,
+                        icons: settings.icons,
                         pointer,
                     };
 
@@ -471,6 +494,18 @@ impl RenderThread {
                     {
                         let _io_guard = lock_stdout();
                         if TERMINAL_ACTIVE.load(Ordering::SeqCst) {
+                            if settings.image_protocol != last_settings.image_protocol {
+                                // Images of the old protocol don't go away by drawing over them.
+                                let _ = kitty_gfx.clear_all(terminal.backend_mut());
+                                kitty_gfx = KittyGraphicsRenderer::new(settings.image_protocol);
+                                force_clear = true;
+                            }
+                            if last_settings.terminal_title && !settings.terminal_title {
+                                // Back to the saved title, which stays saved for the exit.
+                                let _ = terminal.backend_mut().write_all(b"\x1b[23;2t\x1b[22;2t");
+                                last_title.clear();
+                            }
+                            last_settings = settings;
                             if force_clear {
                                 last_cursor_style = None;
                                 last_title.clear();
@@ -508,7 +543,7 @@ impl RenderThread {
                                 let _ = terminal.hide_cursor();
                             }
                             let _ = terminal.backend_mut().write_all(ESU);
-                            if set_title {
+                            if settings.terminal_title {
                                 let title = terminal_title(&snap);
                                 if title != last_title {
                                     let _ = write!(terminal.backend_mut(), "\x1b]2;{title}\x07");
@@ -521,7 +556,7 @@ impl RenderThread {
                             // - Prefix non-digit when body starts with ASCII digit so ConEmu/WT/
                             //   Ghostty cannot misinterpret it as an OSC 9 subcommand (9;4 / 9;9).
                             // - Wrap in tmux DCS passthrough when `$TMUX` is set.
-                            if forward_notifications {
+                            if settings.forward_notifications {
                                 let in_tmux =
                                     std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
                                 let now = std::time::Instant::now();
