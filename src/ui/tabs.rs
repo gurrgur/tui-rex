@@ -6,8 +6,7 @@ use crate::{
     },
     ui::{
         icons::IconSet,
-        layout::HeaderButton,
-        layout::{ComputedLayout, MinimizedLayerChipSlot, TabSlot},
+        layout::{ComputedLayout, HEADER_BUTTON_W, HeaderButton, MinimizedLayerChipSlot, TabSlot},
         sidebar::{is_dot, state_badge},
         terminal::sanitize_label,
     },
@@ -191,7 +190,8 @@ pub fn draw_tab_bar(
         layout.tabs.push(TabSlot {
             window_id: win.window_id.clone(),
             rect: Rect::new(x, area.y, pill_w, 1),
-            close_btn: Some(Rect::new(x + base_w, area.y, 2, 1)),
+            // The space before the glyph belongs to the button, as in pane headers.
+            close_btn: Some(Rect::new(x + base_w - 1, area.y, HEADER_BUTTON_W, 1)),
         });
         x += pill_w + 1;
     }
@@ -336,6 +336,12 @@ mod tests {
         };
         let (text, tabs) = render();
         assert!(text.starts_with(" a ×   b ×   c × "), "{text}");
-        assert!(tabs.iter().all(|t| t.close_btn.is_some()));
+        // Three cells with the glyph centred, ending the pill, like pane header buttons.
+        for t in &tabs {
+            let btn = t.close_btn.unwrap();
+            assert_eq!(btn.width, 3);
+            assert_eq!(btn.right(), t.rect.right());
+            assert_eq!(text.chars().nth(usize::from(btn.x) + 1), Some('×'));
+        }
     }
 }

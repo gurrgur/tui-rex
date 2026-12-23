@@ -122,7 +122,7 @@ pub struct DividerSlot {
 pub struct TabSlot {
     pub window_id: String,
     pub rect: Rect,
-    /// The pill's close tile (`×` + space), omitted on truncated tabs.
+    /// The pill's close button, omitted on truncated tabs.
     pub close_btn: Option<Rect>,
 }
 

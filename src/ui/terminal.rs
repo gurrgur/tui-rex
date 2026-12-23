@@ -321,14 +321,7 @@ pub fn draw_workspace(
     if layout.status_bar_rect.height > 0 {
         draw_status_bar(f, &mut layout, snap, mode, cfg);
     }
-    let tab_closes: Vec<Rect> = layout.tabs.iter().filter_map(|t| t.close_btn).collect();
-    draw_pointer(
-        f,
-        &cfg.pointer,
-        cfg.truecolor,
-        &layout.palette_btns,
-        &tab_closes,
-    );
+    draw_pointer(f, &cfg.pointer, cfg.truecolor, &layout.palette_btns);
 
     // Overlays draw last and own the outer cursor (e.g., Prompt input bar).
     let overlay_cursor = draw_overlay(
@@ -560,22 +553,18 @@ fn draw_pointer(
     pointer: &PointerUi,
     truecolor: bool,
     palette_btns: &[Rect],
-    tab_closes: &[Rect],
 ) {
     let buf = f.buffer_mut();
     let area = *buf.area();
     let clip = |r: Rect| r.intersection(area);
     if let Some((r, _)) = &pointer.hover {
-        // Commands lights up in the active blue, a tab's × turns red, other buttons invert.
+        // Commands lights up in the active blue, other buttons invert.
         let blue = palette_btns.contains(r);
-        let close = tab_closes.contains(r);
         for p in clip(*r).positions() {
             if let Some(cell) = buf.cell_mut(p) {
                 let st = cell.style();
                 cell.set_style(if blue {
                     ACTIVE_STYLE
-                } else if close {
-                    st.fg(Color::LightRed).add_modifier(Modifier::BOLD)
                 } else {
                     st.add_modifier(Modifier::REVERSED)
                 });
