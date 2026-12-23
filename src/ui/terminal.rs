@@ -88,6 +88,15 @@ pub fn sanitize_label(input: &str, max_cols: usize) -> String {
     out
 }
 
+/// `sanitize_label`, ending in `…` when something was cut off.
+pub fn ellipsize(input: &str, max_cols: usize) -> String {
+    let full = sanitize_label(input, max_cols);
+    if max_cols == 0 || full == sanitize_label(input, max_cols + 2) {
+        return full;
+    }
+    format!("{}…", sanitize_label(input, max_cols - 1).trim_end())
+}
+
 /// Convert a 24-bit RGB integer into a ratatui [`Color`], quantizing to the 256-color xterm cube
 /// when the outer terminal does not support truecolor.
 pub fn rgb_to_color(rgb: u32, truecolor: bool) -> Color {
@@ -682,7 +691,7 @@ fn pane_title(label: &str, info: Option<&PaneInfo>, width: usize) -> String {
         .and_then(|p| p.status_msg.as_deref())
     {
         let room = width.saturating_sub(display_width(&title) + 3);
-        let msg = sanitize_label(msg.trim(), room);
+        let msg = ellipsize(msg.trim(), room);
         if room >= 8 && !msg.is_empty() {
             title.push_str(" · ");
             title.push_str(&msg);
@@ -1279,6 +1288,11 @@ mod tests {
         let dirty = "ok\x1b]9;evil\x07\u{2028}\u{202e}name\u{009c}!";
         assert_eq!(sanitize_label(dirty, 64), "ok]9;evilname!");
         assert_eq!(sanitize_label("世界界", 5), "世界");
+        assert_eq!(ellipsize("running tests", 13), "running tests");
+        assert_eq!(ellipsize("running tests", 9), "running…");
+        assert_eq!(ellipsize("世界界", 5), "世界…");
+        assert_eq!(ellipsize("ab", 1), "…");
+        assert_eq!(ellipsize("ab", 0), "");
     }
 
     #[test]

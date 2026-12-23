@@ -8,7 +8,7 @@ use crate::{
         agents::{agents, describe},
         layout::{ComputedLayout, SidebarAgentSlot, SidebarHostSlot, SidebarRowSlot},
         tabs::display_width,
-        terminal::sanitize_label,
+        terminal::{ellipsize, sanitize_label},
         theme::theme,
     },
 };
@@ -269,7 +269,7 @@ fn draw_agents(
         buf.set_string(
             area.x + used as u16,
             y,
-            sanitize_label(rest, width.saturating_sub(used)),
+            ellipsize(rest, width.saturating_sub(used)),
             theme().base().fg(theme().dim),
         );
         layout.sidebar_agents.push(SidebarAgentSlot {

@@ -18,7 +18,8 @@ use crate::{
         sidebar::state_badge,
         tabs::display_width,
         terminal::{
-            OuterCursor, display_path, draw_scrollbar_track, draw_terminal_frame, sanitize_label,
+            OuterCursor, display_path, draw_scrollbar_track, draw_terminal_frame, ellipsize,
+            sanitize_label,
         },
         theme::{clear_dialog, theme},
     },
@@ -459,7 +460,7 @@ fn draw_palette_overlay(
                     let mark = if entry.is_active { " *" } else { "" };
                     let tab = format!("{}{mark} ", sanitize_label(&entry.window_label, 14));
                     let tab_w = display_width(&tab);
-                    let room = list_iw.saturating_sub(4 + tab_w + 1);
+                    let room = list_iw.saturating_sub(4 + tab_w + 2);
                     let name = if !program.is_empty() && program != entry.block_label {
                         let program = sanitize_label(program, 14);
                         format!("{} ({program})", sanitize_label(&entry.block_label, 22))
@@ -481,7 +482,7 @@ fn draw_palette_overlay(
                     buf.set_string(
                         inner.x + 4 + name_w as u16,
                         y,
-                        sanitize_label(&rest, room - name_w),
+                        ellipsize(&rest, room - name_w),
                         dim,
                     );
                     if list_iw >= tab_w + 12 {
@@ -544,7 +545,7 @@ fn draw_palette_overlay(
     buf.set_string(
         inner.x,
         footer_y,
-        sanitize_label(&footer_text, iw),
+        ellipsize(&footer_text, iw),
         Style::default().fg(theme().text),
     );
 
