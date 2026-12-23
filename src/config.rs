@@ -54,6 +54,8 @@ pub struct UiConfig {
     pub osc52_clipboard: bool,
     pub osc52_max_bytes: usize,
     pub forward_notifications: bool,
+    /// Show the session and what needs attention in the terminal's title.
+    pub terminal_title: bool,
 }
 
 impl Default for UiConfig {
@@ -73,6 +75,7 @@ impl Default for UiConfig {
             osc52_clipboard: true,
             osc52_max_bytes: 65_536,
             forward_notifications: true,
+            terminal_title: true,
         }
     }
 }

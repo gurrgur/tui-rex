@@ -1,8 +1,11 @@
 //! Agents across all hosts, as shown in the sidebar and counted in the status bar.
 
-use crate::rex::{
-    activity::{GotoEntry, ProgramState},
-    host::HostSnapshot,
+use crate::{
+    rex::{
+        activity::{GotoEntry, ProgramState},
+        host::HostSnapshot,
+    },
+    ui::terminal::sanitize_label,
 };
 
 /// Panes whose program reports its status to Rex: those needing help first, else in tab order so
@@ -43,7 +46,21 @@ pub fn detail(e: &GotoEntry) -> Option<String> {
         })
 }
 
-/// How many panes other than the focused one are in each state.
+/// Title for the outer terminal's window or tab: `tui-rex: api-server (2 blocked)`. Counts the
+/// focused pane too, because the title is read while looking elsewhere.
+pub fn terminal_title(snap: &HostSnapshot) -> String {
+    let mut title = "tui-rex".to_owned();
+    if let Some(session) = snap.active_session_label.as_deref() {
+        title.push_str(": ");
+        title.push_str(session);
+    }
+    if let Some(attention) = Counts::of(&snap.goto_entries).attention() {
+        title.push_str(&format!(" ({attention})"));
+    }
+    sanitize_label(&title, 120)
+}
+
+/// How many panes are in each state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
     pub blocked: usize,
@@ -55,7 +72,7 @@ pub struct Counts {
 impl Counts {
     pub fn of<'a>(entries: impl IntoIterator<Item = &'a GotoEntry>) -> Self {
         let mut c = Self::default();
-        for e in entries.into_iter().filter(|e| !e.is_active) {
+        for e in entries {
             match e.state {
                 ProgramState::Blocked => c.blocked += 1,
                 ProgramState::Error => c.failed += 1,
@@ -87,21 +104,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn counts_skip_the_focused_pane() {
-        let entry = |state, is_active| GotoEntry {
+    fn counts_and_title_name_what_needs_attention() {
+        let entry = |state| GotoEntry {
             state,
-            is_active,
             ..Default::default()
         };
         let c = Counts::of(&[
-            entry(ProgramState::Blocked, true),
-            entry(ProgramState::Blocked, false),
-            entry(ProgramState::Error, false),
-            entry(ProgramState::Working, false),
-            entry(ProgramState::Idle, false),
+            entry(ProgramState::Blocked),
+            entry(ProgramState::Error),
+            entry(ProgramState::Working),
+            entry(ProgramState::Idle),
         ]);
         assert_eq!(c.attention().as_deref(), Some("1 blocked · 1 failed"));
         assert_eq!(c.working, 1);
         assert_eq!(Counts::default().attention(), None);
+
+        let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
+        assert_eq!(terminal_title(&snap), "tui-rex");
+        // Labels come from the server: no escape sequence may end the title early.
+        snap.active_session_label = Some("api\x07\x1b]52;c;x".into());
+        snap.goto_entries = vec![entry(ProgramState::Blocked)];
+        assert_eq!(terminal_title(&snap), "tui-rex: api]52;c;x (1 blocked)");
     }
 }

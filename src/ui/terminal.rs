@@ -1029,6 +1029,8 @@ fn draw_status_bar(
     cfg: &UiRenderConfig,
 ) {
     let full = layout.status_bar_rect;
+    let bar = Style::default().fg(theme().bar_text).bg(theme().bar_bg);
+    f.render_widget(Block::default().style(bar), full);
     // Right edge: clickable palette button.
     let btn_text = format!(" {} Commands ", cfg.icons.palette());
     let btn_w = sanitize_label(&btn_text, 64).chars().count() as u16;
@@ -1057,7 +1059,7 @@ fn draw_status_bar(
         right -= 1;
     }
     // What the agents elsewhere are up to; the part that needs you is a button.
-    let counts = Counts::of(&snap.goto_entries);
+    let counts = Counts::of(snap.goto_entries.iter().filter(|e| !e.is_active));
     if let Some(text) = counts.attention() {
         let text = format!(" {text} ");
         let w = text.chars().count() as u16;
@@ -1076,13 +1078,12 @@ fn draw_status_bar(
         }
     }
     if counts.working > 0 {
-        let text = format!("● {} working ", counts.working);
+        let text = format!(" ● {} working ", counts.working);
         let w = text.chars().count() as u16;
         if right.saturating_sub(area.x) >= w + 24 {
             right -= w;
-            let style = Style::default().fg(theme().bar_text).bg(theme().bar_bg);
-            f.buffer_mut().set_string(right, area.y, &text, style);
-            f.buffer_mut()[(right, area.y)].set_fg(theme().success);
+            f.buffer_mut().set_string(right, area.y, &text, bar);
+            f.buffer_mut()[(right + 1, area.y)].set_fg(theme().success);
         }
     }
     let area = Rect::new(area.x, area.y, right - area.x, 1);
@@ -1108,7 +1109,7 @@ fn draw_status_bar(
         ));
     } else if let Some(notice) = snap.notice.as_deref() {
         spans.push(Span::styled(
-            format!(" {} ", sanitize_label(notice, 48)),
+            format!(" {} ", sanitize_label(notice, 120)),
             Style::default()
                 .fg(theme().badge_text)
                 .bg(theme().warning)

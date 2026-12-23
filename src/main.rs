@@ -178,6 +178,7 @@ fn main() -> Result<()> {
         chrome,
         cfg.ui.tab_numbers,
         cfg.ui.forward_notifications,
+        cfg.ui.terminal_title,
         truecolor,
         image_protocol,
         IconSet::parse(&cfg.ui.icons),

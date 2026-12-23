@@ -2,6 +2,7 @@ use crate::{
     input::keys::UiMode,
     rex::{host::HostSnapshot, terminal::CursorShape},
     ui::{
+        agents::terminal_title,
         icons::IconSet,
         kitty_gfx::{GraphicsCaps, ImageProtocol, KittyGraphicsRenderer, probe_graphics_caps},
         layout::{ChromeLayoutConfig, ComputedLayout, PointerUi},
@@ -43,6 +44,8 @@ const ESU: &[u8] = b"\x1b[?2026l";
 static KITTY_PUSHED: AtomicBool = AtomicBool::new(false);
 static KITTY_GRAPHICS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MOUSE_ENABLED: AtomicBool = AtomicBool::new(false);
+/// The terminal's own title was saved, to be put back on exit.
+static TITLE_SAVED: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STDOUT_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
 
@@ -107,6 +110,9 @@ pub fn restore_outer_terminal() {
     if MOUSE_ENABLED.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, DisableMouseCapture);
     }
+    if TITLE_SAVED.swap(false, Ordering::SeqCst) {
+        let _ = out.write_all(b"\x1b[23;2t");
+    }
     let _ = execute!(
         out,
         SetAttribute(Attribute::Reset),
@@ -138,6 +144,8 @@ impl TerminalGuard {
 
         let (kitty_supported, graphics_caps) = {
             enable_raw_mode()?;
+            // Before the graphics probe, which tmux takes for a title.
+            save_title();
             let kb = supports_keyboard_enhancement().unwrap_or(false);
             let caps = if probe_graphics {
                 probe_graphics_caps()
@@ -189,9 +197,17 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// Remember the terminal's title until `restore_outer_terminal`.
+fn save_title() {
+    if !TITLE_SAVED.swap(true, Ordering::SeqCst) {
+        let _ = io::stdout().write_all(b"\x1b[22;2t");
+    }
+}
+
 fn enter_outer_modes(kitty_supported: bool, mouse_capture: bool) -> Result<bool> {
     let _io_guard = lock_stdout();
     enable_raw_mode()?;
+    save_title();
     let mut out = io::stdout();
     execute!(out, EnterAlternateScreen, EnableBracketedPaste)?;
     if mouse_capture && execute!(out, EnableMouseCapture).is_ok() {
@@ -352,6 +368,7 @@ impl RenderThread {
         chrome: ChromeLayoutConfig,
         tab_numbers: bool,
         forward_notifications: bool,
+        set_title: bool,
         truecolor: bool,
         image_protocol: ImageProtocol,
         icons: IconSet,
@@ -369,6 +386,7 @@ impl RenderThread {
                 };
                 let mut last_cursor_style: Option<(CursorShape, bool)> = None;
                 let mut last_pane_rects: HashMap<String, (u16, u16)> = HashMap::new();
+                let mut last_title = String::new();
                 let mut last_notified_seq: u64 = 0;
                 let mut last_clipboard_seq: u64 = 0;
                 let mut kitty_gfx = KittyGraphicsRenderer::new(image_protocol);
@@ -446,6 +464,7 @@ impl RenderThread {
                         if TERMINAL_ACTIVE.load(Ordering::SeqCst) {
                             if force_clear {
                                 last_cursor_style = None;
+                                last_title.clear();
                                 let _ = terminal.clear();
                             }
 
@@ -480,6 +499,13 @@ impl RenderThread {
                                 let _ = terminal.hide_cursor();
                             }
                             let _ = terminal.backend_mut().write_all(ESU);
+                            if set_title {
+                                let title = terminal_title(&snap);
+                                if title != last_title {
+                                    let _ = write!(terminal.backend_mut(), "\x1b]2;{title}\x07");
+                                    last_title = title;
+                                }
+                            }
                             // Forward sanitized desktop notifications via outer OSC 9:
                             // - Flush every queued notification with `seq > last_notified_seq`
                             //   that is still fresh (< 10 s, avoiding stale replays after SIGCONT).
