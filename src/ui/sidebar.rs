@@ -36,11 +36,7 @@ pub fn is_dot(state: ProgramState) -> bool {
 
 /// Draw the collapsible left workspace sidebar and vertical border, showing per-session rolled-up
 /// agent status badges and attention counts, and populating `layout.sidebar_rows`.
-pub fn draw_sidebar(
-    f: &mut RatatuiFrame<'_>,
-    snap: &HostSnapshot,
-    layout: &mut ComputedLayout,
-) {
+pub fn draw_sidebar(f: &mut RatatuiFrame<'_>, snap: &HostSnapshot, layout: &mut ComputedLayout) {
     let Some(area) = layout.sidebar_rect else {
         return;
     };
@@ -113,7 +109,9 @@ pub fn draw_sidebar(
             if area.width >= 12 {
                 let r = Rect::new(area.x + area.width - 3, row_y, 3, 1);
                 buf.set_string(r.x, r.y, " + ", btn_style);
-                layout.new_session_btns.push((r, Some(group.host_id.clone())));
+                layout
+                    .new_session_btns
+                    .push((r, Some(group.host_id.clone())));
             }
             row_y += 1;
 
@@ -124,15 +122,7 @@ pub fn draw_sidebar(
                 if row_y >= area.y + area.height {
                     break;
                 }
-                draw_session_row(
-                    buf,
-                    area,
-                    row_y,
-                    &group.host_id,
-                    s,
-                    layout,
-                    true,
-                );
+                draw_session_row(buf, area, row_y, &group.host_id, s, layout, true);
                 row_y += 1;
             }
         }
@@ -141,15 +131,7 @@ pub fn draw_sidebar(
             if row_y >= area.y + area.height {
                 break;
             }
-            draw_session_row(
-                buf,
-                area,
-                row_y,
-                &snap.host_id,
-                s,
-                layout,
-                false,
-            );
+            draw_session_row(buf, area, row_y, &snap.host_id, s, layout, false);
             row_y += 1;
         }
     }
@@ -278,6 +260,10 @@ mod tests {
         let buf = term.backend().buffer();
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(!text.contains("working"), "{text}");
-        assert!(buf.content().iter().any(|c| c.symbol() == "●" && c.fg == Color::Green));
+        assert!(
+            buf.content()
+                .iter()
+                .any(|c| c.symbol() == "●" && c.fg == Color::Green)
+        );
     }
 }

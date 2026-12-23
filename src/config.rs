@@ -122,7 +122,10 @@ impl Config {
             );
         }
         if !matches!(self.ui.icons.as_str(), "nerd" | "unicode" | "ascii") {
-            bail!("invalid ui.icons `{}` (expected nerd|unicode|ascii)", self.ui.icons);
+            bail!(
+                "invalid ui.icons `{}` (expected nerd|unicode|ascii)",
+                self.ui.icons
+            );
         }
         if !matches!(
             self.ui.image_protocol.as_str(),

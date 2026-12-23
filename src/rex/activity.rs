@@ -7,8 +7,24 @@ use std::{
 pub const TERMINAL_CREATOR: &str = "com.superlogical.terminal";
 
 const KNOWN_SHELLS: &[&str] = &[
-    "sh", "bash", "zsh", "fish", "nu", "nushell", "ash", "dash", "ksh", "mksh", "tcsh", "csh",
-    "elvish", "xonsh", "pwsh", "powershell", "cmd", "cmd.exe",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "nu",
+    "nushell",
+    "ash",
+    "dash",
+    "ksh",
+    "mksh",
+    "tcsh",
+    "csh",
+    "elvish",
+    "xonsh",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "cmd.exe",
 ];
 
 /// Program state in strict precedence order for window/session rollup.
@@ -163,7 +179,12 @@ impl StatusRecord {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let progress = matches!(state, ProgramState::Working | ProgramState::Blocked)
-            .then(|| value["progress"].as_u64().filter(|p| *p <= 100).map(|p| p as u8))
+            .then(|| {
+                value["progress"]
+                    .as_u64()
+                    .filter(|p| *p <= 100)
+                    .map(|p| p as u8)
+            })
             .flatten();
         let updated_at = value["updated_at"].as_str().unwrap_or_default().to_owned();
         Self {
@@ -197,21 +218,13 @@ pub struct ProcessInfo {
 /// Parsed terminal `block_event` variants from Rex's control stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BlockEvent {
-    StatusChanged {
-        id: String,
-        record: StatusRecord,
-    },
-    StatusRemoved {
-        ids: Vec<String>,
-    },
+    StatusChanged { id: String, record: StatusRecord },
+    StatusRemoved { ids: Vec<String> },
     Process(ProcessInfo),
     Title(String),
     Pwd(Option<String>),
     Progress(Option<TerminalProgress>),
-    Notification {
-        title: String,
-        body: String,
-    },
+    Notification { title: String, body: String },
     Bell,
 }
 
@@ -722,7 +735,10 @@ impl ActivityStore {
         {
             return false;
         }
-        match self.seen_done.get(&(block_id.to_owned(), record_id.to_owned())) {
+        match self
+            .seen_done
+            .get(&(block_id.to_owned(), record_id.to_owned()))
+        {
             Some(seen) => seen.state != ProgramState::Done || seen.updated_at != rec.updated_at,
             None => true,
         }
@@ -758,7 +774,9 @@ pub struct GroupRollup {
     pub attention_count: usize,
 }
 
-pub fn rollup_group<'a>(summaries: impl IntoIterator<Item = &'a BlockActivitySummary>) -> GroupRollup {
+pub fn rollup_group<'a>(
+    summaries: impl IntoIterator<Item = &'a BlockActivitySummary>,
+) -> GroupRollup {
     let mut out = GroupRollup::default();
     for s in summaries {
         if s.needs_attention() {
@@ -1038,7 +1056,11 @@ mod tests {
                 "pi-pane",
                 BlockEvent::StatusChanged {
                     id: String::new(),
-                    record: StatusRecord::parse(&json!({"state": wire_state, "app": "pi"}), true, now),
+                    record: StatusRecord::parse(
+                        &json!({"state": wire_state, "app": "pi"}),
+                        true,
+                        now,
+                    ),
                 },
                 visible,
             );

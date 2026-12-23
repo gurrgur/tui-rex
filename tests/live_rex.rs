@@ -3,6 +3,7 @@ use rexrs::api::{
     Direction as SplitDirection, Layout, Side,
     session::{Attach, Create, CreateInitialWindow, Destroy},
 };
+use std::time::{Duration, Instant};
 use tui_rex::{
     input::keys::key_event_to_rex_payload,
     rex::{
@@ -11,7 +12,6 @@ use tui_rex::{
         transport::{ControlClient, connect_control, default_local_endpoint, default_socket_path},
     },
 };
-use std::time::{Duration, Instant};
 
 async fn attach_and_destroy(mut admin: ControlClient, session_id: &str) -> Result<(), String> {
     let _ = admin.call(Attach::new(session_id)).await;
@@ -358,7 +358,9 @@ async fn run_m2_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
     let final_windows = host.latest().windows.len();
     host.shutdown();
     if final_windows != 2 {
-        return Err(format!("expected 2 windows after UndoClose, got {final_windows}"));
+        return Err(format!(
+            "expected 2 windows after UndoClose, got {final_windows}"
+        ));
     }
     Ok(())
 }
@@ -439,9 +441,8 @@ async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
     // Wait for input instead of returning to the shell prompt, which clears the OSC report.
     let cmd = r#"sh -c 'printf "\033]7501;state=blocked:kind=permission:app=claude\007\033]9;4;1;70\007"; read -r gate; printf "\033]7501;state=working:app=pi\007"; read -r gate'"#;
     host.send(HostCommand::Paste(cmd.to_owned()));
-    let enter =
-        key_event_to_rex_payload(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false)
-            .unwrap();
+    let enter = key_event_to_rex_payload(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false)
+        .unwrap();
     host.send(HostCommand::Key(enter.clone()));
 
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -534,9 +535,17 @@ async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
     while Instant::now() < deadline {
         let snap = host.latest();
         if snap.panes.get(&bg_block_id).is_some_and(|p| {
-            p.app_name.as_deref() == Some("pi") && p.label == "pi" && p.state == ProgramState::Working
-        }) && snap.windows.iter().any(|w| w.active && w.state == ProgramState::Working)
-            && snap.goto_entries.iter().any(|e| e.block_id == bg_block_id && e.block_label == "pi")
+            p.app_name.as_deref() == Some("pi")
+                && p.label == "pi"
+                && p.state == ProgramState::Working
+        }) && snap
+            .windows
+            .iter()
+            .any(|w| w.active && w.state == ProgramState::Working)
+            && snap
+                .goto_entries
+                .iter()
+                .any(|e| e.block_id == bg_block_id && e.block_label == "pi")
         {
             host.shutdown();
             return Ok(());
@@ -610,9 +619,8 @@ async fn run_m4_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
 
     // Emit known marker and yank visible screen -> must populate `recent_clipboard`.
     host.send(HostCommand::Paste("printf '%s_%s\\n' M4 YANK".to_owned()));
-    let enter =
-        key_event_to_rex_payload(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false)
-            .unwrap();
+    let enter = key_event_to_rex_payload(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false)
+        .unwrap();
     host.send(HostCommand::Key(enter));
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
@@ -733,9 +741,12 @@ async fn run_m4_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
     });
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if host.latest().floating_layers.iter().any(|l| {
-            l.layer_id == lid && !l.minimized && (l.bounds[0] - 0.2).abs() < 0.02
-        }) {
+        if host
+            .latest()
+            .floating_layers
+            .iter()
+            .any(|l| l.layer_id == lid && !l.minimized && (l.bounds[0] - 0.2).abs() < 0.02)
+        {
             break;
         }
         tokio::time::sleep(Duration::from_millis(40)).await;

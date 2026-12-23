@@ -5,9 +5,9 @@ use crate::{
         host::{ConnectionStatus, HostSnapshot},
     },
     ui::{
-        layout::{ComputedLayout, MinimizedLayerChipSlot, TabSlot},
         icons::IconSet,
         layout::HeaderButton,
+        layout::{ComputedLayout, MinimizedLayerChipSlot, TabSlot},
         sidebar::{is_dot, state_badge},
         terminal::sanitize_label,
     },
@@ -163,7 +163,10 @@ pub fn draw_tab_bar(
         // Cell of the state dot inside the pill (coloured after the pill is drawn).
         let dot = (is_dot(win.state)).then(|| {
             let (_, color) = state_badge(win.state, win.unseen_bell);
-            (x + display_width(&format!(" {prefix}{clean_name} ")) as u16, color)
+            (
+                x + display_width(&format!(" {prefix}{clean_name} ")) as u16,
+                color,
+            )
         });
 
         if x + pill_w > tab_limit {
@@ -272,7 +275,10 @@ mod tests {
         };
         let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
         snap.status = ConnectionStatus::Connected;
-        snap.windows = vec![tab("a", ProgramState::Working), tab("b", ProgramState::Done)];
+        snap.windows = vec![
+            tab("a", ProgramState::Working),
+            tab("b", ProgramState::Done),
+        ];
         let mut term = Terminal::new(TestBackend::new(60, 1)).unwrap();
         term.draw(|f| {
             let mut layout = ComputedLayout {
@@ -319,7 +325,13 @@ mod tests {
             };
             term.draw(|f| draw_tab_bar(f, &snap, &mut layout, false, IconSet::Unicode))
                 .unwrap();
-            let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            let text: String = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
             (text, layout.tabs)
         };
         let (text, tabs) = render();

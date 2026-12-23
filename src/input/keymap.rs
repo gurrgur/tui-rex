@@ -198,7 +198,9 @@ impl Keymap {
             let mut skipped_prefix = false;
             for spec in binding.specs() {
                 if spec.trim().to_ascii_lowercase().starts_with("prefix+") {
-                    warnings.push(format!("[keys] `{spec}` ignored: tui-rex has no prefix key"));
+                    warnings.push(format!(
+                        "[keys] `{spec}` ignored: tui-rex has no prefix key"
+                    ));
                     skipped_prefix = true;
                     continue;
                 }

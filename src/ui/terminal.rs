@@ -10,8 +10,9 @@ use crate::{
     ui::{
         icons::IconSet,
         layout::{
-            ChromeLayoutConfig, DropPreview, HeaderButton, PointerUi, scrollbar_thumb, ComputedLayout, DividerSlot, FloatingLayerSlot, PaneSlot,
-            compute_layout_with_layers, crop_row_start, rect_contains,
+            ChromeLayoutConfig, ComputedLayout, DividerSlot, DropPreview, FloatingLayerSlot,
+            HeaderButton, PaneSlot, PointerUi, compute_layout_with_layers, crop_row_start,
+            rect_contains, scrollbar_thumb,
         },
         overlays::draw_overlay,
         sidebar::{draw_sidebar, state_badge},
@@ -157,11 +158,12 @@ pub fn draw_workspace(
         snap.frames.get(&p.block_id).is_some_and(|f| f.alt_screen)
             || snap.panes.get(&p.block_id).is_some_and(|i| !i.is_terminal)
     };
-    for p in layout
-        .panes
-        .iter_mut()
-        .chain(layout.floating_layers.iter_mut().flat_map(|l| l.panes.iter_mut()))
-    {
+    for p in layout.panes.iter_mut().chain(
+        layout
+            .floating_layers
+            .iter_mut()
+            .flat_map(|l| l.panes.iter_mut()),
+    ) {
         if no_scrollback(p) {
             p.reclaim_scrollbar();
         }
@@ -245,12 +247,19 @@ pub fn draw_workspace(
                 let frame = snap.frames.get(&pane.block_id).map(|arc| arc.as_ref());
                 if let Some(hdr) = pane.header_rect {
                     let label = pane_label(snap, &pane.block_id);
-                    draw_pane_header(f, hdr, pane, info, &label, is_focused, any_zoomed, cfg.icons);
+                    draw_pane_header(
+                        f, hdr, pane, info, &label, is_focused, any_zoomed, cfg.icons,
+                    );
                 }
                 // Peeked panes usually have no stream: a labelled placeholder, not "Restoring".
                 if layout.peeked && frame.is_none() {
                     let label = pane_label(snap, &pane.block_id);
-                    draw_notice(f, pane.content_rect, &sanitize_label(&label, 40), "drop on an edge to place the pane here");
+                    draw_notice(
+                        f,
+                        pane.content_rect,
+                        &sanitize_label(&label, 40),
+                        "drop on an edge to place the pane here",
+                    );
                     continue;
                 }
                 let copy_cursor = match mode {
@@ -285,14 +294,7 @@ pub fn draw_workspace(
                 {
                     pane_cursor = None;
                 }
-                if let Some(c) = draw_floating_layer(
-                    f,
-                    layer,
-                    snap,
-                    mode,
-                    focused_block_id,
-                    cfg,
-                ) {
+                if let Some(c) = draw_floating_layer(f, layer, snap, mode, focused_block_id, cfg) {
                     pane_cursor = Some(c);
                 }
             }
@@ -303,10 +305,23 @@ pub fn draw_workspace(
         draw_status_bar(f, &mut layout, snap, mode, cfg);
     }
     let tab_closes: Vec<Rect> = layout.tabs.iter().filter_map(|t| t.close_btn).collect();
-    draw_pointer(f, &cfg.pointer, cfg.truecolor, &layout.palette_btns, &tab_closes);
+    draw_pointer(
+        f,
+        &cfg.pointer,
+        cfg.truecolor,
+        &layout.palette_btns,
+        &tab_closes,
+    );
 
     // Overlays draw last and own the outer cursor (e.g., Prompt input bar).
-    let overlay_cursor = draw_overlay(f, total, mode, snap, cfg.pointer.hovered_scrollbar, &mut layout);
+    let overlay_cursor = draw_overlay(
+        f,
+        total,
+        mode,
+        snap,
+        cfg.pointer.hovered_scrollbar,
+        &mut layout,
+    );
     let final_cursor = if mode.is_overlay() {
         overlay_cursor
     } else {
@@ -341,7 +356,10 @@ fn draw_floating_layer(
     };
     let title = format!(
         " {} ",
-        sanitize_label(&layer.title, usize::from(layer.outer_rect.width.saturating_sub(10)))
+        sanitize_label(
+            &layer.title,
+            usize::from(layer.outer_rect.width.saturating_sub(10))
+        )
     );
     let block = Block::default()
         .borders(Borders::ALL)
@@ -479,7 +497,8 @@ fn draw_scrollbar(
     let expanded = hovered_scrollbar == Some(track);
     let buf = f.buffer_mut();
     let track = track.intersection(*buf.area());
-    let thumb = frame.and_then(|fr| scrollbar_thumb(fr.scrollback_total, fr.scrollback_offset, fr.rows, track));
+    let thumb = frame
+        .and_then(|fr| scrollbar_thumb(fr.scrollback_total, fr.scrollback_offset, fr.rows, track));
     draw_scrollbar_track(buf, track, thumb, expanded, focused);
 }
 
@@ -502,7 +521,8 @@ pub(crate) fn draw_scrollbar_track(
         cell.reset();
         match thumb {
             Some((top, len)) if (top..top + len).contains(&y) => {
-                cell.set_symbol(if expanded { "█" } else { thumb_glyph }).set_fg(thumb_color);
+                cell.set_symbol(if expanded { "█" } else { thumb_glyph })
+                    .set_fg(thumb_color);
             }
             Some(_) if expanded => {
                 cell.set_bg(track_color);
@@ -546,7 +566,10 @@ fn draw_pointer(
         }
     }
     if let Some(DropPreview {
-        rect, marker, valid, ..
+        rect,
+        marker,
+        valid,
+        ..
     }) = &pointer.drop
     {
         let color = if *valid { Color::Cyan } else { Color::Red };
@@ -557,7 +580,10 @@ fn draw_pointer(
                     cell.set_symbol(if r.width == 1 { "┃" } else { "━" })
                         .set_style(Style::default().fg(color).add_modifier(Modifier::BOLD));
                 } else {
-                    cell.set_bg(rgb_to_color(if *valid { 0x00465a } else { 0x5a1414 }, truecolor));
+                    cell.set_bg(rgb_to_color(
+                        if *valid { 0x00465a } else { 0x5a1414 },
+                        truecolor,
+                    ));
                 }
             }
         }
@@ -585,7 +611,11 @@ fn pane_title(label: &str, info: Option<&PaneInfo>, width: usize) -> String {
     let padding = if width > 1 { " " } else { "" };
     let available = width - padding.len();
     let name = sanitize_label(label, available);
-    let name = if name.trim().is_empty() { "Pane" } else { &name };
+    let name = if name.trim().is_empty() {
+        "Pane"
+    } else {
+        &name
+    };
     let state = info.map_or(ProgramState::Idle, |p| p.state);
     let bell = info.is_some_and(|p| p.unseen_bell);
     let status = match state {
@@ -611,7 +641,9 @@ fn pane_title(label: &str, info: Option<&PaneInfo>, width: usize) -> String {
     let name_budget = available.saturating_sub(display_width(&activity));
     let name = sanitize_label(name, name_budget);
     let mut remaining = name_budget.saturating_sub(display_width(&name));
-    let progress = info.and_then(|p| p.progress).map(|p| format!(" {}", p.short_label()))
+    let progress = info
+        .and_then(|p| p.progress)
+        .map(|p| format!(" {}", p.short_label()))
         .filter(|s| display_width(s) <= remaining);
     if let Some(s) = &progress {
         remaining -= display_width(s);
@@ -780,11 +812,7 @@ fn draw_terminal_frame(
         let Some(row) = frame.cells.get(src_y) else {
             break;
         };
-        let sel_range = frame
-            .selection_rows
-            .get(src_y)
-            .copied()
-            .flatten();
+        let sel_range = frame.selection_rows.get(src_y).copied().flatten();
         for rel_x in 0..vis_cols {
             let out_x = area.x + rel_x as u16;
             let Some(cell) = row.get(rel_x) else {
@@ -802,8 +830,8 @@ fn draw_terminal_frame(
                 CellWidthKind::Narrow | CellWidthKind::Wide => {}
             }
 
-            let is_selected = sel_range
-                .is_some_and(|(sx, ex)| (rel_x as u16) >= sx && (rel_x as u16) <= ex);
+            let is_selected =
+                sel_range.is_some_and(|(sx, ex)| (rel_x as u16) >= sx && (rel_x as u16) <= ex);
             let fg_color = if is_selected {
                 Color::Black
             } else if !cell.explicit_fg && !frame.bg_from_program && !frame.reverse_colors {
@@ -984,12 +1012,17 @@ fn draw_status_bar(
                 .add_modifier(Modifier::BOLD),
         ));
     } else if *mode == UiMode::Terminal
-        && let Some(message) = snap.target.as_ref()
+        && let Some(message) = snap
+            .target
+            .as_ref()
             .and_then(|t| snap.panes.get(&t.block_id))
             .and_then(|p| p.status_msg.as_deref())
             .filter(|m| !m.trim().is_empty())
     {
-        spans.push(Span::styled(format!(" {} ", sanitize_label(message, 60)), Style::default().fg(Color::Gray)));
+        spans.push(Span::styled(
+            format!(" {} ", sanitize_label(message, 60)),
+            Style::default().fg(Color::Gray),
+        ));
     } else if !snap.shadowed_bindings.is_empty() && *mode == UiMode::Terminal {
         spans.push(Span::styled(
             format!(
@@ -1061,10 +1094,17 @@ fn draw_status_bar(
         } else {
             session.to_owned()
         };
-        let budget = if spans.is_empty() { area.width } else { area.width / 3 };
+        let budget = if spans.is_empty() {
+            area.width
+        } else {
+            area.width / 3
+        };
         let location = sanitize_label(&location, usize::from(budget.saturating_sub(2).min(32)));
         if !location.is_empty() {
-            spans.insert(0, Span::styled(format!(" {location} "), Style::default().fg(Color::Gray)));
+            spans.insert(
+                0,
+                Span::styled(format!(" {location} "), Style::default().fg(Color::Gray)),
+            );
         }
     }
 
@@ -1075,10 +1115,7 @@ fn draw_status_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        rex::terminal::Cell,
-        ui::layout::PaneHeaderMode,
-    };
+    use crate::{rex::terminal::Cell, ui::layout::PaneHeaderMode};
     use ratatui::{Terminal, backend::TestBackend};
     use std::sync::Arc;
 
@@ -1107,13 +1144,22 @@ mod tests {
             exited: false,
             floating_layer_id: None,
         };
-        assert_eq!(pane_title(&info.label, Some(&info), 48), " Claude Code · tui-rex/src");
+        assert_eq!(
+            pane_title(&info.label, Some(&info), 48),
+            " Claude Code · tui-rex/src"
+        );
         assert_eq!(pane_title(&info.label, Some(&info), 14), " Claude Code");
         info.state = ProgramState::Done;
-        assert_eq!(pane_title(&info.label, Some(&info), 48), " Claude Code · tui-rex/src");
+        assert_eq!(
+            pane_title(&info.label, Some(&info), 48),
+            " Claude Code · tui-rex/src"
+        );
         info.state = ProgramState::Blocked;
         info.blocked_kind = Some(crate::rex::activity::BlockedKind::Permission);
-        assert_eq!(pane_title(&info.label, Some(&info), 48), " Claude Code · tui-rex/src · permission needed");
+        assert_eq!(
+            pane_title(&info.label, Some(&info), 48),
+            " Claude Code · tui-rex/src · permission needed"
+        );
         assert_eq!(pane_title(&info.label, Some(&info), 14), " Claude Code !");
     }
 
@@ -1297,10 +1343,14 @@ mod pointer_tests {
         };
         let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
         let mut lay = ComputedLayout::default();
-        term.draw(|f| lay = draw_workspace(f, &snap, &UiMode::Terminal, &cfg(PointerUi::default())).0)
-            .unwrap();
+        term.draw(|f| {
+            lay = draw_workspace(f, &snap, &UiMode::Terminal, &cfg(PointerUi::default())).0
+        })
+        .unwrap();
         let row = |term: &Terminal<TestBackend>, y: u16| -> String {
-            (0..100).map(|x| term.backend().buffer()[(x, y)].symbol().to_owned()).collect()
+            (0..100)
+                .map(|x| term.backend().buffer()[(x, y)].symbol().to_owned())
+                .collect()
         };
         assert!(row(&term, 9).contains("STALE"), "{}", row(&term, 9));
         assert!(!row(&term, 0).contains("STALE"));
@@ -1314,7 +1364,10 @@ mod pointer_tests {
             draw_workspace(f, &snap, &UiMode::Terminal, &cfg(hover.clone()));
         })
         .unwrap();
-        assert_eq!(term.backend().buffer()[(btn.x + 1, btn.y)].bg, Color::Indexed(24));
+        assert_eq!(
+            term.backend().buffer()[(btn.x + 1, btn.y)].bg,
+            Color::Indexed(24)
+        );
     }
 
     #[test]
@@ -1391,7 +1444,9 @@ mod pointer_tests {
                 draw_workspace(f, snap, &UiMode::Terminal, &cfg(sidebar_visible, pointer));
             })
             .unwrap();
-            (0..100).map(|x| term.backend().buffer()[(x, 9)].symbol().to_owned()).collect()
+            (0..100)
+                .map(|x| term.backend().buffer()[(x, 9)].symbol().to_owned())
+                .collect()
         };
 
         // Sidebar visible: no breadcrumbs, shows focused agent message.
@@ -1450,11 +1505,17 @@ mod pointer_tests {
                 draw_workspace(f, snap, &UiMode::Terminal, &cfg);
             })
             .unwrap();
-            term.backend().buffer().content().iter().map(|c| c.symbol()).collect()
+            term.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
         };
 
         // Freshly started stream: no "Restoring" flash.
-        snap.restoring_since.insert("b1".into(), std::time::Instant::now());
+        snap.restoring_since
+            .insert("b1".into(), std::time::Instant::now());
         let text = render(&snap);
         assert!(!text.contains("Restoring terminal snapshot"), "{text}");
 
@@ -1517,12 +1578,20 @@ mod pointer_tests {
         for (w, h) in [(100, 30), (40, 10), (12, 4), (1, 1)] {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
             let mut lay = None;
-            term.draw(|f| lay = Some(draw_workspace(f, &snap, &UiMode::Terminal, &cfg(peek.clone())).0))
-                .unwrap();
+            term.draw(|f| {
+                lay = Some(draw_workspace(f, &snap, &UiMode::Terminal, &cfg(peek.clone())).0)
+            })
+            .unwrap();
             if w == 100 {
                 let ids: Vec<_> = lay.unwrap().panes.into_iter().map(|p| p.block_id).collect();
                 assert_eq!(ids, ["b1", "b2"], "peeked layout drives hit-testing");
-                let text: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+                let text: String = term
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
                 assert!(text.contains("insert right of b2"));
             }
         }

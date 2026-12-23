@@ -47,7 +47,8 @@ pub enum HeaderButton {
 
 impl HeaderButton {
     /// Display order, left to right.
-    pub const ORDER: [HeaderButton; 4] = [Self::SplitRight, Self::SplitDown, Self::Zoom, Self::Close];
+    pub const ORDER: [HeaderButton; 4] =
+        [Self::SplitRight, Self::SplitDown, Self::Zoom, Self::Close];
     /// Which buttons survive as the header narrows (first = last to go); the right-click pane
     /// menu always has them all.
     const KEEP: [HeaderButton; 4] = [Self::Close, Self::Zoom, Self::SplitRight, Self::SplitDown];
@@ -235,9 +236,12 @@ impl DialogId {
         match mode {
             UiMode::Confirm { opened_at, .. } => Some(Self::Confirm(*opened_at)),
             UiMode::Prompt { kind, .. } => Some(Self::Prompt(kind.clone())),
-            UiMode::RexPrompt { host_id, call_id, pending: false, .. } => {
-                Some(Self::Rex(host_id.clone(), call_id.clone()))
-            }
+            UiMode::RexPrompt {
+                host_id,
+                call_id,
+                pending: false,
+                ..
+            } => Some(Self::Rex(host_id.clone(), call_id.clone())),
             _ => None,
         }
     }
@@ -317,7 +321,12 @@ impl ComputedLayout {
 
 /// Scrollbar thumb `(top row, length)` in `track` for a terminal with `max_offset` lines of history
 /// above a `viewport`-row screen, scrolled `offset` lines up from the live bottom (herdr's math).
-pub fn scrollbar_thumb(max_offset: u64, offset: u64, viewport: u16, track: Rect) -> Option<(u16, u16)> {
+pub fn scrollbar_thumb(
+    max_offset: u64,
+    offset: u64,
+    viewport: u16,
+    track: Rect,
+) -> Option<(u16, u16)> {
     if max_offset == 0 || track.height == 0 {
         return None;
     }
@@ -333,7 +342,13 @@ pub fn scrollbar_thumb(max_offset: u64, offset: u64, viewport: u16, track: Rect)
 }
 
 /// Scroll offset (lines up from the bottom) that puts the thumb's top at `row - grab`.
-pub fn scrollbar_offset_at(max_offset: u64, viewport: u16, track: Rect, row: u16, grab: u16) -> u64 {
+pub fn scrollbar_offset_at(
+    max_offset: u64,
+    viewport: u16,
+    track: Rect,
+    row: u16,
+    grab: u16,
+) -> u64 {
     let Some((_, len)) = scrollbar_thumb(max_offset, 0, viewport, track) else {
         return 0;
     };
@@ -400,7 +415,15 @@ pub fn compute_layout(
     zoomed_block_id: Option<&str>,
     fallback_block_id: Option<&str>,
 ) -> ComputedLayout {
-    compute_layout_with_layers(total, chrome, root, zoomed_block_id, None, &[], fallback_block_id)
+    compute_layout_with_layers(
+        total,
+        chrome,
+        root,
+        zoomed_block_id,
+        None,
+        &[],
+        fallback_block_id,
+    )
 }
 
 /// Full workspace layout including Rex floating layers (API >= 13) and floating-layer zoom.
@@ -504,7 +527,12 @@ pub fn compute_layout_with_layers(
         let pane_count = raw_panes.len();
         let show_header = should_show_header(chrome.pane_headers, pane_count, false);
         for (block_id, rect) in raw_panes {
-            out.panes.push(build_pane_slot(block_id, rect, show_header, chrome.pane_scrollbars));
+            out.panes.push(build_pane_slot(
+                block_id,
+                rect,
+                show_header,
+                chrome.pane_scrollbars,
+            ));
         }
     }
 
@@ -517,19 +545,11 @@ pub fn compute_layout_with_layers(
         let [bx, by, bw, bh] = layer.bounds;
         let w = ((f64::from(vp.width) * bw).round() as u16).clamp(10, vp.width);
         let h = ((f64::from(vp.height) * bh).round() as u16).clamp(5, vp.height);
-        let x = vp.x
-            + ((f64::from(vp.width) * bx).round() as u16)
-                .min(vp.width.saturating_sub(w));
-        let y = vp.y
-            + ((f64::from(vp.height) * by).round() as u16)
-                .min(vp.height.saturating_sub(h));
+        let x = vp.x + ((f64::from(vp.width) * bx).round() as u16).min(vp.width.saturating_sub(w));
+        let y =
+            vp.y + ((f64::from(vp.height) * by).round() as u16).min(vp.height.saturating_sub(h));
         let outer_rect = Rect::new(x, y, w, h);
-        let inner_rect = Rect::new(
-            x + 1,
-            y + 1,
-            w.saturating_sub(2),
-            h.saturating_sub(2),
-        );
+        let inner_rect = Rect::new(x + 1, y + 1, w.saturating_sub(2), h.saturating_sub(2));
         let title_bar_rect = Rect::new(x, y, w, 1);
         let minimize_btn = (w >= 14).then(|| Rect::new(x + w - 5, y, 3, 1));
         let resize_handle = Some(Rect::new(x + w - 1, y + h - 1, 1, 1));
@@ -572,7 +592,12 @@ fn should_show_header(mode: PaneHeaderMode, pane_count: usize, zoomed: bool) -> 
     }
 }
 
-fn build_pane_slot(block_id: String, outer_rect: Rect, show_header: bool, scrollbar: bool) -> PaneSlot {
+fn build_pane_slot(
+    block_id: String,
+    outer_rect: Rect,
+    show_header: bool,
+    scrollbar: bool,
+) -> PaneSlot {
     let mut slot = build_pane_slot_inner(block_id, outer_rect, show_header);
     let c = slot.content_rect;
     if scrollbar && c.width > 4 {
@@ -603,7 +628,11 @@ fn build_pane_slot_inner(block_id: String, outer_rect: Rect, show_header: bool) 
     );
     // Fold buttons into the menu as the header narrows; close stays down to 4 cells.
     let fit = (header.width.saturating_sub(HEADER_MIN_TITLE) / HEADER_BUTTON_W) as usize;
-    let count = if header.width >= HEADER_BUTTON_W + 2 { fit.clamp(1, 4) } else { 0 };
+    let count = if header.width >= HEADER_BUTTON_W + 2 {
+        fit.clamp(1, 4)
+    } else {
+        0
+    };
     let kept = &HeaderButton::KEEP[..count];
     let shown: Vec<HeaderButton> = HeaderButton::ORDER
         .into_iter()
@@ -892,10 +921,11 @@ fn find_resize_border_rec(
         let is_vertical = matches!(split.direction, SplitDirection::Vertical);
         if is_vertical == want_vertical
             && let (Some(before), Some(after)) = (split.before.as_deref(), split.after.as_deref())
-            && let (Some(before_id), Some(after_id)) = (last_block_id(before), first_block_id(after))
+            && let (Some(before_id), Some(after_id)) =
+                (last_block_id(before), first_block_id(after))
         {
-            let next_ratio = (((split.ratio + delta).clamp(0.05, 0.95)) * 10_000.0).round()
-                / 10_000.0;
+            let next_ratio =
+                (((split.ratio + delta).clamp(0.05, 0.95)) * 10_000.0).round() / 10_000.0;
             // Reject steps that would move backwards (e.g. ratio 0.98 + 0.05 clamped to 0.95) or
             // emit repeated no-op RPCs at the clamp limit.
             let moved_intended = if delta > 0.0 {
@@ -947,11 +977,7 @@ pub fn pane_cell_at(
     row: u16,
     clamp: bool,
 ) -> Option<(u16, u16)> {
-    if content_rect.width == 0
-        || content_rect.height == 0
-        || frame.cols == 0
-        || frame.rows == 0
-    {
+    if content_rect.width == 0 || content_rect.height == 0 || frame.cols == 0 || frame.rows == 0 {
         return None;
     }
     let vis_cols = usize::from(content_rect.width).min(usize::from(frame.cols));
@@ -997,14 +1023,26 @@ mod tests {
     fn scrollbar_thumb_tracks_position_and_round_trips() {
         let track = Rect::new(10, 2, 1, 20);
         // 80 lines of history above a 20-row screen: thumb is 1/5 of the track.
-        assert_eq!(scrollbar_thumb(80, 0, 20, track), Some((2 + 16, 4)), "live bottom");
+        assert_eq!(
+            scrollbar_thumb(80, 0, 20, track),
+            Some((2 + 16, 4)),
+            "live bottom"
+        );
         assert_eq!(scrollbar_thumb(80, 80, 20, track), Some((2, 4)), "oldest");
-        assert_eq!(scrollbar_thumb(0, 0, 20, track), None, "no history, no thumb");
+        assert_eq!(
+            scrollbar_thumb(0, 0, 20, track),
+            None,
+            "no history, no thumb"
+        );
         for offset in [0, 20, 40, 80] {
             let (top, _) = scrollbar_thumb(80, offset, 20, track).unwrap();
             assert_eq!(scrollbar_offset_at(80, 20, track, top, 0), offset);
         }
-        assert_eq!(scrollbar_offset_at(80, 20, track, 0, 0), 80, "above the track clamps");
+        assert_eq!(
+            scrollbar_offset_at(80, 20, track, 0, 0),
+            80,
+            "above the track clamps"
+        );
     }
 
     #[test]
@@ -1014,7 +1052,11 @@ mod tests {
         assert_eq!(slot.scrollbar_rect, Some(Rect::new(39, 1, 1, 9)));
         slot.reclaim_scrollbar();
         assert_eq!((slot.content_rect.width, slot.scrollbar_rect), (40, None));
-        assert!(build_pane_slot("b".into(), Rect::new(0, 0, 4, 10), true, true).scrollbar_rect.is_none());
+        assert!(
+            build_pane_slot("b".into(), Rect::new(0, 0, 4, 10), true, true)
+                .scrollbar_rect
+                .is_none()
+        );
     }
 
     #[test]
@@ -1034,7 +1076,11 @@ mod tests {
         assert!(shown(4).is_empty());
         let slot = build_pane_slot("b".into(), Rect::new(5, 2, 40, 5), true, false);
         let last = slot.buttons.last().unwrap().1;
-        assert_eq!(last.x + last.width, 45, "buttons end at the header's right edge");
+        assert_eq!(
+            last.x + last.width,
+            45,
+            "buttons end at the header's right edge"
+        );
         assert_eq!(slot.title_rect.unwrap().width, 40 - 12);
     }
     use crate::rex::terminal::Cell;

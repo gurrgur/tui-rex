@@ -494,8 +494,8 @@ impl RenderThread {
                             //   Ghostty cannot misinterpret it as an OSC 9 subcommand (9;4 / 9;9).
                             // - Wrap in tmux DCS passthrough when `$TMUX` is set.
                             if forward_notifications {
-                                let in_tmux = std::env::var_os("TMUX")
-                                    .is_some_and(|v| !v.is_empty());
+                                let in_tmux =
+                                    std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
                                 let now = std::time::Instant::now();
                                 for (seq, body, received_at) in &snap.recent_notifications {
                                     if *seq <= last_notified_seq {
@@ -522,8 +522,8 @@ impl RenderThread {
                                 }
                             }
                             if !snap.recent_clipboard.is_empty() {
-                                let in_tmux = std::env::var_os("TMUX")
-                                    .is_some_and(|v| !v.is_empty());
+                                let in_tmux =
+                                    std::env::var_os("TMUX").is_some_and(|v| !v.is_empty());
                                 let now = std::time::Instant::now();
                                 for (seq, text, created_at) in &snap.recent_clipboard {
                                     if *seq <= last_clipboard_seq {

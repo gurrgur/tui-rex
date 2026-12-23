@@ -1,7 +1,7 @@
 use crate::{
     commands::{Command, Target, resolve_block, resolve_window, target_exists},
-    input::palette::{self, Dest, PaletteEntry},
     input::keymap::Keymap,
+    input::palette::{self, Dest, PaletteEntry},
     rex::{
         activity::GotoFilter,
         host::{HostCommand, HostSnapshot, ScrollAction, YankScope},
@@ -50,16 +50,9 @@ impl PromptKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmAction {
-    CloseBlock {
-        block_id: String,
-    },
-    CloseWindow {
-        window_id: String,
-    },
-    DestroySession {
-        host_id: String,
-        session_id: String,
-    },
+    CloseBlock { block_id: String },
+    CloseWindow { window_id: String },
+    DestroySession { host_id: String, session_id: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,7 +313,10 @@ impl InputRouter {
     /// Run the palette row with `key` (mouse click).
     pub fn execute_palette_key(&mut self, key: &str, snap: &HostSnapshot) -> InputAction {
         let UiMode::Palette {
-            query, filter, dest, ..
+            query,
+            filter,
+            dest,
+            ..
         } = &self.mode
         else {
             return InputAction::None;
@@ -597,11 +593,7 @@ impl InputRouter {
         false
     }
 
-    pub fn execute_context_menu_index(
-        &mut self,
-        index: usize,
-        snap: &HostSnapshot,
-    ) -> InputAction {
+    pub fn execute_context_menu_index(&mut self, index: usize, snap: &HostSnapshot) -> InputAction {
         let item = match &self.mode {
             UiMode::ContextMenu { items, .. } => items.get(index).cloned(),
             _ => None,
@@ -638,7 +630,12 @@ impl InputRouter {
 
     /// Execute a registry command on `target` (REDESIGN.md §2). Commands whose target vanished
     /// do nothing.
-    pub fn run_command(&mut self, cmd: Command, target: &Target, snap: &HostSnapshot) -> InputAction {
+    pub fn run_command(
+        &mut self,
+        cmd: Command,
+        target: &Target,
+        snap: &HostSnapshot,
+    ) -> InputAction {
         if !target_exists(target, snap) {
             return InputAction::ModeChanged;
         }
@@ -684,7 +681,9 @@ impl InputRouter {
             Command::PaneSplitRight => split(SplitDirection::Horizontal),
             Command::PaneSplitDown => split(SplitDirection::Vertical),
             Command::PaneClose => match block {
-                Some(b) => self.request_close_block(b, block_label.as_deref().unwrap_or("pane"), snap),
+                Some(b) => {
+                    self.request_close_block(b, block_label.as_deref().unwrap_or("pane"), snap)
+                }
                 None => InputAction::ModeChanged,
             },
             Command::PaneToggleZoom => InputAction::Host(HostCommand::ToggleZoom {
@@ -805,7 +804,12 @@ impl InputRouter {
                         host_id,
                         session_id,
                         label,
-                    } => (host_id.clone(), session_id.clone(), label.clone(), label.clone()),
+                    } => (
+                        host_id.clone(),
+                        session_id.clone(),
+                        label.clone(),
+                        label.clone(),
+                    ),
                     _ => match snap.sessions.iter().find(|s| s.active) {
                         // Pre-fill only an actual server label (never a short ID).
                         Some(s) => (
@@ -850,10 +854,7 @@ impl InputRouter {
             && snap.panes.iter().all(|(bid, pane)| {
                 pane.shell_idle
                     || pane.exited
-                    || snap
-                        .frames
-                        .get(bid)
-                        .is_some_and(|f| f.exit_code.is_some())
+                    || snap.frames.get(bid).is_some_and(|f| f.exit_code.is_some())
             });
         if self.close_confirm == "never"
             || (self.close_confirm == "if_running" && all_idle_or_exited)
@@ -910,7 +911,9 @@ impl InputRouter {
                 *cursor = at + clean.len();
                 InputAction::ModeChanged
             }
-            UiMode::Palette { query, selected, .. } => {
+            UiMode::Palette {
+                query, selected, ..
+            } => {
                 let clean = sanitize_label(text, 64);
                 if clean.is_empty() {
                     return InputAction::None;
@@ -961,9 +964,7 @@ impl InputRouter {
                 .frames
                 .get(&block_id)
                 .is_some_and(|f| f.exit_code.is_some());
-        if self.close_confirm == "never"
-            || (self.close_confirm == "if_running" && idle_or_exited)
-        {
+        if self.close_confirm == "never" || (self.close_confirm == "if_running" && idle_or_exited) {
             return InputAction::Host(HostCommand::CloseBlock {
                 block_id: Some(block_id),
             });
@@ -996,7 +997,10 @@ impl InputRouter {
         }
 
         // A held Enter must not accept the overlay that the previous Enter opened.
-        if event.kind == KeyEventKind::Repeat && event.code == KeyCode::Enter && self.mode.is_overlay() {
+        if event.kind == KeyEventKind::Repeat
+            && event.code == KeyCode::Enter
+            && self.mode.is_overlay()
+        {
             return InputAction::None;
         }
 
@@ -1016,7 +1020,9 @@ impl InputRouter {
             UiMode::Terminal => self.handle_terminal_key(event, norm_code, snap),
             UiMode::SendNextKey => match self.handle_terminal_key(event, norm_code, snap) {
                 // Redraw so the NEXT KEY chip disappears.
-                act @ InputAction::SendKey(_) => InputAction::Batch(vec![InputAction::ModeChanged, act]),
+                act @ InputAction::SendKey(_) => {
+                    InputAction::Batch(vec![InputAction::ModeChanged, act])
+                }
                 act => act,
             },
             UiMode::Resize => self.handle_resize_key(event, snap),
@@ -2176,18 +2182,14 @@ fn first_non_blank_col(frame: &crate::rex::terminal::Frame, y: u16) -> u16 {
     let Some(row) = frame.cells.get(usize::from(y)) else {
         return 0;
     };
-    row.iter()
-        .position(|c| !cell_is_blank(c))
-        .unwrap_or(0) as u16
+    row.iter().position(|c| !cell_is_blank(c)).unwrap_or(0) as u16
 }
 
 fn last_non_blank_col(frame: &crate::rex::terminal::Frame, y: u16) -> u16 {
     let Some(row) = frame.cells.get(usize::from(y)) else {
         return 0;
     };
-    row.iter()
-        .rposition(|c| !cell_is_blank(c))
-        .unwrap_or(0) as u16
+    row.iter().rposition(|c| !cell_is_blank(c)).unwrap_or(0) as u16
 }
 
 fn next_word_start(frame: &crate::rex::terminal::Frame, y: u16, x: u16) -> u16 {
@@ -2201,10 +2203,7 @@ fn next_word_start(frame: &crate::rex::terminal::Frame, y: u16, x: u16) -> u16 {
     let start_word = cell_is_word(&row[i]);
     let start_blank = cell_is_blank(&row[i]);
     if !start_blank {
-        while i + 1 < row.len()
-            && !cell_is_blank(&row[i])
-            && cell_is_word(&row[i]) == start_word
-        {
+        while i + 1 < row.len() && !cell_is_blank(&row[i]) && cell_is_word(&row[i]) == start_word {
             i += 1;
         }
     }
@@ -2308,7 +2307,10 @@ mod tests {
             (Command::TabClose, &window),
             (Command::TabMoveLeft, &window),
         ] {
-            assert!(matches!(router.run_command(cmd, target, &snap), InputAction::ModeChanged));
+            assert!(matches!(
+                router.run_command(cmd, target, &snap),
+                InputAction::ModeChanged
+            ));
             assert_eq!(router.mode(), &UiMode::Terminal);
         }
     }
@@ -2320,7 +2322,11 @@ mod tests {
         snap.sessions = vec![session_item("empty", false)];
         let mut router = InputRouter::new("never".into(), false);
         router.run_command(Command::PaletteGoto, &Target::Focused, &snap);
-        match router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap) {
+        match router.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            false,
+            &snap,
+        ) {
             InputAction::SelectHostSession { session_id, .. } => assert_eq!(session_id, "empty"),
             other => panic!("expected SelectHostSession, got {other:?}"),
         }
@@ -2348,12 +2354,19 @@ mod tests {
             label: "sh".into(),
         };
         router.run_command(Command::PaneMoveTo, &target, &snap);
-        match router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap) {
+        match router.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            false,
+            &snap,
+        ) {
             InputAction::Host(HostCommand::MoveBlock {
                 block_id,
                 anchor_block_id,
                 ..
-            }) => assert_eq!((block_id.as_str(), anchor_block_id.as_str()), ("b1", "w2-b")),
+            }) => assert_eq!(
+                (block_id.as_str(), anchor_block_id.as_str()),
+                ("b1", "w2-b")
+            ),
             other => panic!("expected MoveBlock, got {other:?}"),
         }
     }
@@ -2395,7 +2408,8 @@ mod tests {
     #[test]
     fn bound_chord_release_does_not_leak_and_plain_ctrl_b_reaches_the_pane() {
         let snap = empty_snap();
-        let mut router = InputRouter::new("if_running".into(), true).with_keymap(Keymap::defaults());
+        let mut router =
+            InputRouter::new("if_running".into(), true).with_keymap(Keymap::defaults());
         let zoom = |kind| KeyEvent::new_with_kind(KeyCode::Char('Z'), KeyModifiers::CONTROL, kind);
         assert!(matches!(
             router.handle_key(zoom(KeyEventKind::Press), false, &snap),
@@ -2405,12 +2419,26 @@ mod tests {
             router.handle_key(zoom(KeyEventKind::Repeat), false, &snap),
             InputAction::None
         ));
-        let release = KeyEvent::new_with_kind(KeyCode::Char('z'), KeyModifiers::CONTROL, KeyEventKind::Release);
-        assert!(matches!(router.handle_key(release, false, &snap), InputAction::None));
+        let release = KeyEvent::new_with_kind(
+            KeyCode::Char('z'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release,
+        );
+        assert!(matches!(
+            router.handle_key(release, false, &snap),
+            InputAction::None
+        ));
 
         // There is no prefix: ctrl+b is an ordinary pane key.
-        match router.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL), false, &snap) {
-            InputAction::SendKey(v) => assert_eq!((v["key"].as_str(), v["mods"].as_str()), (Some("key_b"), Some("ctrl"))),
+        match router.handle_key(
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            false,
+            &snap,
+        ) {
+            InputAction::SendKey(v) => assert_eq!(
+                (v["key"].as_str(), v["mods"].as_str()),
+                (Some("key_b"), Some("ctrl"))
+            ),
             other => panic!("expected SendKey, got {other:?}"),
         }
         assert_eq!(*router.mode(), UiMode::Terminal);
@@ -2419,9 +2447,7 @@ mod tests {
     #[test]
     fn prompt_supports_readline_paste_and_grapheme_editing() {
         let snap = empty_snap();
-        let mut router = InputRouter::new("never".into(),
-            false,
-        );
+        let mut router = InputRouter::new("never".into(), false);
         router.run_command(Command::SessionNew, &Target::Focused, &snap);
         assert!(matches!(
             router.handle_paste("foo\nbar"),
@@ -2434,7 +2460,11 @@ mod tests {
             false,
             &snap,
         );
-        match router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap) {
+        match router.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            false,
+            &snap,
+        ) {
             InputAction::Host(HostCommand::CreateSession { label }) => {
                 assert_eq!(label.as_deref(), Some("foobar"));
             }
@@ -2513,7 +2543,11 @@ mod tests {
         let mut router = InputRouter::new("never".into(), false).with_keymap(Keymap::defaults());
         // ctrl+shift+g (kitty alternate-key form) opens the goto view.
         assert!(matches!(
-            router.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::CONTROL), false, &snap),
+            router.handle_key(
+                KeyEvent::new(KeyCode::Char('G'), KeyModifiers::CONTROL),
+                false,
+                &snap
+            ),
             InputAction::HydrateAllForGoto
         ));
         let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
@@ -2579,14 +2613,17 @@ mod tests {
             });
         }
         snap.windows.push(window_tab("w1", true));
-        let mut router =
-            InputRouter::new("never".into(), false);
+        let mut router = InputRouter::new("never".into(), false);
         let target = Target::Window {
             window_id: "w1".into(),
             label: "agents".into(),
         };
         router.run_command(Command::TabMoveToSession, &target, &snap);
-        match router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap) {
+        match router.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            false,
+            &snap,
+        ) {
             InputAction::Host(HostCommand::TransferWindow {
                 window_id,
                 to_session_id,
@@ -2599,16 +2636,22 @@ mod tests {
     #[test]
     fn confirm_needs_fresh_press() {
         let snap = empty_snap();
-        let mut router =
-            InputRouter::new("always".into(), true);
+        let mut router = InputRouter::new("always".into(), true);
         router.request_close_block("b1".into(), "pane", &snap);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-        assert!(matches!(router.handle_key(enter, false, &snap), InputAction::None));
+        assert!(matches!(
+            router.handle_key(enter, false, &snap),
+            InputAction::None
+        ));
         if let UiMode::Confirm { opened_at, .. } = &mut router.mode {
             *opened_at -= CONFIRM_ARM_DELAY;
         }
-        let repeat = KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
-        assert!(matches!(router.handle_key(repeat, false, &snap), InputAction::None));
+        let repeat =
+            KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
+        assert!(matches!(
+            router.handle_key(repeat, false, &snap),
+            InputAction::None
+        ));
         assert!(matches!(
             router.handle_key(enter, false, &snap),
             InputAction::Host(HostCommand::CloseBlock { .. })
@@ -2620,16 +2663,28 @@ mod tests {
         let snap = empty_snap();
         let mut router = InputRouter::new("never".into(), true).with_keymap(Keymap::defaults());
         assert!(matches!(
-            router.handle_key(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::CONTROL), false, &snap),
+            router.handle_key(
+                KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::CONTROL),
+                false,
+                &snap
+            ),
             InputAction::Detach
         ));
         // Without a server, plain q still detaches and r retries.
         assert!(matches!(
-            router.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), true, &snap),
+            router.handle_key(
+                KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+                true,
+                &snap
+            ),
             InputAction::Detach
         ));
         assert!(matches!(
-            router.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), true, &snap),
+            router.handle_key(
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+                true,
+                &snap
+            ),
             InputAction::Retry
         ));
     }
@@ -2666,29 +2721,48 @@ mod tests {
             ..Default::default()
         });
 
-        let mut router =
-            InputRouter::new("never".into(), false);
+        let mut router = InputRouter::new("never".into(), false);
         // Palette: "resize" -> Resize Pane… enters Resize mode.
         router.run_command(Command::PaletteCommands, &Target::Focused, &snap);
         for c in "resize".chars() {
-            router.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), false, &snap);
+            router.handle_key(
+                KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                false,
+                &snap,
+            );
         }
-        router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap);
+        router.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            false,
+            &snap,
+        );
         assert_eq!(*router.mode(), UiMode::Resize);
 
-        match router.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), false, &snap) {
+        match router.handle_key(
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE),
+            false,
+            &snap,
+        ) {
             InputAction::Host(HostCommand::ResizePane { ratio, .. }) => {
                 assert!((ratio - 0.55).abs() < 1e-6);
             }
             other => panic!("expected ResizePane 0.55, got {other:?}"),
         }
-        match router.handle_key(KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT), false, &snap) {
+        match router.handle_key(
+            KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT),
+            false,
+            &snap,
+        ) {
             InputAction::Host(HostCommand::ResizePane { ratio, .. }) => {
                 assert!((ratio - 0.49).abs() < 1e-6);
             }
             other => panic!("expected ResizePane 0.49, got {other:?}"),
         }
-        router.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), false, &snap);
+        router.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            false,
+            &snap,
+        );
         assert_eq!(*router.mode(), UiMode::Terminal);
     }
 
@@ -2706,8 +2780,7 @@ mod tests {
             is_terminal: true,
             owner: None,
         });
-        let mut router =
-            InputRouter::new("never".into(), false);
+        let mut router = InputRouter::new("never".into(), false);
         router.run_command(Command::PaneCopyMode, &Target::Focused, &snap);
         assert!(matches!(router.mode(), UiMode::Copy { .. }));
 
@@ -2730,16 +2803,28 @@ mod tests {
 
         // `v` starts a tracked selection; `l` extends it via UpdateSelection.
         assert!(matches!(
-            router.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), false, &snap),
+            router.handle_key(
+                KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+                false,
+                &snap
+            ),
             InputAction::Host(HostCommand::StartSelection { .. })
         ));
         assert!(matches!(
-            router.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE), false, &snap),
+            router.handle_key(
+                KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE),
+                false,
+                &snap
+            ),
             InputAction::Host(HostCommand::UpdateSelection { .. })
         ));
 
         // `Y` exits Copy mode with full cleanup batch (Yank + ClearSelection + SearchSet + ScrollBottom).
-        match router.handle_key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT), false, &snap) {
+        match router.handle_key(
+            KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT),
+            false,
+            &snap,
+        ) {
             InputAction::Batch(acts) => assert_eq!(acts.len(), 4),
             other => panic!("expected cleanup Batch on Y, got {other:?}"),
         }
@@ -2747,8 +2832,15 @@ mod tests {
 
         // Once back in Terminal mode, deferred remote prompt opens and routes ReplyPrompt via HostTo.
         assert!(router.sync_rex_prompt(&snap));
-        assert!(matches!(router.mode(), UiMode::RexPrompt { pending: false, .. }));
-        match router.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false, &snap) {
+        assert!(matches!(
+            router.mode(),
+            UiMode::RexPrompt { pending: false, .. }
+        ));
+        match router.handle_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            false,
+            &snap,
+        ) {
             InputAction::HostTo {
                 host_id,
                 cmd: HostCommand::ReplyPrompt { call_id, answer },
@@ -2760,7 +2852,10 @@ mod tests {
             other => panic!("expected HostTo ReplyPrompt, got {other:?}"),
         }
         // Prompt stays open in `pending: true` until server confirms or rejects!
-        assert!(matches!(router.mode(), UiMode::RexPrompt { pending: true, .. }));
+        assert!(matches!(
+            router.mode(),
+            UiMode::RexPrompt { pending: true, .. }
+        ));
     }
 
     /// Kitty alternate-key events (`Char('P') + CONTROL`) must reach chords and panes with SHIFT.
@@ -2785,7 +2880,8 @@ mod tests {
         router.mode = UiMode::Terminal;
 
         // An unbound ctrl+shift+b goes to the pane with shift.
-        let InputAction::SendKey(p) = router.handle_key(ev('B', KeyEventKind::Press), false, &snap) else {
+        let InputAction::SendKey(p) = router.handle_key(ev('B', KeyEventKind::Press), false, &snap)
+        else {
             panic!("ctrl+shift+b should be forwarded");
         };
         assert_eq!(p["mods"], "shift+ctrl");
@@ -2795,21 +2891,29 @@ mod tests {
             InputAction::SendKey(_)
         ));
 
-        let sup = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL | KeyModifiers::SUPER);
-        assert!(matches!(router.handle_key(sup, false, &snap), InputAction::SendKey(_)));
+        let sup = KeyEvent::new(
+            KeyCode::Char('b'),
+            KeyModifiers::CONTROL | KeyModifiers::SUPER,
+        );
+        assert!(matches!(
+            router.handle_key(sup, false, &snap),
+            InputAction::SendKey(_)
+        ));
         assert!(matches!(router.mode(), UiMode::Terminal));
     }
 
     #[test]
     fn send_next_key_forwards_one_bound_chord() {
         let snap = empty_snap();
-        let mut router = InputRouter::new("never".into(), true)
-            .with_keymap(Keymap::defaults());
+        let mut router = InputRouter::new("never".into(), true).with_keymap(Keymap::defaults());
         let new_tab = KeyEvent::new(KeyCode::Char('T'), KeyModifiers::CONTROL);
         router.run_command(Command::PaneSendNextKey, &Target::Focused, &snap);
         let held_enter =
             KeyEvent::new_with_kind(KeyCode::Enter, KeyModifiers::NONE, KeyEventKind::Repeat);
-        assert!(matches!(router.handle_key(held_enter, false, &snap), InputAction::None));
+        assert!(matches!(
+            router.handle_key(held_enter, false, &snap),
+            InputAction::None
+        ));
         assert_eq!(router.mode(), &UiMode::SendNextKey);
         assert!(matches!(
             router.handle_key(new_tab, false, &snap),
@@ -2826,10 +2930,21 @@ mod tests {
     fn shifted_symbol_release_pairs_with_press() {
         let snap = empty_snap();
         let mut router = InputRouter::new("never".into(), true);
-        let press = KeyEvent::new_with_kind(KeyCode::Char('!'), KeyModifiers::SHIFT, KeyEventKind::Press);
-        let release = KeyEvent::new_with_kind(KeyCode::Char('1'), KeyModifiers::NONE, KeyEventKind::Release);
-        assert!(matches!(router.handle_key(press, false, &snap), InputAction::SendKey(_)));
-        assert!(matches!(router.handle_key(release, false, &snap), InputAction::SendKey(_)));
+        let press =
+            KeyEvent::new_with_kind(KeyCode::Char('!'), KeyModifiers::SHIFT, KeyEventKind::Press);
+        let release = KeyEvent::new_with_kind(
+            KeyCode::Char('1'),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        );
+        assert!(matches!(
+            router.handle_key(press, false, &snap),
+            InputAction::SendKey(_)
+        ));
+        assert!(matches!(
+            router.handle_key(release, false, &snap),
+            InputAction::SendKey(_)
+        ));
     }
 
     #[test]

@@ -29,9 +29,9 @@ use rexrs::api::{
     session::{
         Attach, Bootstrap, BootstrapDataTicket, Bounds, CloseWindow, Create, CreateInitialWindow,
         DescribeBlock, Destroy, DisownBlock, FloatBlock, FocusBlock, List as SessionList,
-        Move as SessionMove, MoveBlock, MoveWindow, NewSplit, NewWindow, OwnBlock, RaiseLayer, ResizeLayer, ResizePane,
-        SetLabel, SetLayerState, SetWindowLabel, SwapBlocks, TransferWindow,
-        View as SessionView, ViewLayoutNode, ZoomBlock,
+        Move as SessionMove, MoveBlock, MoveWindow, NewSplit, NewWindow, OwnBlock, RaiseLayer,
+        ResizeLayer, ResizePane, SetLabel, SetLayerState, SetWindowLabel, SwapBlocks,
+        TransferWindow, View as SessionView, ViewLayoutNode, ZoomBlock,
     },
     terminal::{
         Area as TerminalArea, BlobRead as TerminalBlobRead, ClipboardRead as TerminalClipboardRead,
@@ -461,7 +461,10 @@ impl HostHandle {
             config.endpoint.clone(),
         ));
 
-        let thread_name = format!("tui-rex-host-{}", config.host_label.chars().take(12).collect::<String>());
+        let thread_name = format!(
+            "tui-rex-host-{}",
+            config.host_label.chars().take(12).collect::<String>()
+        );
         let join = thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
@@ -1080,7 +1083,9 @@ async fn run_connected_session(
         };
         let prompt_sleep = async {
             match channels.active_prompt.as_ref() {
-                Some(p) => tokio::time::sleep_until(tokio::time::Instant::from_std(p.deadline)).await,
+                Some(p) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(p.deadline)).await
+                }
                 None => std::future::pending::<()>().await,
             }
         };
@@ -2946,9 +2951,12 @@ async fn close_window_undoable(
         if let Some(wid) = window_id {
             payload["window_id"] = json!(wid);
         }
-        tokio::time::timeout(RPC_TIMEOUT, client.call_raw("session.close_window", payload))
-            .await
-            .context("Rex RPC timed out")??;
+        tokio::time::timeout(
+            RPC_TIMEOUT,
+            client.call_raw("session.close_window", payload),
+        )
+        .await
+        .context("Rex RPC timed out")??;
     }
     Ok(())
 }
@@ -3039,9 +3047,7 @@ async fn describe_missing_non_terminals(client: &mut ControlClient, state: &mut 
             {
                 parts.push(format!("{} methods", api.methods.len()));
             }
-            state
-                .block_descriptions
-                .insert(bid, parts.join(" · "));
+            state.block_descriptions.insert(bid, parts.join(" · "));
         }
     }
 }
@@ -3204,7 +3210,8 @@ async fn hydrate_one_block(
             only_event,
             Some("program_status_changed" | "program_status_removed")
         );
-    let want_process = !status_only && (only_event.is_none() || only_event == Some("process_changed"));
+    let want_process =
+        !status_only && (only_event.is_none() || only_event == Some("process_changed"));
     let want_title = !status_only && (only_event.is_none() || only_event == Some("title_changed"));
     let want_pwd = !status_only && only_event.is_none();
 
@@ -3272,7 +3279,10 @@ async fn hydrate_one_block(
     if want_pwd {
         match call_with_seq_timed(client, TerminalPwd::new().on(session_id, block_id)).await {
             Ok(reply) => {
-                if state.seq_floors.accept_block_read(block_id, "pwd", reply.seq) {
+                if state
+                    .seq_floors
+                    .accept_block_read(block_id, "pwd", reply.seq)
+                {
                     state.activity.hydrate_pwd(block_id, reply.value.pwd);
                 }
             }
@@ -3290,21 +3300,30 @@ async fn resolve_block_cwd(
     session_id: &str,
     block_id: &str,
 ) -> Option<String> {
-    if let Ok(reply) = call_with_seq_timed(client, TerminalProcess::new().on(session_id, block_id)).await
+    if let Ok(reply) =
+        call_with_seq_timed(client, TerminalProcess::new().on(session_id, block_id)).await
         && let Ok(val) = serde_json::to_value(&reply.value)
     {
         let info = parse_process_body(&val);
         let cwd = info.cwd.clone();
-        if state.seq_floors.accept_block_read(block_id, "process", reply.seq) {
+        if state
+            .seq_floors
+            .accept_block_read(block_id, "process", reply.seq)
+        {
             state.activity.hydrate_process(block_id, info);
         }
         if let Some(cwd) = cwd.filter(|s| !s.trim().is_empty()) {
             return Some(cwd);
         }
     }
-    if let Ok(reply) = call_with_seq_timed(client, TerminalPwd::new().on(session_id, block_id)).await {
+    if let Ok(reply) =
+        call_with_seq_timed(client, TerminalPwd::new().on(session_id, block_id)).await
+    {
         let pwd = reply.value.pwd.clone();
-        if state.seq_floors.accept_block_read(block_id, "pwd", reply.seq) {
+        if state
+            .seq_floors
+            .accept_block_read(block_id, "pwd", reply.seq)
+        {
             state.activity.hydrate_pwd(block_id, pwd.clone());
         }
         if let Some(cwd) = pwd
@@ -3382,10 +3401,9 @@ async fn handle_control_event(
                     Some("clipboard_written" | "selection_copied")
                 )
             {
-                if let (Some(sid), Some(bid)) = (
-                    ev.session_id.as_deref(),
-                    ev.payload["block_id"].as_str(),
-                ) && state.active_session_id.as_deref() == Some(sid)
+                if let (Some(sid), Some(bid)) =
+                    (ev.session_id.as_deref(), ev.payload["block_id"].as_str())
+                    && state.active_session_id.as_deref() == Some(sid)
                     && state.active_block_id.as_deref() == Some(bid)
                     && state.is_block_visible(bid)
                     && let Ok(text) = read_inner_clipboard_event(client, sid, &ev.payload).await
@@ -3424,12 +3442,14 @@ async fn handle_control_event(
                     BlockEvent::Process(_) => Some("process"),
                     BlockEvent::Title(_) => Some("title"),
                     BlockEvent::Pwd(_) => Some("pwd"),
-                    BlockEvent::Progress(_) | BlockEvent::Bell | BlockEvent::Notification { .. } => {
-                        None
-                    }
+                    BlockEvent::Progress(_)
+                    | BlockEvent::Bell
+                    | BlockEvent::Notification { .. } => None,
                 };
                 if let Some(kind) = floor_kind
-                    && !state.seq_floors.accept_block_report(&block_id, kind, ev.seq)
+                    && !state
+                        .seq_floors
+                        .accept_block_report(&block_id, kind, ev.seq)
                 {
                     return;
                 }
@@ -3532,8 +3552,7 @@ async fn handle_control_event(
             state.pending_self_focus = None;
         }
         "session_destroyed" => {
-            if let Some(sid) = ev
-                .payload["session_id"]
+            if let Some(sid) = ev.payload["session_id"]
                 .as_str()
                 .or(ev.session_id.as_deref())
             {
@@ -3554,8 +3573,7 @@ async fn handle_control_event(
                 state.sessions = list.sessions;
             }
             // Queue a lightweight `SessionView` read without attaching to background sessions.
-            if let Some(sid) = ev
-                .payload["session_id"]
+            if let Some(sid) = ev.payload["session_id"]
                 .as_str()
                 .or(ev.session_id.as_deref())
                 && !state.views.contains_key(sid)
@@ -3789,24 +3807,29 @@ async fn run_block_stream(
             }
         };
 
-        let mut socket =
-            match transport::open_socket(&endpoint, "/api/data", TERMINAL_DATA_PROTOCOL, None).await
-            {
-                Ok(s) => s,
-                Err(err) => {
-                    let _ = sig_tx.send(StreamSignal::Error {
-                        block_id: block_id.clone(),
-                        message: format!("data connect failed: {err:#}"),
-                    });
-                    if let Some(t) = hello_ticket {
-                        next_ticket = Some(t);
-                    }
-                    tokio::select! {
-                        _ = &mut cancel_rx => return,
-                        _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
-                    }
+        let mut socket = match transport::open_socket(
+            &endpoint,
+            "/api/data",
+            TERMINAL_DATA_PROTOCOL,
+            None,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = sig_tx.send(StreamSignal::Error {
+                    block_id: block_id.clone(),
+                    message: format!("data connect failed: {err:#}"),
+                });
+                if let Some(t) = hello_ticket {
+                    next_ticket = Some(t);
                 }
-            };
+                tokio::select! {
+                    _ = &mut cancel_rx => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                }
+            }
+        };
 
         let welcome_res = if try_resume {
             let (prev_welcome, _) = resume_state.unwrap();
@@ -3873,7 +3896,12 @@ async fn run_block_stream(
             }
         };
 
-        let mut bg_img_rx: Option<mpsc::UnboundedReceiver<(Vec<crate::rex::terminal::FramePlacement>, Option<(usize, usize)>)>> = None;
+        let mut bg_img_rx: Option<
+            mpsc::UnboundedReceiver<(
+                Vec<crate::rex::terminal::FramePlacement>,
+                Option<(usize, usize)>,
+            )>,
+        > = None;
         let mut _bg_img_cancel: Option<CancelOnDrop> = None;
 
         loop {
@@ -4008,7 +4036,10 @@ fn spawn_background_image_decoder(
     job: crate::rex::wire::BackgroundImageJob,
     source_id: u64,
 ) -> (
-    mpsc::UnboundedReceiver<(Vec<crate::rex::terminal::FramePlacement>, Option<(usize, usize)>)>,
+    mpsc::UnboundedReceiver<(
+        Vec<crate::rex::terminal::FramePlacement>,
+        Option<(usize, usize)>,
+    )>,
     CancelOnDrop,
 ) {
     let (tx, rx) = mpsc::unbounded_channel();
@@ -4022,7 +4053,9 @@ fn spawn_background_image_decoder(
             if install_thread_local_kitty_decoder().is_err() {
                 return;
             }
-            let Ok(mut decoder) = ghostty_vt::snapshot::Decoder::new(&job.snap_bytes[..job.expected_end]) else {
+            let Ok(mut decoder) =
+                ghostty_vt::snapshot::Decoder::new(&job.snap_bytes[..job.expected_end])
+            else {
                 return;
             };
             let Ok(term) = decoder.ready() else {
@@ -4031,7 +4064,8 @@ fn spawn_background_image_decoder(
             if crate::rex::terminal::configure_kitty_limits(term).is_err() {
                 return;
             }
-            let Ok(mut placement_iter) = ghostty_vt::kitty::graphics::PlacementIterator::new() else {
+            let Ok(mut placement_iter) = ghostty_vt::kitty::graphics::PlacementIterator::new()
+            else {
                 return;
             };
             let mut image_cache = HashMap::new();
@@ -4239,10 +4273,9 @@ async fn refresh_discovered_hosts(
             if label.is_empty() || h.endpoints.is_empty() {
                 return None;
             }
-            let id = h
-                .id
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("host:{}", label.to_ascii_lowercase()));
+            let id =
+                h.id.filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("host:{}", label.to_ascii_lowercase()));
             Some(DiscoveredHost {
                 id,
                 label,
@@ -4355,7 +4388,13 @@ async fn yank_block_text(
             // of the live active bottom so `Y` always matches what the user sees on screen.
             let scrolled_back = active_streams
                 .get(block_id)
-                .and_then(|t| t.shared.borrow().last_published_frame.as_ref().map(|f| f.scrollback_offset > 0))
+                .and_then(|t| {
+                    t.shared
+                        .borrow()
+                        .last_published_frame
+                        .as_ref()
+                        .map(|f| f.scrollback_offset > 0)
+                })
                 .unwrap_or(false);
             if !scrolled_back
                 && api_revision >= 37
@@ -4366,9 +4405,8 @@ async fn yank_block_text(
                 req.trim = Some(true);
                 req.unwrap = Some(true);
                 req.max_bytes = Some(BLOB_CHUNK_MAX_BYTES);
-                req.area = Some(
-                    TerminalArea::new().from(json!({ "tag": "active", "x": 0, "y": 0 })),
-                );
+                req.area =
+                    Some(TerminalArea::new().from(json!({ "tag": "active", "x": 0, "y": 0 })));
                 if let Ok(res) = fetch_formatted_blob(client, sid, block_id, req).await {
                     return Ok(res);
                 }
@@ -4459,7 +4497,10 @@ async fn refresh_shadowed_bindings(
     shadowed_bindings: &mut Vec<String>,
 ) {
     shadowed_bindings.clear();
-    let needles: Vec<_> = shortcut_specs.iter().filter_map(|s| normalize_chord(s)).collect();
+    let needles: Vec<_> = shortcut_specs
+        .iter()
+        .filter_map(|s| normalize_chord(s))
+        .collect();
     if needles.is_empty() {
         return;
     }
@@ -4542,7 +4583,8 @@ fn normalize_chord(spec: &str) -> Option<(Vec<&'static str>, String)> {
         }
     }
     let key_raw = parts[parts.len() - 1].trim();
-    let key_norm = if let Some(inner) = key_raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+    let key_norm = if let Some(inner) = key_raw.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+    {
         let low = inner.to_ascii_lowercase();
         if let Some(ch) = low.strip_prefix("key").filter(|s| s.len() == 1) {
             ch.to_owned()

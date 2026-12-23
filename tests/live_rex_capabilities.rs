@@ -7,17 +7,17 @@
 use rexrs::api::{
     Direction, Layout, Side,
     session::{
-        Attach, Create, CreateInitialWindow, Destroy, FocusWindow, List, Move, MoveBlock, NewWindow,
-        TransferWindow, View, ViewLayoutNode, ViewResponse,
+        Attach, Create, CreateInitialWindow, Destroy, FocusWindow, List, Move, MoveBlock,
+        NewWindow, TransferWindow, View, ViewLayoutNode, ViewResponse,
     },
 };
-use tui_rex::rex::transport::{ControlClient, connect_control, default_socket_path};
 use std::{
     future::Future,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::time::timeout;
+use tui_rex::rex::transport::{ControlClient, connect_control, default_socket_path};
 
 const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,7 +43,11 @@ async fn connect(name: &str) -> Result<Option<ControlClient>, String> {
                     )
                 })
             });
-            if refused { Ok(None) } else { Err(format!("connect to {endpoint}: {err:#}")) }
+            if refused {
+                Ok(None)
+            } else {
+                Err(format!("connect to {endpoint}: {err:#}"))
+            }
         }
     }
 }
@@ -89,7 +93,10 @@ where
         Ok(Err(_)) => panic!("{name}: timed out after {BODY_TIMEOUT:?}"),
         Ok(Ok(())) => {}
     }
-    assert!(cleanup_errors.is_empty(), "cleanup failed: {cleanup_errors:?}");
+    assert!(
+        cleanup_errors.is_empty(),
+        "cleanup failed: {cleanup_errors:?}"
+    );
 }
 
 /// Creates (and registers for cleanup) a session whose window holds two side-by-side shells.
@@ -111,7 +118,11 @@ async fn new_window(c: &mut ControlClient, sid: &str) -> String {
     let mut req = NewWindow::new(sid);
     req.layout = Some(Layout::shell());
     req.focus = Some(false);
-    c.call(req).await.expect("new window").window_id.expect("window id")
+    c.call(req)
+        .await
+        .expect("new window")
+        .window_id
+        .expect("window id")
 }
 
 async fn view(c: &mut ControlClient, sid: &str) -> ViewResponse {
@@ -156,13 +167,20 @@ fn windows(v: &ViewResponse) -> Vec<(String, Vec<String>)> {
 }
 
 fn blocks_of(v: &ViewResponse, win: &str) -> Vec<String> {
-    windows(v).into_iter().find(|(w, _)| w == win).map(|(_, b)| b).unwrap_or_default()
+    windows(v)
+        .into_iter()
+        .find(|(w, _)| w == win)
+        .map(|(_, b)| b)
+        .unwrap_or_default()
 }
 
 fn api_code<T>(res: rexrs::Result<T>) -> String {
     match res {
         Ok(_) => "ok".to_owned(),
-        Err(err) => err.api().map(|e| e.code().to_owned()).unwrap_or_else(|| format!("non-api: {err}")),
+        Err(err) => err
+            .api()
+            .map(|e| e.code().to_owned())
+            .unwrap_or_else(|| format!("non-api: {err}")),
     }
 }
 
@@ -177,7 +195,11 @@ async fn move_unfocused_block_across_windows() {
         let active_before = v.active_window_id.clone();
         let (src_win, src_blocks) = windows(&v)[0].clone();
         let focused = v.windows[0].focused_block_id.clone();
-        let unfocused = src_blocks.iter().find(|b| Some(*b) != focused.as_ref()).unwrap().clone();
+        let unfocused = src_blocks
+            .iter()
+            .find(|b| Some(*b) != focused.as_ref())
+            .unwrap()
+            .clone();
         let anchor = blocks_of(&v, &target_win)[0].clone();
 
         let mut mv = MoveBlock::new(&sid, &unfocused, &anchor).direction(Direction::Vertical);
@@ -185,13 +207,25 @@ async fn move_unfocused_block_across_windows() {
         c.call(mv).await.expect("move_block across windows");
 
         let v = view(&mut c, &sid).await;
-        assert_eq!(blocks_of(&v, &target_win), vec![unfocused.clone(), anchor.clone()], "inserted before anchor");
-        assert_eq!(v.active_window_id, active_before, "unfocused move keeps active window");
+        assert_eq!(
+            blocks_of(&v, &target_win),
+            vec![unfocused.clone(), anchor.clone()],
+            "inserted before anchor"
+        );
+        assert_eq!(
+            v.active_window_id, active_before,
+            "unfocused move keeps active window"
+        );
 
         let last = blocks_of(&v, &src_win)[0].clone();
-        c.call(MoveBlock::new(&sid, &last, &anchor)).await.expect("move last block");
+        c.call(MoveBlock::new(&sid, &last, &anchor))
+            .await
+            .expect("move last block");
         let v = view(&mut c, &sid).await;
-        assert!(windows(&v).iter().all(|(w, _)| *w != src_win), "emptied source window is closed");
+        assert!(
+            windows(&v).iter().all(|(w, _)| *w != src_win),
+            "emptied source window is closed"
+        );
     })
     .await;
 }
@@ -205,17 +239,38 @@ async fn move_focused_block_activates_destination() {
         let target_win = new_window(&mut c, &sid).await;
         let v = view(&mut c, &sid).await;
         let src_win = windows(&v)[0].0.clone();
-        let focused = v.windows[0].focused_block_id.clone().expect("source has focus");
+        let focused = v.windows[0]
+            .focused_block_id
+            .clone()
+            .expect("source has focus");
         assert_eq!(v.active_window_id.as_deref(), Some(src_win.as_str()));
         let anchor = blocks_of(&v, &target_win)[0].clone();
 
-        c.call(MoveBlock::new(&sid, &focused, &anchor)).await.expect("move focused block");
+        c.call(MoveBlock::new(&sid, &focused, &anchor))
+            .await
+            .expect("move focused block");
 
         let v = view(&mut c, &sid).await;
-        assert_eq!(v.active_window_id.as_deref(), Some(target_win.as_str()), "destination active");
-        let target = v.windows.iter().find(|w| w.window_id.as_deref() == Some(&target_win)).unwrap();
-        assert_eq!(target.focused_block_id.as_deref(), Some(focused.as_str()), "moved block focused");
-        assert_eq!(blocks_of(&v, &src_win).len(), 1, "source window survives with its other block");
+        assert_eq!(
+            v.active_window_id.as_deref(),
+            Some(target_win.as_str()),
+            "destination active"
+        );
+        let target = v
+            .windows
+            .iter()
+            .find(|w| w.window_id.as_deref() == Some(&target_win))
+            .unwrap();
+        assert_eq!(
+            target.focused_block_id.as_deref(),
+            Some(focused.as_str()),
+            "moved block focused"
+        );
+        assert_eq!(
+            blocks_of(&v, &src_win).len(),
+            1,
+            "source window survives with its other block"
+        );
     })
     .await;
 }
@@ -240,13 +295,22 @@ async fn move_block_rejects_cross_session_anchor() {
 #[tokio::test]
 async fn focus_window_is_shared_between_clients() {
     live("tui-rex-cap-focus", |mut c, created| async move {
-        let mut other = connect("tui-rex-cap-focus-b").await.unwrap().expect("second client");
+        let mut other = connect("tui-rex-cap-focus-b")
+            .await
+            .unwrap()
+            .expect("second client");
         let sid = two_pane_session(&mut c, &created, "tui-rex-cap-focus").await;
         other.call(Attach::new(&sid)).await.expect("attach other");
         let win = new_window(&mut c, &sid).await;
-        c.call(FocusWindow::new(&sid, &win)).await.expect("focus_window");
+        c.call(FocusWindow::new(&sid, &win))
+            .await
+            .expect("focus_window");
         let seen = view(&mut other, &sid).await.active_window_id;
-        assert_eq!(seen.as_deref(), Some(win.as_str()), "other client sees new active window");
+        assert_eq!(
+            seen.as_deref(),
+            Some(win.as_str()),
+            "other client sees new active window"
+        );
     })
     .await;
 }
@@ -258,10 +322,23 @@ async fn transfer_last_window_keeps_source_session() {
         let a = two_pane_session(&mut c, &created, "tui-rex-cap-tr-a").await;
         let b = two_pane_session(&mut c, &created, "tui-rex-cap-tr-b").await;
         let win = windows(&view(&mut c, &a).await)[0].0.clone();
-        c.call(TransferWindow::new(&a, &win, &b)).await.expect("transfer_window");
-        assert!(windows(&view(&mut c, &b).await).iter().any(|(w, _)| *w == win), "window arrives");
-        assert!(session_order(&mut c).await.contains(&a), "source session survives");
-        assert!(windows(&view(&mut c, &a).await).is_empty(), "source session has no windows");
+        c.call(TransferWindow::new(&a, &win, &b))
+            .await
+            .expect("transfer_window");
+        assert!(
+            windows(&view(&mut c, &b).await)
+                .iter()
+                .any(|(w, _)| *w == win),
+            "window arrives"
+        );
+        assert!(
+            session_order(&mut c).await.contains(&a),
+            "source session survives"
+        );
+        assert!(
+            windows(&view(&mut c, &a).await).is_empty(),
+            "source session has no windows"
+        );
     })
     .await;
 }
@@ -274,12 +351,24 @@ async fn session_move_semantics() {
         let a = two_pane_session(&mut c, &created, "tui-rex-cap-ord-a").await;
         let _b = two_pane_session(&mut c, &created, "tui-rex-cap-ord-b").await;
         let z = two_pane_session(&mut c, &created, "tui-rex-cap-ord-c").await;
-        c.call(Move::new(&z).before_session_id(&a)).await.expect("session.move");
+        c.call(Move::new(&z).before_session_id(&a))
+            .await
+            .expect("session.move");
 
-        let mut other = connect("tui-rex-cap-order-b").await.unwrap().expect("second client");
+        let mut other = connect("tui-rex-cap-order-b")
+            .await
+            .unwrap()
+            .expect("second client");
         let order = session_order(&mut other).await;
-        let (iz, ia) = (order.iter().position(|s| *s == z), order.iter().position(|s| *s == a));
-        assert_eq!(iz.map(|i| i + 1), ia, "moved session sits directly before target, for all clients");
+        let (iz, ia) = (
+            order.iter().position(|s| *s == z),
+            order.iter().position(|s| *s == a),
+        );
+        assert_eq!(
+            iz.map(|i| i + 1),
+            ia,
+            "moved session sits directly before target, for all clients"
+        );
 
         let code = api_code(other.call(Move::new(&a).before_session_id(&z)).await);
         assert_eq!(code, "conflict", "unattached session.move");
@@ -287,7 +376,11 @@ async fn session_move_semantics() {
         assert_eq!(code, "bad_request", "self-targeted session.move");
         // No `before_session_id` = move to the end (the drag "drop below the last row").
         c.call(Move::new(&a)).await.expect("session.move to end");
-        assert_eq!(session_order(&mut c).await.last(), Some(&a), "moved to the end");
+        assert_eq!(
+            session_order(&mut c).await.last(),
+            Some(&a),
+            "moved to the end"
+        );
     })
     .await;
 }
@@ -303,14 +396,22 @@ async fn shell_cwd_option_sets_new_window_and_split_working_directory() {
         let resp = c.call(req).await.expect("new_window with cwd");
         let bid = resp.block_ids[0].clone().unwrap();
 
-        let mut split = NewSplit::new(&sid, Direction::Horizontal, Side::After, Layout::shell().cwd("/tmp"));
+        let mut split = NewSplit::new(
+            &sid,
+            Direction::Horizontal,
+            Side::After,
+            Layout::shell().cwd("/tmp"),
+        );
         split.anchor_id = Some(bid.clone());
         let split_resp = c.call(split).await.expect("new_split with cwd");
         let split_bid = split_resp.block_ids[0].clone().unwrap();
 
         tokio::time::sleep(Duration::from_millis(300)).await;
         for b in [&bid, &split_bid] {
-            let proc_resp = c.call(terminal::Process::new().on(&sid, b)).await.expect("terminal.process");
+            let proc_resp = c
+                .call(terminal::Process::new().on(&sid, b))
+                .await
+                .expect("terminal.process");
             let proc_val = serde_json::to_value(&proc_resp).unwrap();
             let parsed = tui_rex::rex::activity::parse_process_body(&proc_val);
             assert_eq!(parsed.cwd.as_deref(), Some("/tmp"));

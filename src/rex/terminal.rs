@@ -419,7 +419,10 @@ impl TerminalStream {
         let terminal = self.terminal.as_ref()?;
         let cols = terminal.cols().ok()?.saturating_sub(1);
         let g1 = terminal
-            .grid_ref(Point::Viewport(PointCoordinate { x: 0, y: u32::from(y) }))
+            .grid_ref(Point::Viewport(PointCoordinate {
+                x: 0,
+                y: u32::from(y),
+            }))
             .ok()?;
         let g2 = terminal
             .grid_ref(Point::Viewport(PointCoordinate {
@@ -744,7 +747,8 @@ fn apply_apc_metadata(
                 let mut palette = terminal.color_palette()?;
                 for entry in entries.iter().filter_map(Value::as_str) {
                     if let Some((idx, color)) = entry.split_once('=')
-                        && let (Ok(idx), Some(color)) = (idx.parse::<u8>(), parse_hex_color(Some(color)))
+                        && let (Ok(idx), Some(color)) =
+                            (idx.parse::<u8>(), parse_hex_color(Some(color)))
                     {
                         palette.0[idx as usize] = color;
                     }

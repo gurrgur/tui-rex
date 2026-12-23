@@ -112,7 +112,11 @@ pub fn draw_overlay(
                 },
                 false,
             )),
-            UiMode::RexPrompt { host_id, call_id, .. } => snap.active_prompt.as_ref()
+            UiMode::RexPrompt {
+                host_id, call_id, ..
+            } => snap
+                .active_prompt
+                .as_ref()
                 .filter(|p| p.host_id == *host_id && p.call_id == *call_id)
                 .and_then(|p| {
                     let area = rex_prompt_area(total, p);
@@ -121,7 +125,11 @@ pub fn draw_overlay(
                         RexPromptKind::Input if p.rejection.is_some() => 5,
                         RexPromptKind::Input => 4,
                     };
-                    (area.height >= min_height).then_some((area, p.confirm.as_deref().unwrap_or("Submit"), false))
+                    (area.height >= min_height).then_some((
+                        area,
+                        p.confirm.as_deref().unwrap_or("Submit"),
+                        false,
+                    ))
                 }),
             _ => None,
         };
@@ -144,17 +152,28 @@ fn confirm_area(total: Rect) -> Rect {
 
 fn rex_prompt_area(total: Rect, prompt: &RexPrompt) -> Rect {
     match prompt.kind {
-        RexPromptKind::Input => centered_rect(total, 64, if prompt.rejection.is_some() { 6 } else { 5 }),
+        RexPromptKind::Input => {
+            centered_rect(total, 64, if prompt.rejection.is_some() { 6 } else { 5 })
+        }
         RexPromptKind::Pick { .. } => centered_rect(total, 68, 18),
     }
 }
 
-fn draw_dialog_buttons(f: &mut RatatuiFrame<'_>, area: Rect, label: &str, destructive: bool) -> Option<(Rect, Rect)> {
+fn draw_dialog_buttons(
+    f: &mut RatatuiFrame<'_>,
+    area: Rect,
+    label: &str,
+    destructive: bool,
+) -> Option<(Rect, Rect)> {
     if area.height < 4 || area.width < 24 {
         return None;
     }
     let label = sanitize_label(label, usize::from((area.width - 17).min(20)));
-    let label = if label.trim().is_empty() { "OK" } else { &label };
+    let label = if label.trim().is_empty() {
+        "OK"
+    } else {
+        &label
+    };
     let width = crate::ui::tabs::display_width(label) as u16 + 4;
     let y = area.bottom() - 2;
     let group_width = width + 11;
@@ -164,12 +183,22 @@ fn draw_dialog_buttons(f: &mut RatatuiFrame<'_>, area: Rect, label: &str, destru
     for x in area.x + 1..area.right() - 1 {
         buf[(x, y)].reset();
     }
-    buf.set_string(cancel.x, y, " [Cancel] ", Style::default().fg(Color::White).bg(Color::DarkGray));
-    buf.set_string(accept.x, y, format!(" [{label}] "), if destructive {
-        Style::default().fg(Color::White).bg(Color::Indexed(88))
-    } else {
-        crate::ui::terminal::ACTIVE_STYLE
-    });
+    buf.set_string(
+        cancel.x,
+        y,
+        " [Cancel] ",
+        Style::default().fg(Color::White).bg(Color::DarkGray),
+    );
+    buf.set_string(
+        accept.x,
+        y,
+        format!(" [{label}] "),
+        if destructive {
+            Style::default().fg(Color::White).bg(Color::Indexed(88))
+        } else {
+            crate::ui::terminal::ACTIVE_STYLE
+        },
+    );
     Some((accept, cancel))
 }
 
@@ -237,7 +266,12 @@ fn draw_palette_overlay(
     // Row 0: query input (cursor at end) + view hint on the right when there is room.
     let hint_room = if iw > 48 { 30 } else { 0 };
     let shown_query = sanitize_label(query, iw.saturating_sub(hint_room + 1));
-    buf.set_string(inner.x, inner.y, &shown_query, Style::default().fg(Color::White));
+    buf.set_string(
+        inner.x,
+        inner.y,
+        &shown_query,
+        Style::default().fg(Color::White),
+    );
     let hint = if goto_view {
         format!("[{}] Tab filter · > commands", filter.label())
     } else if dest.is_none() {
@@ -275,8 +309,17 @@ fn draw_palette_overlay(
     }
 
     if rows.is_empty() {
-        let empty = if goto_view { "No matching panes." } else { "No matches." };
-        buf.set_string(inner.x + 1, list_y, empty, Style::default().fg(Color::DarkGray));
+        let empty = if goto_view {
+            "No matching panes."
+        } else {
+            "No matches."
+        };
+        buf.set_string(
+            inner.x + 1,
+            list_y,
+            empty,
+            Style::default().fg(Color::DarkGray),
+        );
     } else if list_h > 0 {
         let max_scroll = rows.len().saturating_sub(list_h);
         let scroll_top = if follow_selection {
@@ -286,11 +329,15 @@ fn draw_palette_overlay(
         };
         layout.overlay_scroll = scroll_top;
         let has_scrollbar = max_scroll > 0 && inner.width > 12;
-        let list_w = if has_scrollbar { inner.width - 1 } else { inner.width };
+        let list_w = if has_scrollbar {
+            inner.width - 1
+        } else {
+            inner.width
+        };
         let list_iw = usize::from(list_w);
-        let mut header_iter = header_labels.iter().skip(
-            rows[..scroll_top].iter().filter(|r| r.is_none()).count(),
-        );
+        let mut header_iter = header_labels
+            .iter()
+            .skip(rows[..scroll_top].iter().filter(|r| r.is_none()).count());
         for (offset, row) in rows.iter().skip(scroll_top).take(list_h).enumerate() {
             let y = list_y + offset as u16;
             let Some(idx) = *row else {
@@ -299,7 +346,9 @@ fn draw_palette_overlay(
                     inner.x,
                     y,
                     format!("▾ {}", sanitize_label(label, list_iw.saturating_sub(2))),
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
                 );
                 continue;
             };
@@ -311,7 +360,10 @@ fn draw_palette_overlay(
                 rect: row_rect,
             });
             let row_style = if is_sel {
-                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(Color::White)
             };
@@ -320,7 +372,11 @@ fn draw_palette_overlay(
                     cell.set_symbol(" ").set_style(row_style);
                 }
             }
-            let dim = if is_sel { row_style } else { Style::default().fg(Color::DarkGray) };
+            let dim = if is_sel {
+                row_style
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
             match entry {
                 PaletteEntry::Command {
                     title,
@@ -346,19 +402,29 @@ fn draw_palette_overlay(
                     buf.set_string(
                         inner.x + 2,
                         y,
-                        sanitize_label(&format!("▸ session {label} (no panes)"), list_iw.saturating_sub(2)),
+                        sanitize_label(
+                            &format!("▸ session {label} (no panes)"),
+                            list_iw.saturating_sub(2),
+                        ),
                         row_style,
                     );
                 }
                 PaletteEntry::Destination { label, .. } => {
-                    buf.set_string(inner.x + 1, y, sanitize_label(label, list_iw.saturating_sub(1)), row_style);
+                    buf.set_string(
+                        inner.x + 1,
+                        y,
+                        sanitize_label(label, list_iw.saturating_sub(1)),
+                        row_style,
+                    );
                 }
                 PaletteEntry::Goto(entry) => {
                     let (glyph, glyph_color) = state_badge(entry.state, entry.unseen_bell);
                     let glyph_style = if is_sel {
                         row_style
                     } else {
-                        Style::default().fg(glyph_color).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(glyph_color)
+                            .add_modifier(Modifier::BOLD)
                     };
                     buf.set_string(inner.x + 2, y, glyph, glyph_style);
                     let app_or_proc = entry
@@ -411,17 +477,28 @@ fn draw_palette_overlay(
 
     for x in inner.x..inner.x + inner.width {
         if let Some(cell) = buf.cell_mut((x, footer_div_y)) {
-            cell.set_symbol("─").set_style(Style::default().fg(Color::DarkGray));
+            cell.set_symbol("─")
+                .set_style(Style::default().fg(Color::DarkGray));
         }
     }
     let footer_text = match entries.get(sel) {
         Some(PaletteEntry::Goto(sel)) => {
             let cwd = sel.cwd.as_deref().unwrap_or("~");
-            let msg = sel.status_msg.as_deref().map(|m| format!(" · {m}")).unwrap_or_default();
+            let msg = sel
+                .status_msg
+                .as_deref()
+                .map(|m| format!(" · {m}"))
+                .unwrap_or_default();
             if snap.host_groups.len() > 1 {
-                format!("{} · {} · {} · {}{msg}", sel.host_label, sel.session_label, sel.window_label, cwd)
+                format!(
+                    "{} · {} · {} · {}{msg}",
+                    sel.host_label, sel.session_label, sel.window_label, cwd
+                )
             } else {
-                format!("{} · {} · {}{msg}", sel.session_label, sel.window_label, cwd)
+                format!(
+                    "{} · {} · {}{msg}",
+                    sel.session_label, sel.window_label, cwd
+                )
             }
         }
         _ if !goto_view && dest.is_none() && !snap.shadowed_bindings.is_empty() => format!(
@@ -437,7 +514,8 @@ fn draw_palette_overlay(
         Style::default().fg(Color::Gray),
     );
 
-    let cursor_x = inner.x + (shown_query.chars().count() as u16).min(inner.width.saturating_sub(1));
+    let cursor_x =
+        inner.x + (shown_query.chars().count() as u16).min(inner.width.saturating_sub(1));
     Some(OuterCursor {
         x: cursor_x,
         y: inner.y,
@@ -565,7 +643,10 @@ fn draw_confirm_overlay(f: &mut RatatuiFrame<'_>, total: Rect, message: &str) {
         inner.y += (inner.height - 1) / 2;
         inner.height = 1;
     }
-    f.render_widget(Paragraph::new(message).centered().wrap(Wrap { trim: true }), inner);
+    f.render_widget(
+        Paragraph::new(message).centered().wrap(Wrap { trim: true }),
+        inner,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -589,7 +670,14 @@ fn draw_context_menu(
     let max_label = items
         .iter()
         .zip(&chords)
-        .map(|(i, c)| i.label.chars().count() + if c.is_empty() { 0 } else { c.chars().count() + 2 })
+        .map(|(i, c)| {
+            i.label.chars().count()
+                + if c.is_empty() {
+                    0
+                } else {
+                    c.chars().count() + 2
+                }
+        })
         .max()
         .unwrap_or(10)
         .clamp(12, 50);
@@ -597,7 +685,12 @@ fn draw_context_menu(
     let h = ((items.len() + 2) as u16).min(total.height);
     let max_x = total.x + total.width.saturating_sub(w);
     let max_y = total.y + total.height.saturating_sub(h);
-    let area = Rect::new(anchor_x.clamp(total.x, max_x), anchor_y.clamp(total.y, max_y), w, h);
+    let area = Rect::new(
+        anchor_x.clamp(total.x, max_x),
+        anchor_y.clamp(total.y, max_y),
+        w,
+        h,
+    );
 
     f.render_widget(Clear, area);
     let block = Block::default()
@@ -617,9 +710,10 @@ fn draw_context_menu(
     for (idx, item) in items.iter().enumerate().skip(top).take(visible) {
         let y = inner.y + (idx - top) as u16;
         let row_rect = Rect::new(inner.x, y, inner.width, 1);
-        layout
-            .context_menu_rows
-            .push(ContextMenuRowSlot { index: idx, rect: row_rect });
+        layout.context_menu_rows.push(ContextMenuRowSlot {
+            index: idx,
+            rect: row_rect,
+        });
 
         let is_sel = idx == selected;
         let style = if is_sel {
@@ -636,11 +730,19 @@ fn draw_context_menu(
             }
         }
         let chord = &chords[idx];
-        let cw = if chord.is_empty() { 0 } else { chord.chars().count() + 1 };
+        let cw = if chord.is_empty() {
+            0
+        } else {
+            chord.chars().count() + 1
+        };
         let text = sanitize_label(&format!(" {}", item.label), iw.saturating_sub(cw));
         buf.set_string(inner.x, y, text, style);
         if cw > 0 && cw < iw {
-            let dim = if is_sel { style } else { style.fg(Color::DarkGray) };
+            let dim = if is_sel {
+                style
+            } else {
+                style.fg(Color::DarkGray)
+            };
             buf.set_string(inner.x + (iw - cw) as u16, y, chord, dim);
         }
     }
@@ -658,7 +760,11 @@ fn draw_rex_prompt_overlay(
     selected_ids: &[String],
 ) -> Option<OuterCursor> {
     let title = match prompt.action.as_deref() {
-        Some(act) => format!(" {} ({}) ", sanitize_label(&prompt.title, 44), sanitize_label(act, 20)),
+        Some(act) => format!(
+            " {} ({}) ",
+            sanitize_label(&prompt.title, 44),
+            sanitize_label(act, 20)
+        ),
         None => format!(" {} ", sanitize_label(&prompt.title, 56)),
     };
 
@@ -856,7 +962,10 @@ mod tests {
 
     #[test]
     fn confirmation_buttons_dispatch_and_ignore_stale_frames() {
-        use crate::input::{keys::{InputAction, InputRouter}, mouse::{MouseController, MouseOutcome}};
+        use crate::input::{
+            keys::{InputAction, InputRouter},
+            mouse::{MouseController, MouseOutcome},
+        };
         use crate::rex::host::HostCommand;
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
@@ -867,7 +976,8 @@ mod tests {
         let mut layout = ComputedLayout::default();
         term.draw(|f| {
             draw_overlay(f, f.area(), router.mode(), &snap, None, &mut layout);
-        }).unwrap();
+        })
+        .unwrap();
         let (id, accept, cancel) = layout.dialog_buttons.clone().unwrap();
         let mut mouse = MouseController::default();
         let click = |r: Rect| MouseEvent {
@@ -876,13 +986,25 @@ mod tests {
             row: r.y,
             modifiers: KeyModifiers::NONE,
         };
-        assert!(matches!(mouse.handle_mouse(click(cancel), &layout, &snap, &mut router), MouseOutcome::Actions(_)));
+        assert!(matches!(
+            mouse.handle_mouse(click(cancel), &layout, &snap, &mut router),
+            MouseOutcome::Actions(_)
+        ));
         assert!(matches!(router.mode(), UiMode::Terminal));
 
         router.request_close_block("b2".into(), "shell", &snap);
-        let DialogId::Confirm(opened_at) = id else { panic!("expected confirm buttons") };
-        layout.dialog_buttons = Some((DialogId::Confirm(opened_at - std::time::Duration::from_secs(1)), accept, cancel));
-        assert!(matches!(mouse.handle_mouse(click(accept), &layout, &snap, &mut router), MouseOutcome::None));
+        let DialogId::Confirm(opened_at) = id else {
+            panic!("expected confirm buttons")
+        };
+        layout.dialog_buttons = Some((
+            DialogId::Confirm(opened_at - std::time::Duration::from_secs(1)),
+            accept,
+            cancel,
+        ));
+        assert!(matches!(
+            mouse.handle_mouse(click(accept), &layout, &snap, &mut router),
+            MouseOutcome::None
+        ));
         // Opening a fresh confirmation is guarded by the same arm delay as keyboard Enter.
         assert!(matches!(router.mode(), UiMode::Confirm { .. }));
 
@@ -892,7 +1014,8 @@ mod tests {
         layout = ComputedLayout::default();
         term.draw(|f| {
             draw_overlay(f, f.area(), router.mode(), &snap, None, &mut layout);
-        }).unwrap();
+        })
+        .unwrap();
         let accept = layout.dialog_buttons.as_ref().unwrap().1;
         let result = mouse.handle_mouse(click(accept), &layout, &snap, &mut router);
         assert!(matches!(result, MouseOutcome::Actions(ref acts)
@@ -925,7 +1048,9 @@ mod tests {
         assert!(commands.contains("Commands"));
         assert!(commands.contains(Command::TabNew.spec().title));
         assert!(render(&palette("", None), 100, 30).contains("No matching panes."));
-        let dest = Some(Dest::TabToSession { window_id: "w1".into() });
+        let dest = Some(Dest::TabToSession {
+            window_id: "w1".into(),
+        });
         assert!(render(&palette("", dest), 100, 30).contains("Move Tab to Session"));
         for (w, h) in [(12, 5), (30, 8), (1, 1)] {
             render(&palette(">tab", None), w, h);
@@ -947,13 +1072,22 @@ mod tests {
 
     #[test]
     fn palette_scrollbar_and_wheel_scroll_content_not_selection() {
-        use crate::input::{keys::InputRouter, mouse::{MouseController, MouseOutcome}};
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use crate::input::{
+            keys::InputRouter,
+            mouse::{MouseController, MouseOutcome},
+        };
+        use crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
 
         let mut snap = HostSnapshot::initial("unix:///tmp/rex.sock".into());
         snap.status = crate::rex::host::ConnectionStatus::Connected;
         let mut router = InputRouter::new("always".into(), false);
-        router.run_command(Command::PaletteCommands, &crate::commands::Target::Focused, &snap);
+        router.run_command(
+            Command::PaletteCommands,
+            &crate::commands::Target::Focused,
+            &snap,
+        );
         let mut mouse = MouseController::default();
         let draw = |router: &InputRouter, hovered: Option<Rect>| -> (ComputedLayout, String) {
             let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
@@ -962,14 +1096,26 @@ mod tests {
                 draw_overlay(f, f.area(), router.mode(), &snap, hovered, &mut layout);
             })
             .unwrap();
-            let text = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+            let text = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
             (layout, text)
         };
 
         let (layout, text) = draw(&router, None);
-        let sb = layout.palette_scrollbar.clone().expect("command list overflows height 14");
+        let sb = layout
+            .palette_scrollbar
+            .clone()
+            .expect("command list overflows height 14");
         assert!(sb.total_rows > sb.visible_rows);
-        assert!(text.contains('▐') || text.contains('▕'), "scrollbar glyphs drawn");
+        assert!(
+            text.contains('▐') || text.contains('▕'),
+            "scrollbar glyphs drawn"
+        );
         let first_key = layout.palette_rows[0].key.clone();
 
         // Wheel down scrolls the viewport without changing selection.
@@ -985,8 +1131,16 @@ mod tests {
         ));
         let (layout2, _) = draw(&router, None);
         assert_eq!(layout2.overlay_scroll, 3, "viewport scrolled down 3 rows");
-        assert_ne!(layout2.palette_rows[0].key, first_key, "visible content advanced");
-        let UiMode::Palette { selected, follow_selection, .. } = router.mode() else {
+        assert_ne!(
+            layout2.palette_rows[0].key, first_key,
+            "visible content advanced"
+        );
+        let UiMode::Palette {
+            selected,
+            follow_selection,
+            ..
+        } = router.mode()
+        else {
             panic!("palette still open");
         };
         assert_eq!(selected.as_deref(), None, "selection stayed on first item");
@@ -1001,7 +1155,10 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         };
         mouse.handle_mouse(move_sb, &layout2, &snap, &mut router);
-        assert_eq!(mouse.take_pointer().unwrap().hovered_scrollbar, Some(sb.track));
+        assert_eq!(
+            mouse.take_pointer().unwrap().hovered_scrollbar,
+            Some(sb.track)
+        );
 
         let click_bottom = MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
@@ -1012,12 +1169,23 @@ mod tests {
         mouse.handle_mouse(click_bottom, &layout2, &snap, &mut router);
         let (layout3, _) = draw(&router, Some(sb.track));
         assert_eq!(layout3.overlay_scroll, sb.total_rows - sb.visible_rows);
-        assert!(matches!(router.mode(), UiMode::Palette { selected: None, .. }));
+        assert!(matches!(
+            router.mode(),
+            UiMode::Palette { selected: None, .. }
+        ));
 
         // Keyboard Down re-enables follow_selection and brings selection back into view.
-        router.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), false, &snap);
+        router.handle_key(
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            false,
+            &snap,
+        );
         let (layout4, _) = draw(&router, None);
-        assert!(layout4.overlay_scroll <= 1, "scrolled back to follow keyboard selection: {}", layout4.overlay_scroll);
+        assert!(
+            layout4.overlay_scroll <= 1,
+            "scrolled back to follow keyboard selection: {}",
+            layout4.overlay_scroll
+        );
     }
 
     #[test]

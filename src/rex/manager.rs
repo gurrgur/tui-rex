@@ -1,8 +1,6 @@
 use crate::rex::{
     activity::{GotoEntry, ProgramState},
-    host::{
-        DiscoveredHost, HostCommand, HostConfig, HostGroupItem, HostHandle, HostSnapshot,
-    },
+    host::{DiscoveredHost, HostCommand, HostConfig, HostGroupItem, HostHandle, HostSnapshot},
     prompt::RexPrompt,
     transport::normalize_host_endpoint,
 };

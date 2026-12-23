@@ -2,6 +2,8 @@ use anyhow::Result;
 use clap::Parser;
 use crossterm::event::{Event, EventStream};
 use futures_util::StreamExt;
+use std::{collections::HashMap, path::PathBuf, time::Duration};
+use tokio::sync::mpsc;
 use tui_rex::{
     commands::set_chord_labels,
     config::{Config, detect_truecolor},
@@ -19,11 +21,11 @@ use tui_rex::{
     ui::{
         icons::IconSet,
         layout::{ChromeLayoutConfig, PaneHeaderMode, find_neighbor_block},
-        thread::{RenderMailbox, RenderThread, TerminalGuard, query_cell_px, restore_outer_terminal},
+        thread::{
+            RenderMailbox, RenderThread, TerminalGuard, query_cell_px, restore_outer_terminal,
+        },
     },
 };
-use std::{collections::HashMap, path::PathBuf, time::Duration};
-use tokio::sync::mpsc;
 
 type ViewportUpdate = (HashMap<String, (u16, u16)>, Option<(u16, u16)>);
 
@@ -132,8 +134,10 @@ fn main() -> Result<()> {
         persisted.last_host_id.clone(),
     );
 
-    let image_protocol =
-        tui_rex::ui::kitty_gfx::ImageProtocol::resolve(&cfg.ui.image_protocol, guard.graphics_caps());
+    let image_protocol = tui_rex::ui::kitty_gfx::ImageProtocol::resolve(
+        &cfg.ui.image_protocol,
+        guard.graphics_caps(),
+    );
     guard.set_kitty_graphics_active(image_protocol == tui_rex::ui::kitty_gfx::ImageProtocol::Kitty);
 
     let (vp_tx, vp_rx) = mpsc::unbounded_channel::<ViewportUpdate>();
@@ -208,8 +212,7 @@ async fn run_input_loop(
 ) -> Result<()> {
     let mut current_snap = manager.latest();
     let mut events = EventStream::new();
-    let mut router = InputRouter::new(close_confirm, guard.kitty_enhanced())
-        .with_keymap(keymap);
+    let mut router = InputRouter::new(close_confirm, guard.kitty_enhanced()).with_keymap(keymap);
     let mut mouse = MouseController::default();
 
     #[cfg(unix)]
@@ -219,13 +222,11 @@ async fn run_input_loop(
     #[cfg(unix)]
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     #[cfg(unix)]
-    let mut sigtstp = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(
-        libc::SIGTSTP,
-    ))?;
+    let mut sigtstp =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(libc::SIGTSTP))?;
     #[cfg(unix)]
-    let mut sigcont = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(
-        libc::SIGCONT,
-    ))?;
+    let mut sigcont =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(libc::SIGCONT))?;
 
     loop {
         #[cfg(unix)]
@@ -472,7 +473,8 @@ fn dispatch_action(
             }
         }
         InputAction::SwapDirection { block_id, dir } => {
-            let source = block_id.or_else(|| current_snap.target.as_ref().map(|t| t.block_id.clone()));
+            let source =
+                block_id.or_else(|| current_snap.target.as_ref().map(|t| t.block_id.clone()));
             if let Some(source) = source {
                 let layout = mailbox.last_layout();
                 if !layout.peeked

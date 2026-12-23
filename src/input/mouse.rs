@@ -1,17 +1,12 @@
 use crate::{
     commands::{Command, Target, chord_label},
     input::drag::{self, DRAG_THRESHOLD, DragSource},
-    input::keys::{
-        ContextMenuItem, InputAction, InputRouter, UiMode,
-        key_event_to_rex_payload,
-    },
+    input::keys::{ContextMenuItem, InputAction, InputRouter, UiMode, key_event_to_rex_payload},
     rex::host::{HostCommand, HostSnapshot, ScrollAction, YankScope},
     ui::layout::{
-        ComputedLayout, DividerSlot, HeaderButton, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH,
-        PointerUi, find_neighbor_block, list_scrollbar_thumb, list_scrollbar_top_at,
-        scrollbar_offset_at, scrollbar_thumb,
-        pane_cell_at,
-        ratio_from_drag, rect_contains,
+        ComputedLayout, DividerSlot, HeaderButton, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, PointerUi,
+        find_neighbor_block, list_scrollbar_thumb, list_scrollbar_top_at, pane_cell_at,
+        ratio_from_drag, rect_contains, scrollbar_offset_at, scrollbar_thumb,
     },
 };
 use crossterm::event::{
@@ -115,7 +110,10 @@ impl MouseController {
 
     /// A tab/session/pane drag (or the press that may start one) is in progress.
     pub fn is_dragging(&self) -> bool {
-        matches!(self.drag, Some(ActiveDrag::Pending { .. } | ActiveDrag::Dragging { .. }))
+        matches!(
+            self.drag,
+            Some(ActiveDrag::Pending { .. } | ActiveDrag::Dragging { .. })
+        )
     }
 
     /// When a pending peek should open (drive `tick` from the event loop).
@@ -261,11 +259,16 @@ impl MouseController {
                 None
             };
             self.set_scrollbar_hover(track);
-        } else if matches!(event.kind, MouseEventKind::Moved | MouseEventKind::Down(_) | MouseEventKind::Up(_)) {
+        } else if matches!(
+            event.kind,
+            MouseEventKind::Moved | MouseEventKind::Down(_) | MouseEventKind::Up(_)
+        ) {
             if matches!(event.kind, MouseEventKind::Moved) {
                 self.set_hover(hover_target(layout, snap, col, row));
             }
-            let track = layout.pane_at(col, row).and_then(|pane| pane.scrollbar_rect)
+            let track = layout
+                .pane_at(col, row)
+                .and_then(|pane| pane.scrollbar_rect)
                 .filter(|r| rect_contains(*r, col, row));
             self.set_scrollbar_hover(track);
         }
@@ -286,7 +289,13 @@ impl MouseController {
                     actions.push(InputAction::Host(HostCommand::MouseEvent {
                         block_id,
                         event_type: "mouse",
-                        payload: mouse_wire_payload("release", Some(button), x, y, KeyModifiers::NONE),
+                        payload: mouse_wire_payload(
+                            "release",
+                            Some(button),
+                            x,
+                            y,
+                            KeyModifiers::NONE,
+                        ),
                         claim_focus: false,
                     }));
                 } else if self.drag.take().is_some() {
@@ -305,7 +314,11 @@ impl MouseController {
                         None
                     };
                     if let Some(code) = code {
-                        actions.push(router.handle_key(KeyEvent::new(code, KeyModifiers::NONE), false, snap));
+                        actions.push(router.handle_key(
+                            KeyEvent::new(code, KeyModifiers::NONE),
+                            false,
+                            snap,
+                        ));
                     }
                 }
             } else if matches!(router.mode(), UiMode::Palette { .. }) {
@@ -323,7 +336,8 @@ impl MouseController {
                             grab,
                         }) = self.drag
                         {
-                            let top = list_scrollbar_top_at(total_rows, visible_rows, track, row, grab);
+                            let top =
+                                list_scrollbar_top_at(total_rows, visible_rows, track, row, grab);
                             let max_scroll = total_rows.saturating_sub(visible_rows);
                             if router.set_palette_scroll(top, max_scroll) {
                                 actions.push(InputAction::ModeChanged);
@@ -469,9 +483,7 @@ impl MouseController {
             MouseEventKind::Up(button) => {
                 self.handle_release(button, event.modifiers, col, row, layout, snap)
             }
-            MouseEventKind::Moved => {
-                self.handle_motion(event.modifiers, col, row, layout, snap)
-            }
+            MouseEventKind::Moved => self.handle_motion(event.modifiers, col, row, layout, snap),
             MouseEventKind::ScrollUp => {
                 self.handle_wheel(true, event.modifiers, col, row, layout, snap)
             }
@@ -509,7 +521,11 @@ impl MouseController {
             {
                 return MouseOutcome::Actions(vec![router.open_new_session(host.clone())]);
             }
-            if layout.palette_btns.iter().any(|r| rect_contains(*r, col, row)) {
+            if layout
+                .palette_btns
+                .iter()
+                .any(|r| rect_contains(*r, col, row))
+            {
                 return MouseOutcome::Actions(vec![router.run_command(
                     Command::PaletteCommands,
                     &Target::Focused,
@@ -647,12 +663,14 @@ impl MouseController {
             if let Some(div) = layout.divider_at(col, row) {
                 let key = format!("divider:{}:{}", div.before_block_id, div.after_block_id);
                 if self.is_double_click(&key) {
-                    return MouseOutcome::Actions(vec![InputAction::Host(HostCommand::ResizePane {
-                        direction: div.direction,
-                        before_block_id: div.before_block_id.clone(),
-                        after_block_id: div.after_block_id.clone(),
-                        ratio: 0.5,
-                    })]);
+                    return MouseOutcome::Actions(vec![InputAction::Host(
+                        HostCommand::ResizePane {
+                            direction: div.direction,
+                            before_block_id: div.before_block_id.clone(),
+                            after_block_id: div.after_block_id.clone(),
+                            ratio: 0.5,
+                        },
+                    )]);
                 }
                 self.drag = Some(ActiveDrag::Divider(div.clone()));
                 return MouseOutcome::None;
@@ -683,7 +701,11 @@ impl MouseController {
                     .iter()
                     .find(|g| g.host_id == hit.host_id)
                     .and_then(|g| g.sessions.iter().find(|s| s.session_id == hit.session_id))
-                    .or_else(|| snap.sessions.iter().find(|s| s.session_id == hit.session_id))
+                    .or_else(|| {
+                        snap.sessions
+                            .iter()
+                            .find(|s| s.session_id == hit.session_id)
+                    })
                     .map(|s| s.label.clone())
                     .unwrap_or_else(|| hit.session_id.clone());
                 let target = Target::Session {
@@ -692,7 +714,11 @@ impl MouseController {
                     label,
                 };
                 let items = menu_items(
-                    &[Command::TabNew, Command::SessionRename, Command::SessionDestroy],
+                    &[
+                        Command::TabNew,
+                        Command::SessionRename,
+                        Command::SessionDestroy,
+                    ],
                     &target,
                     snap,
                 );
@@ -738,7 +764,11 @@ impl MouseController {
         };
 
         if button == MouseButton::Left {
-            if let Some(&(hb, _)) = pane.buttons.iter().find(|(_, r)| rect_contains(*r, col, row)) {
+            if let Some(&(hb, _)) = pane
+                .buttons
+                .iter()
+                .find(|(_, r)| rect_contains(*r, col, row))
+            {
                 let target = block_target(snap, &pane.block_id);
                 return MouseOutcome::Actions(vec![router.run_command(
                     header_button_command(hb),
@@ -795,7 +825,11 @@ impl MouseController {
             else {
                 return MouseOutcome::None;
             };
-            let grab = if (top..top + len).contains(&row) { row - top } else { len / 2 };
+            let grab = if (top..top + len).contains(&row) {
+                row - top
+            } else {
+                len / 2
+            };
             let target = scrollbar_offset_at(fr.scrollback_total, fr.rows, track, row, grab);
             self.drag = Some(ActiveDrag::Scrollbar {
                 block_id: pane.block_id.clone(),
@@ -912,7 +946,12 @@ impl MouseController {
                 peek: None,
             });
         }
-        if let Some(ActiveDrag::Dragging { source, dwell, peek }) = &mut self.drag {
+        if let Some(ActiveDrag::Dragging {
+            source,
+            dwell,
+            peek,
+        }) = &mut self.drag
+        {
             let target = drag::resolve(source, layout, snap, col, row, peek.as_deref());
             match target.as_ref().and_then(|t| t.dwell_window.clone()) {
                 Some(w) if dwell.as_ref().is_none_or(|(d, _)| *d != w) => {
@@ -924,7 +963,10 @@ impl MouseController {
             // Back over the own tab: stop peeking.
             let own_tab = layout.tabs.iter().any(|t| {
                 rect_contains(t.rect, col, row)
-                    && snap.windows.iter().any(|w| w.active && w.window_id == t.window_id)
+                    && snap
+                        .windows
+                        .iter()
+                        .any(|w| w.active && w.window_id == t.window_id)
             });
             if own_tab {
                 *peek = None;
@@ -939,7 +981,11 @@ impl MouseController {
             return MouseOutcome::None;
         }
         match &mut self.drag {
-            Some(ActiveDrag::Pending { .. } | ActiveDrag::Dragging { .. } | ActiveDrag::PaletteScrollbar { .. }) => MouseOutcome::None,
+            Some(
+                ActiveDrag::Pending { .. }
+                | ActiveDrag::Dragging { .. }
+                | ActiveDrag::PaletteScrollbar { .. },
+            ) => MouseOutcome::None,
             Some(ActiveDrag::Scrollbar {
                 block_id,
                 track,
@@ -1132,10 +1178,7 @@ impl MouseController {
                 button: pressed_btn,
                 last_cell: (fallback_x, fallback_y),
             }) => {
-                let (x, y) = match (
-                    layout.pane_for_block(&block_id),
-                    snap.frames.get(&block_id),
-                ) {
+                let (x, y) = match (layout.pane_for_block(&block_id), snap.frames.get(&block_id)) {
                     (Some(pane), Some(frame)) => {
                         pane_cell_at(pane.content_rect, frame, col, row, true)
                             .unwrap_or((fallback_x, fallback_y))
@@ -1348,7 +1391,11 @@ fn mouse_wire_payload(
 
 /// Menu rows for the enabled `cmds` on `target`, titled for the target's current state.
 /// The pane menu (right-click and the header's menu button), REDESIGN.md §5.2.
-fn pane_menu_items(layout: &ComputedLayout, snap: &HostSnapshot, block_id: &str) -> Vec<ContextMenuItem> {
+fn pane_menu_items(
+    layout: &ComputedLayout,
+    snap: &HostSnapshot,
+    block_id: &str,
+) -> Vec<ContextMenuItem> {
     let label = snap
         .panes
         .get(block_id)
@@ -1430,23 +1477,41 @@ fn header_button_command(b: HeaderButton) -> Command {
 }
 
 /// The button under the pointer and its status-bar hint (REDESIGN.md §5.1, §6).
-fn hover_target(layout: &ComputedLayout, snap: &HostSnapshot, col: u16, row: u16) -> Option<(Rect, String)> {
+fn hover_target(
+    layout: &ComputedLayout,
+    snap: &HostSnapshot,
+    col: u16,
+    row: u16,
+) -> Option<(Rect, String)> {
     let hit = |r: &Rect| rect_contains(*r, col, row);
     if let Some(r) = layout.palette_btns.iter().find(|r| hit(r)) {
-        return Some((*r, command_hint(Command::PaletteCommands, &Target::Focused, snap)));
+        return Some((
+            *r,
+            command_hint(Command::PaletteCommands, &Target::Focused, snap),
+        ));
     }
     if let Some((r, _)) = layout.new_session_btns.iter().find(|(r, _)| hit(r)) {
-        return Some((*r, command_hint(Command::SessionNew, &Target::Focused, snap)));
+        return Some((
+            *r,
+            command_hint(Command::SessionNew, &Target::Focused, snap),
+        ));
     }
     if let Some(r) = layout.new_tab_btn.filter(|r| hit(r)) {
         return Some((r, command_hint(Command::TabNew, &Target::Focused, snap)));
     }
-    if let Some(t) = layout.tabs.iter().find(|t| t.close_btn.is_some_and(|r| hit(&r))) {
+    if let Some(t) = layout
+        .tabs
+        .iter()
+        .find(|t| t.close_btn.is_some_and(|r| hit(&r)))
+    {
         let target = window_target(snap, &t.window_id);
         let Target::Window { label, .. } = &target else {
             unreachable!()
         };
-        let hint = format!("{} · {label}", command_hint(Command::TabClose, &target, snap));
+        let hint = format!(
+            "{} · {label}",
+            command_hint(Command::TabClose, &target, snap)
+        );
         return Some((t.close_btn?, hint));
     }
     let pane = layout.pane_at(col, row)?;
@@ -1497,7 +1562,13 @@ mod tests {
             pane_headers: crate::ui::layout::PaneHeaderMode::Always,
             pane_scrollbars: false,
         };
-        let layout = crate::ui::layout::compute_layout(Rect::new(0, 0, 60, 20), chrome, None, None, Some("b1"));
+        let layout = crate::ui::layout::compute_layout(
+            Rect::new(0, 0, 60, 20),
+            chrome,
+            None,
+            None,
+            Some("b1"),
+        );
         let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
         snap.target = Some(crate::rex::state::ActiveTarget {
             session_id: "s1".into(),
@@ -1511,16 +1582,16 @@ mod tests {
             owner: None,
         });
         snap.sessions = vec![crate::rex::state::SessionItem {
-                session_id: "s1".into(),
-                label: "s1".into(),
-                active: true,
-                state: crate::rex::activity::ProgramState::Idle,
-                attention_state: None,
-                blocked_kind: None,
-                progress: None,
-                unseen_bell: false,
-                attention_count: 0,
-            }];
+            session_id: "s1".into(),
+            label: "s1".into(),
+            active: true,
+            state: crate::rex::activity::ProgramState::Idle,
+            attention_state: None,
+            blocked_kind: None,
+            progress: None,
+            unseen_bell: false,
+            attention_count: 0,
+        }];
         (layout, snap)
     }
 
@@ -1542,12 +1613,28 @@ mod tests {
         let (b, r) = pane.buttons[0];
         assert_eq!(b, HeaderButton::SplitRight);
 
-        mouse.handle_mouse(left(MouseEventKind::Moved, r.x, r.y), &layout, &snap, &mut router);
+        mouse.handle_mouse(
+            left(MouseEventKind::Moved, r.x, r.y),
+            &layout,
+            &snap,
+            &mut router,
+        );
         let pointer = mouse.take_pointer().expect("hover changed");
-        assert_eq!(pointer.hover.as_ref().map(|(_, h)| h.as_str()), Some("Split Pane Right"));
-        assert!(mouse.take_pointer().is_none(), "unchanged hover is not resent");
+        assert_eq!(
+            pointer.hover.as_ref().map(|(_, h)| h.as_str()),
+            Some("Split Pane Right")
+        );
+        assert!(
+            mouse.take_pointer().is_none(),
+            "unchanged hover is not resent"
+        );
 
-        match mouse.handle_mouse(left(MouseEventKind::Down(MouseButton::Left), r.x, r.y), &layout, &snap, &mut router) {
+        match mouse.handle_mouse(
+            left(MouseEventKind::Down(MouseButton::Left), r.x, r.y),
+            &layout,
+            &snap,
+            &mut router,
+        ) {
             MouseOutcome::Actions(a) => assert!(matches!(
                 &a[0],
                 InputAction::Host(HostCommand::Split { anchor_block_id: Some(b), .. }) if b == "b1"
@@ -1558,15 +1645,21 @@ mod tests {
         // Title: click (press + release) focuses; a second click within the window zooms.
         let t = pane.title_rect.unwrap();
         let at = (t.x + 1, t.y);
-        let MouseOutcome::Actions(first) = drag_to(&mut mouse, &mut router, &layout, &snap, at, at) else {
+        let MouseOutcome::Actions(first) = drag_to(&mut mouse, &mut router, &layout, &snap, at, at)
+        else {
             panic!("title click");
         };
         assert_eq!(first.len(), 1, "single click only focuses");
-        let MouseOutcome::Actions(second) = drag_to(&mut mouse, &mut router, &layout, &snap, at, at) else {
+        let MouseOutcome::Actions(second) =
+            drag_to(&mut mouse, &mut router, &layout, &snap, at, at)
+        else {
             panic!("title double click");
         };
-        assert!(second.iter().any(|a| matches!(a, InputAction::Host(HostCommand::ToggleZoom { .. }))));
-
+        assert!(
+            second
+                .iter()
+                .any(|a| matches!(a, InputAction::Host(HostCommand::ToggleZoom { .. })))
+        );
     }
 
     /// Two side-by-side panes b1 | b2 in tab w1, plus tab w2 (anchor w2-b), with headers.
@@ -1595,8 +1688,13 @@ mod tests {
             pane_headers: crate::ui::layout::PaneHeaderMode::Always,
             pane_scrollbars: false,
         };
-        let mut layout =
-            crate::ui::layout::compute_layout(Rect::new(0, 0, 81, 24), chrome, Some(&root), None, None);
+        let mut layout = crate::ui::layout::compute_layout(
+            Rect::new(0, 0, 81, 24),
+            chrome,
+            Some(&root),
+            None,
+            None,
+        );
         layout.tabs = vec![
             crate::ui::layout::TabSlot {
                 window_id: "w1".into(),
@@ -1636,9 +1734,24 @@ mod tests {
         to: (u16, u16),
     ) -> MouseOutcome {
         let ev = |kind, (c, r): (u16, u16)| left(kind, c, r);
-        mouse.handle_mouse(ev(MouseEventKind::Down(MouseButton::Left), from), layout, snap, router);
-        mouse.handle_mouse(ev(MouseEventKind::Drag(MouseButton::Left), to), layout, snap, router);
-        mouse.handle_mouse(ev(MouseEventKind::Up(MouseButton::Left), to), layout, snap, router)
+        mouse.handle_mouse(
+            ev(MouseEventKind::Down(MouseButton::Left), from),
+            layout,
+            snap,
+            router,
+        );
+        mouse.handle_mouse(
+            ev(MouseEventKind::Drag(MouseButton::Left), to),
+            layout,
+            snap,
+            router,
+        );
+        mouse.handle_mouse(
+            ev(MouseEventKind::Up(MouseButton::Left), to),
+            layout,
+            snap,
+            router,
+        )
     }
 
     #[test]
@@ -1648,7 +1761,9 @@ mod tests {
         let mut mouse = MouseController::default();
         match drag_to(&mut mouse, &mut router, &layout, &snap, (8, 0), (8, 0)) {
             MouseOutcome::Actions(a) => {
-                assert!(matches!(&a[0], InputAction::Host(HostCommand::SelectWindow(w)) if w == "w2"))
+                assert!(
+                    matches!(&a[0], InputAction::Host(HostCommand::SelectWindow(w)) if w == "w2")
+                )
             }
             other => panic!("{other:?}"),
         }
@@ -1661,7 +1776,11 @@ mod tests {
             )),
             other => panic!("{other:?}"),
         }
-        assert_eq!(mouse.take_pointer(), Some(PointerUi::default()), "preview cleared on drop");
+        assert_eq!(
+            mouse.take_pointer(),
+            Some(PointerUi::default()),
+            "preview cleared on drop"
+        );
     }
 
     #[test]
@@ -1674,12 +1793,30 @@ mod tests {
             matches!(out, MouseOutcome::Actions(ref a)
                 if matches!(a.as_slice(), [InputAction::Host(HostCommand::CloseWindow { window_id: Some(w) })] if w == "w2"))
         };
-        mouse.handle_mouse(left(MouseEventKind::Moved, 11, 0), &layout, &snap, &mut router);
+        mouse.handle_mouse(
+            left(MouseEventKind::Moved, 11, 0),
+            &layout,
+            &snap,
+            &mut router,
+        );
         let p = mouse.take_pointer().unwrap();
         assert_eq!(p.hover.map(|(_, h)| h), Some("Close Tab · w2".into()));
-        assert!(closes(mouse.handle_mouse(left(MouseEventKind::Down(MouseButton::Left), 11, 0), &layout, &snap, &mut router)));
-        assert!(!mouse.is_dragging(), "the close tile never starts a tab drag");
-        assert!(closes(mouse.handle_mouse(left(MouseEventKind::Down(MouseButton::Middle), 8, 0), &layout, &snap, &mut router)));
+        assert!(closes(mouse.handle_mouse(
+            left(MouseEventKind::Down(MouseButton::Left), 11, 0),
+            &layout,
+            &snap,
+            &mut router
+        )));
+        assert!(
+            !mouse.is_dragging(),
+            "the close tile never starts a tab drag"
+        );
+        assert!(closes(mouse.handle_mouse(
+            left(MouseEventKind::Down(MouseButton::Middle), 8, 0),
+            &layout,
+            &snap,
+            &mut router
+        )));
     }
 
     #[test]
@@ -1692,7 +1829,14 @@ mod tests {
         let from = (title.x + 1, title.y);
 
         // Right edge of b2 -> insert right of b2.
-        match drag_to(&mut mouse, &mut router, &layout, &snap, from, (b2.x + b2.width - 1, b2.y + b2.height / 2)) {
+        match drag_to(
+            &mut mouse,
+            &mut router,
+            &layout,
+            &snap,
+            from,
+            (b2.x + b2.width - 1, b2.y + b2.height / 2),
+        ) {
             MouseOutcome::Actions(a) => assert!(matches!(
                 &a[0],
                 InputAction::Host(HostCommand::MoveBlock { block_id, anchor_block_id, side: Side::After, .. })
@@ -1701,7 +1845,14 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // Centre of b2 -> swap.
-        match drag_to(&mut mouse, &mut router, &layout, &snap, from, (b2.x + b2.width / 2, b2.y + b2.height / 2)) {
+        match drag_to(
+            &mut mouse,
+            &mut router,
+            &layout,
+            &snap,
+            from,
+            (b2.x + b2.width / 2, b2.y + b2.height / 2),
+        ) {
             MouseOutcome::Actions(a) => assert!(matches!(
                 &a[0],
                 InputAction::Host(HostCommand::SwapBlocks { block_id, other_block_id }) if block_id == "b1" && other_block_id == "b2"
@@ -1710,22 +1861,55 @@ mod tests {
         }
         // Right-click mid-drag cancels.
         let ev = |kind, c, r| left(kind, c, r);
-        mouse.handle_mouse(ev(MouseEventKind::Down(MouseButton::Left), from.0, from.1), &layout, &snap, &mut router);
-        mouse.handle_mouse(ev(MouseEventKind::Drag(MouseButton::Left), b2.x + 2, b2.y + 2), &layout, &snap, &mut router);
+        mouse.handle_mouse(
+            ev(MouseEventKind::Down(MouseButton::Left), from.0, from.1),
+            &layout,
+            &snap,
+            &mut router,
+        );
+        mouse.handle_mouse(
+            ev(MouseEventKind::Drag(MouseButton::Left), b2.x + 2, b2.y + 2),
+            &layout,
+            &snap,
+            &mut router,
+        );
         assert!(mouse.take_pointer().is_some_and(|p| p.drop.is_some()));
-        mouse.handle_mouse(ev(MouseEventKind::Down(MouseButton::Right), b2.x + 2, b2.y + 2), &layout, &snap, &mut router);
+        mouse.handle_mouse(
+            ev(MouseEventKind::Down(MouseButton::Right), b2.x + 2, b2.y + 2),
+            &layout,
+            &snap,
+            &mut router,
+        );
         assert!(!mouse.is_dragging());
         assert_eq!(mouse.take_pointer(), Some(PointerUi::default()));
 
         // Dwelling on tab w2 peeks at it after the delay, client-locally.
-        mouse.handle_mouse(ev(MouseEventKind::Down(MouseButton::Left), from.0, from.1), &layout, &snap, &mut router);
-        mouse.handle_mouse(ev(MouseEventKind::Drag(MouseButton::Left), 9, 0), &layout, &snap, &mut router);
+        mouse.handle_mouse(
+            ev(MouseEventKind::Down(MouseButton::Left), from.0, from.1),
+            &layout,
+            &snap,
+            &mut router,
+        );
+        mouse.handle_mouse(
+            ev(MouseEventKind::Drag(MouseButton::Left), 9, 0),
+            &layout,
+            &snap,
+            &mut router,
+        );
         let deadline = mouse.deadline().expect("dwell started");
         mouse.tick(deadline);
-        assert_eq!(mouse.take_pointer().and_then(|p| p.peek_window), Some("w2".into()));
+        assert_eq!(
+            mouse.take_pointer().and_then(|p| p.peek_window),
+            Some("w2".into())
+        );
         assert!(mouse.deadline().is_none());
         // Releasing on the pill moves the pane beside the tab's anchor.
-        match mouse.handle_mouse(ev(MouseEventKind::Up(MouseButton::Left), 9, 0), &layout, &snap, &mut router) {
+        match mouse.handle_mouse(
+            ev(MouseEventKind::Up(MouseButton::Left), 9, 0),
+            &layout,
+            &snap,
+            &mut router,
+        ) {
             MouseOutcome::Actions(a) => assert!(matches!(
                 &a[0],
                 InputAction::Host(HostCommand::MoveBlock { anchor_block_id, .. }) if anchor_block_id == "w2-b"
@@ -1740,9 +1924,18 @@ mod tests {
         let mut router = InputRouter::new("never".into(), false);
         let mut mouse = MouseController::default();
         let title = layout.panes[0].title_rect.unwrap();
-        let press = left(MouseEventKind::Down(MouseButton::Left), title.x + 1, title.y);
+        let press = left(
+            MouseEventKind::Down(MouseButton::Left),
+            title.x + 1,
+            title.y,
+        );
         mouse.handle_mouse(press, &layout, &snap, &mut router);
-        mouse.handle_mouse(left(MouseEventKind::Drag(MouseButton::Left), 60, 10), &layout, &snap, &mut router);
+        mouse.handle_mouse(
+            left(MouseEventKind::Drag(MouseButton::Left), 60, 10),
+            &layout,
+            &snap,
+            &mut router,
+        );
         assert!(mouse.is_dragging());
         // The source pane closes: the next snapshot cancels the drag and clears the preview.
         let mut gone = snap.clone();
@@ -1754,7 +1947,10 @@ mod tests {
         // A zoomed floating pane focuses on title press instead of starting a drag.
         let mut floating = snap.clone();
         floating.floating_zoomed_block_id = Some("b1".into());
-        assert!(matches!(mouse.handle_mouse(press, &layout, &floating, &mut router), MouseOutcome::Actions(_)));
+        assert!(matches!(
+            mouse.handle_mouse(press, &layout, &floating, &mut router),
+            MouseOutcome::Actions(_)
+        ));
         assert!(!mouse.is_dragging());
 
         // A press on a frame still showing a peeked tab is ignored.
@@ -1762,7 +1958,10 @@ mod tests {
             peeked: true,
             ..layout.clone()
         };
-        assert!(matches!(mouse.handle_mouse(press, &peeked, &snap, &mut router), MouseOutcome::None));
+        assert!(matches!(
+            mouse.handle_mouse(press, &peeked, &snap, &mut router),
+            MouseOutcome::None
+        ));
         assert!(!mouse.is_dragging());
     }
 
@@ -1775,7 +1974,13 @@ mod tests {
             pane_headers: crate::ui::layout::PaneHeaderMode::Always,
             pane_scrollbars: true,
         };
-        let layout = crate::ui::layout::compute_layout(Rect::new(0, 0, 60, 24), chrome, None, None, Some("b1"));
+        let layout = crate::ui::layout::compute_layout(
+            Rect::new(0, 0, 60, 24),
+            chrome,
+            None,
+            None,
+            Some("b1"),
+        );
         let (_, mut snap) = header_layout();
         let mut fr = (*test_frame(false, false, false)).clone();
         (fr.rows, fr.scrollback_total, fr.scrollback_offset) = (20, 80, 0);
@@ -1785,23 +1990,53 @@ mod tests {
         let mut mouse = MouseController::default();
         let delta = |out: MouseOutcome| match out {
             MouseOutcome::Actions(a) => match a.as_slice() {
-                [InputAction::Host(HostCommand::ScrollBlock { action: ScrollAction::Delta(d), .. })] => *d,
+                [
+                    InputAction::Host(HostCommand::ScrollBlock {
+                        action: ScrollAction::Delta(d),
+                        ..
+                    }),
+                ] => *d,
                 other => panic!("{other:?}"),
             },
             other => panic!("{other:?}"),
         };
-        mouse.handle_mouse(left(MouseEventKind::Moved, track.x, track.y), &layout, &snap, &mut router);
+        mouse.handle_mouse(
+            left(MouseEventKind::Moved, track.x, track.y),
+            &layout,
+            &snap,
+            &mut router,
+        );
         assert_eq!(mouse.take_pointer().unwrap().hovered_scrollbar, Some(track));
-        mouse.handle_mouse(left(MouseEventKind::Moved, track.x - 1, track.y), &layout, &snap, &mut router);
+        mouse.handle_mouse(
+            left(MouseEventKind::Moved, track.x - 1, track.y),
+            &layout,
+            &snap,
+            &mut router,
+        );
         assert_eq!(mouse.take_pointer().unwrap().hovered_scrollbar, None);
 
         // Click at the top of the track: jump to the oldest history.
         let down = left(MouseEventKind::Down(MouseButton::Left), track.x, track.y);
-        assert_eq!(delta(mouse.handle_mouse(down, &layout, &snap, &mut router)), -80);
+        assert_eq!(
+            delta(mouse.handle_mouse(down, &layout, &snap, &mut router)),
+            -80
+        );
         // Dragging to the bottom (frames haven't caught up yet) scrolls back by what was requested.
-        let drag = left(MouseEventKind::Drag(MouseButton::Left), track.x, track.y + track.height - 1);
-        assert_eq!(delta(mouse.handle_mouse(drag, &layout, &snap, &mut router)), 80);
-        mouse.handle_mouse(left(MouseEventKind::Up(MouseButton::Left), track.x, 23), &layout, &snap, &mut router);
+        let drag = left(
+            MouseEventKind::Drag(MouseButton::Left),
+            track.x,
+            track.y + track.height - 1,
+        );
+        assert_eq!(
+            delta(mouse.handle_mouse(drag, &layout, &snap, &mut router)),
+            80
+        );
+        mouse.handle_mouse(
+            left(MouseEventKind::Up(MouseButton::Left), track.x, 23),
+            &layout,
+            &snap,
+            &mut router,
+        );
         assert!(!mouse.is_dragging());
     }
 
@@ -1812,15 +2047,40 @@ mod tests {
         let mut router = InputRouter::new("never".into(), false);
         let mut mouse = MouseController::default();
         let title = layout.panes[0].title_rect.unwrap();
-        let out = drag_to(&mut mouse, &mut router, &layout, &snap, (title.x + 1, title.y), (9, 0));
-        assert!(matches!(out, MouseOutcome::Actions(ref a) if a.is_empty()), "{out:?}");
+        let out = drag_to(
+            &mut mouse,
+            &mut router,
+            &layout,
+            &snap,
+            (title.x + 1, title.y),
+            (9, 0),
+        );
+        assert!(
+            matches!(out, MouseOutcome::Actions(ref a) if a.is_empty()),
+            "{out:?}"
+        );
 
         let div = layout.dividers[0].clone();
         let at = (div.line_pos, div.span_start + 3);
         let ev = |kind| left(kind, at.0, at.1);
-        mouse.handle_mouse(ev(MouseEventKind::Down(MouseButton::Left)), &layout, &snap, &mut router);
-        mouse.handle_mouse(ev(MouseEventKind::Up(MouseButton::Left)), &layout, &snap, &mut router);
-        match mouse.handle_mouse(ev(MouseEventKind::Down(MouseButton::Left)), &layout, &snap, &mut router) {
+        mouse.handle_mouse(
+            ev(MouseEventKind::Down(MouseButton::Left)),
+            &layout,
+            &snap,
+            &mut router,
+        );
+        mouse.handle_mouse(
+            ev(MouseEventKind::Up(MouseButton::Left)),
+            &layout,
+            &snap,
+            &mut router,
+        );
+        match mouse.handle_mouse(
+            ev(MouseEventKind::Down(MouseButton::Left)),
+            &layout,
+            &snap,
+            &mut router,
+        ) {
             MouseOutcome::Actions(a) => assert!(matches!(
                 &a[0],
                 InputAction::Host(HostCommand::ResizePane { ratio, .. }) if (*ratio - 0.5).abs() < 1e-9
@@ -1890,13 +2150,13 @@ mod tests {
             scrollbar_rect: None,
         });
 
-        let mut router =
-            InputRouter::new("never".into(), false);
+        let mut router = InputRouter::new("never".into(), false);
         let mut mouse = MouseController::default();
 
         // Route 1: mouse_tracking -> block.event wheel
         let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
-        snap.frames.insert("b1".into(), test_frame(true, false, false));
+        snap.frames
+            .insert("b1".into(), test_frame(true, false, false));
         let ev = MouseEvent {
             kind: MouseEventKind::ScrollUp,
             column: 2,
@@ -1942,7 +2202,8 @@ mod tests {
         }
 
         // Route 2: alt_screen + alternate_scroll -> KeyTo hovered block with press+release
-        snap.frames.insert("b1".into(), test_frame(false, true, true));
+        snap.frames
+            .insert("b1".into(), test_frame(false, true, true));
         match mouse.handle_mouse(ev, &layout, &snap, &mut router) {
             MouseOutcome::Actions(acts) => {
                 assert_eq!(acts.len(), 2);
@@ -1961,7 +2222,8 @@ mod tests {
         }
 
         // Route 3: normal screen -> local ScrollBlock
-        snap.frames.insert("b1".into(), test_frame(false, false, false));
+        snap.frames
+            .insert("b1".into(), test_frame(false, false, false));
         match mouse.handle_mouse(ev, &layout, &snap, &mut router) {
             MouseOutcome::Actions(acts) => {
                 assert!(matches!(
@@ -1976,4 +2238,3 @@ mod tests {
         }
     }
 }
-

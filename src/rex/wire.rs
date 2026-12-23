@@ -158,7 +158,8 @@ pub fn strip_kitty_records(snap: &[u8]) -> Vec<u8> {
     let mut pos = SNAPSHOT_MAGIC.len();
     while snap.len() >= pos + 10 {
         let tag = u16::from_le_bytes([snap[pos], snap[pos + 1]]);
-        let len = u32::from_le_bytes([snap[pos + 2], snap[pos + 3], snap[pos + 4], snap[pos + 5]]) as usize;
+        let len = u32::from_le_bytes([snap[pos + 2], snap[pos + 3], snap[pos + 4], snap[pos + 5]])
+            as usize;
         let end = pos + 10 + len;
         if end > snap.len() {
             break;

@@ -5,10 +5,6 @@
 #![cfg(unix)]
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
-use tui_rex::input::{
-    keymap::Chord,
-    keys::{key_event_to_rex_payload, restore_shift},
-};
 use std::{
     fs::File,
     io::{BufRead, BufReader, Write},
@@ -16,6 +12,10 @@ use std::{
     process::{Command, Stdio},
     sync::mpsc,
     time::Duration,
+};
+use tui_rex::input::{
+    keymap::Chord,
+    keys::{key_event_to_rex_payload, restore_shift},
 };
 
 const PROBE_ENV: &str = "TUI_REX_KEYPROBE";
@@ -186,14 +186,21 @@ fn open_raw_pty() -> (File, File) {
 #[test]
 fn crossterm_decoding_matrix() {
     let (mut master, slave) = open_raw_pty();
-    let mut child = ChildGuard(Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "keyprobe_child", "--nocapture", "--test-threads=1"])
-        .env(PROBE_ENV, "1")
-        .stdin(Stdio::from(slave))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn keyprobe child"));
+    let mut child = ChildGuard(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "keyprobe_child",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PROBE_ENV, "1")
+            .stdin(Stdio::from(slave))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn keyprobe child"),
+    );
 
     let (tx, rx) = mpsc::channel();
     let stdout = child.0.stdout.take().unwrap();
@@ -219,19 +226,29 @@ fn crossterm_decoding_matrix() {
         };
         let want = format!("{:?}", f.decoded);
         if got != want {
-            failures.push(format!("{}: crossterm decoded {got}, fixture says {want}", f.name));
+            failures.push(format!(
+                "{}: crossterm decoded {got}, fixture says {want}",
+                f.name
+            ));
             continue;
         }
         let ev = Chord::from_event(&f.decoded);
         for (spec, expect) in f.chords {
             let chord = Chord::parse(spec).unwrap();
             if (ev == Some(chord)) != *expect {
-                failures.push(format!("{}: chord `{spec}` should match = {expect}", f.name));
+                failures.push(format!(
+                    "{}: chord `{spec}` should match = {expect}",
+                    f.name
+                ));
             }
         }
     }
     drop(child);
-    assert!(failures.is_empty(), "decoding mismatches:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "decoding mismatches:\n{}",
+        failures.join("\n")
+    );
 }
 
 /// Forwarding to the pane keeps shift for alternate-key events (`ctrl+shift+p` is not `ctrl+p`).

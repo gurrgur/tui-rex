@@ -304,7 +304,15 @@ impl KittyGraphicsRenderer {
                         write!(
                             out,
                             "\x1b[{};{}H\x1b_Ga=p,i={outer_id},p={pid},c={},r={},x={},y={},w={},h={},z={},C=1,q=2\x1b\\",
-                            pl.outer_row, pl.outer_col, pl.cols, pl.rows, pl.src_x, pl.src_y, pl.src_w, pl.src_h, pl.z,
+                            pl.outer_row,
+                            pl.outer_col,
+                            pl.cols,
+                            pl.rows,
+                            pl.src_x,
+                            pl.src_y,
+                            pl.src_w,
+                            pl.src_h,
+                            pl.z,
                         )?;
                     }
                     out.write_all(b"\x1b8")?;
@@ -333,7 +341,9 @@ impl KittyGraphicsRenderer {
                             pl.src_w,
                             pl.src_h,
                         );
-                        if let Some(sixel) = self.get_or_encode_sixel(cache_key, img, pl, dst_w, dst_h) {
+                        if let Some(sixel) =
+                            self.get_or_encode_sixel(cache_key, img, pl, dst_w, dst_h)
+                        {
                             write!(out, "\x1b[{};{}H", pl.outer_row, pl.outer_col)?;
                             out.write_all(sixel.as_bytes())?;
                         }
@@ -482,7 +492,12 @@ fn clip_placement(block_id: &str, content: Rect, p: &FramePlacement) -> Option<O
     let src_h = ((u64::from(p.src_h) * u64::from(vis_rows)) / u64::from(p.rows)).max(1) as u32;
 
     Some(OuterPlacement {
-        key: (block_id.to_owned(), p.source_id, p.image_id, p.image_generation),
+        key: (
+            block_id.to_owned(),
+            p.source_id,
+            p.image_id,
+            p.image_generation,
+        ),
         outer_col: content.x + left as u16 + 1,
         outer_row: content.y + top as u16 + 1,
         cols: vis_cols,
@@ -573,11 +588,13 @@ pub fn encode_sixel(
     let max_y = img.height - 1;
 
     for y in 0..dh {
-        let sy = (src_y + ((y as u64 * u64::from(src_h)) / dst_h as u64) as u32).min(max_y) as usize;
+        let sy =
+            (src_y + ((y as u64 * u64::from(src_h)) / dst_h as u64) as u32).min(max_y) as usize;
         let row_base = sy * (img.width as usize) * bpp;
         let bayer_row = BAYER2[y & 1];
         for x in 0..dw {
-            let sx = (src_x + ((x as u64 * u64::from(src_w)) / dst_w as u64) as u32).min(max_x) as usize;
+            let sx =
+                (src_x + ((x as u64 * u64::from(src_w)) / dst_w as u64) as u32).min(max_x) as usize;
             let off = row_base + sx * bpp;
             if bpp == 4 && img.pixels[off + 3] < 128 {
                 continue;
@@ -689,7 +706,10 @@ mod tests {
     #[test]
     fn da1_sixel_detection_and_protocol_resolution() {
         assert!(da1_reports_sixel(b"62;1;2;4;22"));
-        assert!(!da1_reports_sixel(b"4;1;2"), "Ps1 conformance class is not Sixel attr");
+        assert!(
+            !da1_reports_sixel(b"4;1;2"),
+            "Ps1 conformance class is not Sixel attr"
+        );
         assert!(!da1_reports_sixel(b"62;1;2;22"));
         assert!(!da1_reports_sixel(b"62;14;24"));
 
@@ -702,11 +722,20 @@ mod tests {
         assert_eq!(sixel_target_dims(10, 1, 8, 16), (80, 12));
         assert_eq!(sixel_target_dims(300, 100, 10, 10), (1920, 636));
 
-        let both = GraphicsCaps { kitty: true, sixel: true };
-        let sixel_only = GraphicsCaps { kitty: false, sixel: true };
+        let both = GraphicsCaps {
+            kitty: true,
+            sixel: true,
+        };
+        let sixel_only = GraphicsCaps {
+            kitty: false,
+            sixel: true,
+        };
         let none = GraphicsCaps::default();
         assert_eq!(ImageProtocol::resolve("auto", both), ImageProtocol::Kitty);
-        assert_eq!(ImageProtocol::resolve("auto", sixel_only), ImageProtocol::Sixel);
+        assert_eq!(
+            ImageProtocol::resolve("auto", sixel_only),
+            ImageProtocol::Sixel
+        );
         assert_eq!(ImageProtocol::resolve("auto", none), ImageProtocol::None);
         assert_eq!(ImageProtocol::resolve("sixel", both), ImageProtocol::Sixel);
         assert_eq!(ImageProtocol::resolve("kitty", none), ImageProtocol::Kitty);
@@ -729,7 +758,10 @@ mod tests {
         };
         let sixel = encode_sixel(&img, 0, 0, 8, 6, 8, 6).expect("sixel output");
         assert!(sixel.starts_with("\x1bP0;1;0q\"1;1;8;6"), "{sixel}");
-        assert!(sixel.contains("#180;2;100;0;0"), "pure red register: {sixel}");
+        assert!(
+            sixel.contains("#180;2;100;0;0"),
+            "pure red register: {sixel}"
+        );
         assert!(sixel.contains("!7~"), "7 full-height columns RLE: {sixel}");
         assert!(sixel.ends_with("\x1b\\"), "{sixel}");
     }
@@ -764,7 +796,10 @@ mod tests {
         assert_eq!(clipped.outer_row, 4);
         assert_eq!(clipped.cols, 10);
         assert_eq!(clipped.rows, 5);
-        assert_eq!((clipped.src_x, clipped.src_y, clipped.src_w, clipped.src_h), (0, 100, 100, 100));
+        assert_eq!(
+            (clipped.src_x, clipped.src_y, clipped.src_w, clipped.src_h),
+            (0, 100, 100, 100)
+        );
     }
 
     #[test]
