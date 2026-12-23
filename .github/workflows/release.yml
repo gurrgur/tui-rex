@@ -1,7 +1,5 @@
 name: Release
 
-# A pushed tag builds the binaries and drafts a GitHub release from CHANGELOG.md.
-# Run it manually to test the builds without a release.
 on:
   push:
     tags: ["v*"]
@@ -15,11 +13,9 @@ jobs:
     strategy:
       matrix:
         include:
-          # The oldest supported Ubuntu, for the lowest glibc requirement.
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
           - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7

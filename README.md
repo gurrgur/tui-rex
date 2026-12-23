@@ -41,7 +41,7 @@ A Herdr-inspired terminal user interface client for the [Rex](https://www.superl
 
 ## Install
 
-Download a binary from the [releases page](https://github.com/gurrgur/tui-rex/releases), unpack it and put `tui-rex` on your `PATH`. The Linux builds need glibc 2.35 or newer. The macOS builds are not signed: if macOS blocks the binary, run `xattr -d com.apple.quarantine tui-rex`.
+Download a binary from the [releases page](https://github.com/gurrgur/tui-rex/releases), unpack it and put `tui-rex` on your `PATH`. The Linux builds need glibc 2.35 or newer. The macOS build is for Apple silicon and is not signed: if macOS blocks the binary, run `xattr -d com.apple.quarantine tui-rex`.
 
 To build from source, install Rust 1.96+ and Zig 0.17.x, then run:
 
