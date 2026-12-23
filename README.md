@@ -24,20 +24,19 @@ A Herdr-inspired terminal user interface client for the [Rex](https://www.superl
 
 ## Requirements
 
-- [Rex](https://www.superlogical.com/rex) server (`rex`)
-- Rust 1.96+ and Zig 0.17.x (for building from source; required by `ghostty-vt-sys`)
+- Linux or macOS
+- [Rex](https://www.superlogical.com/rex) with API revision 8 to 37 (`rex version` prints it); tested with Rex 1.0.1, revision 31
+- A terminal with the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) for the `Ctrl+Shift` shortcuts (see [Terminal setup](#terminal-setup))
+- A [Nerd Font](https://www.nerdfonts.com) for the pane buttons, or `icons = "unicode"` in the [configuration](#configuration)
 
-## Build & Install
+## Install
+
+Download a binary from the [releases page](https://github.com/gurrgur/tui-rex/releases), unpack it and put `tui-rex` on your `PATH`. The Linux builds need glibc 2.35 or newer. The macOS builds are not signed: if macOS blocks the binary, run `xattr -d com.apple.quarantine tui-rex`.
+
+To build from source, install Rust 1.96+ and Zig 0.17.x, then run:
 
 ```sh
-cargo install --path .
-```
-
-Or build without installing:
-
-```sh
-cargo build --release
-./target/release/tui-rex
+cargo install --locked --git https://github.com/gurrgur/tui-rex
 ```
 
 ## Usage
@@ -47,6 +46,7 @@ tui-rex                        # connect to default/local Rex server
 tui-rex -S wss://host:port     # connect to a remote Rex server
 tui-rex -s my-session          # attach to a preferred session
 tui-rex --print-config         # print effective TOML configuration
+tui-rex --list-commands        # list command IDs and their shortcuts
 tui-rex --check                # validate configuration and keymap
 ```
 
@@ -67,11 +67,52 @@ tui-rex --check                # validate configuration and keymap
 | Toggle Sidebar | `Ctrl+Shift+B` |
 | Detach | `Ctrl+Shift+Q` |
 
+Every other action is in the command palette and the right-click menus.
+
+### Terminal setup
+
+- **Shortcut does nothing:** many terminals use `Ctrl+Shift+T/N/W/P` themselves (kitty, Ghostty on Linux, GNOME Terminal, Konsole), and those keys never reach `tui-rex`. Unbind them in the terminal, or pick other keys in `[keys]`.
+- **No kitty keyboard protocol:** `Ctrl+Shift+letter` shortcuts are turned off, because they look the same as `Ctrl+letter`. Use `Alt+Shift+P` or the `⌘ Commands` button to open the palette.
+- **Inside tmux:** add `set -g extended-keys on` and `set -g extended-keys-format csi-u` to `tmux.conf`.
+
+### Remote servers
+
+`-S` takes a socket path or a `unix://`, `ws://`, `wss://`, `http://` or `https://` address. Hosts from `rex hosts` also show up in the sidebar, except those reached over SSH. For those, forward the server's socket and connect to it:
+
+```sh
+ssh -N -L /tmp/studio.sock:/run/user/1000/rex/server.sock studio
+tui-rex -S /tmp/studio.sock
+```
+
+The Rex server decides who may connect. If you see "Access Denied", change that on the server.
+
+### Agent status
+
+The activity badges come from programs that report their status to Rex with OSC 7501, such as [Pi](https://github.com/earendil-works/pi). For other programs, `tui-rex` shows the running process, bells, progress (OSC 9;4) and desktop notifications.
+
 ## Configuration
 
-Configuration is read from `~/.config/tui-rex/config.toml` (or `$XDG_CONFIG_HOME/tui-rex/config.toml`). Run `tui-rex --print-config` to see all available options and defaults, including `[ui] image_protocol` (`"auto"`, `"kitty"`, `"sixel"`, or `"none"`).
+`tui-rex` reads `~/.config/tui-rex/config.toml` (or `$XDG_CONFIG_HOME/tui-rex/config.toml`). All settings are optional; `tui-rex --print-config` shows every setting and its value, and `tui-rex --check` reports mistakes.
 
-Ephemeral UI state (last viewed endpoint/session/window) is stored at `~/.local/state/tui-rex/state.json`.
+```toml
+[ui]
+icons = "unicode"          # "nerd", "unicode" or "ascii"
+image_protocol = "auto"    # "auto", "kitty", "sixel" or "none"
+close_confirm = "always"   # "always", "if_running" or "never"
+
+[keys]                     # command IDs: tui-rex --list-commands
+"tab.close" = ["ctrl+shift+x"]
+"host.detach" = []         # unbind
+```
+
+The last viewed server, session and tab are stored in `~/.local/state/tui-rex/state.json`.
+
+## Development
+
+```sh
+cargo test                 # needs no Rex server
+cargo test -- --ignored    # live tests: create and destroy sessions on the local Rex server
+```
 
 ## License
 
