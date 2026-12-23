@@ -8,7 +8,7 @@ use tui_rex::{
     input::keys::key_event_to_rex_payload,
     rex::{
         activity::{BlockedKind, ProgramState, TerminalProgress},
-        host::{ConnectionStatus, HostCommand, HostConfig, HostHandle, YankScope},
+        host::{ConnectionStatus, HostCommand, HostConfig, HostHandle, HostSnapshot, YankScope},
         transport::{ControlClient, connect_control, default_local_endpoint, default_socket_path},
     },
 };
@@ -65,6 +65,7 @@ async fn run_roundtrip(endpoint: &str, session_id: &str) -> Result<(), String> {
         discover_hosts: false,
         passive: false,
         preferred_session: Some(session_id.to_owned()),
+        session_requested: false,
         preferred_window: None,
         shortcut_specs: vec!["ctrl+b".to_owned()],
         startup_notice: None,
@@ -206,6 +207,7 @@ async fn run_m2_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         discover_hosts: false,
         passive: false,
         preferred_session: Some(session_id.to_owned()),
+        session_requested: false,
         preferred_window: None,
         shortcut_specs: vec!["ctrl+b".to_owned()],
         startup_notice: None,
@@ -403,6 +405,7 @@ async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         discover_hosts: false,
         passive: false,
         preferred_session: Some(session_id.to_owned()),
+        session_requested: false,
         preferred_window: None,
         shortcut_specs: vec!["ctrl+b".to_owned()],
         startup_notice: None,
@@ -591,6 +594,7 @@ async fn run_m4_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
         discover_hosts: false,
         passive: false,
         preferred_session: Some(session_id.to_owned()),
+        session_requested: false,
         preferred_window: None,
         shortcut_specs: vec!["ctrl+b".to_owned()],
         startup_notice: None,
@@ -771,4 +775,128 @@ async fn run_m4_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
     tokio::time::sleep(Duration::from_millis(150)).await;
     host.shutdown();
     Ok(())
+}
+
+/// A dropped connection must come back on the tab being viewed, not on the startup preference.
+/// Rex is reached through a Unix socket proxy so the test can cut the connection.
+#[tokio::test]
+async fn live_rex_reconnect_keeps_the_viewed_tab() {
+    let sock = default_socket_path();
+    if !sock.exists() {
+        return;
+    }
+    let endpoint = default_local_endpoint().expect("valid REX_SERVER");
+    let Ok(mut admin) = connect_control(&endpoint, "tui-rex-reconnect-admin", None).await else {
+        return;
+    };
+
+    let mut create = Create::new();
+    create.label = Some("tui-rex-reconnect-test".to_owned());
+    create.initial_windows = vec![
+        CreateInitialWindow::new().layout(Layout::shell()),
+        CreateInitialWindow::new().layout(Layout::shell()),
+    ];
+    let created = admin
+        .call(create)
+        .await
+        .expect("create reconnect test session");
+    let session_id = created.session_id;
+
+    let res = run_reconnect_flow(&sock, &session_id).await;
+    let cleanup = attach_and_destroy(admin, &session_id).await;
+    cleanup.unwrap();
+    res.unwrap();
+}
+
+async fn run_reconnect_flow(sock: &std::path::Path, session_id: &str) -> Result<(), String> {
+    let proxy_path =
+        std::env::temp_dir().join(format!("tui-rex-proxy-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&proxy_path);
+    let listener = tokio::net::UnixListener::bind(&proxy_path).map_err(|e| e.to_string())?;
+    let (cut_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+    let (cut, upstream) = (cut_tx.clone(), sock.to_owned());
+    let proxy = tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let mut cut = cut.subscribe();
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                if let Ok(mut server) = tokio::net::UnixStream::connect(upstream).await {
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => {}
+                        _ = cut.recv() => {}
+                    }
+                }
+            });
+        }
+    });
+
+    let mut host = HostHandle::spawn(HostConfig {
+        host_id: "local".to_owned(),
+        host_label: "local".to_owned(),
+        endpoint: format!("unix://{}", proxy_path.display()),
+        autostart: false,
+        discover_hosts: false,
+        passive: false,
+        preferred_session: Some(session_id.to_owned()),
+        session_requested: false,
+        preferred_window: None,
+        shortcut_specs: vec![],
+        startup_notice: None,
+        done_badge_ttl_secs: 3600,
+        osc52_clipboard: true,
+        osc52_max_bytes: 65_536,
+        client_label: "tui-rex-reconnect-test".to_owned(),
+    });
+
+    let result = async {
+        let viewed = |s: &HostSnapshot| s.target.as_ref().map(|t| t.window_id.clone());
+        let first = wait_for(&host, "initial tab", |s| {
+            s.status == ConnectionStatus::Connected && s.windows.len() == 2 && s.target.is_some()
+        })
+        .await?;
+        let start = viewed(&first);
+        let other = first
+            .windows
+            .iter()
+            .map(|w| w.window_id.clone())
+            .find(|w| Some(w) != start.as_ref())
+            .ok_or("no second tab")?;
+        host.send(HostCommand::SelectWindow(other.clone()));
+        wait_for(&host, "second tab", |s| viewed(s).as_ref() == Some(&other)).await?;
+
+        let _ = cut_tx.send(());
+        wait_for(&host, "disconnect", |s| {
+            matches!(s.status, ConnectionStatus::Reconnecting(_))
+        })
+        .await?;
+        let back = wait_for(&host, "reconnect", |s| {
+            s.status == ConnectionStatus::Connected
+        })
+        .await?;
+        if viewed(&back).as_ref() != Some(&other) {
+            return Err(format!("came back on {:?}, not {other}", viewed(&back)));
+        }
+        Ok(())
+    }
+    .await;
+    host.shutdown();
+    proxy.abort();
+    let _ = std::fs::remove_file(&proxy_path);
+    result
+}
+
+async fn wait_for(
+    host: &HostHandle,
+    what: &str,
+    done: impl Fn(&HostSnapshot) -> bool,
+) -> Result<HostSnapshot, String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let snap = host.latest();
+        if done(&snap) {
+            return Ok(snap);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Err(format!("timed out waiting for {what}"))
 }

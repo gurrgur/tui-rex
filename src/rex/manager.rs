@@ -360,6 +360,7 @@ impl HostManager {
                     discover_hosts: false,
                     passive: !is_restored_preferred,
                     preferred_session: None,
+                    session_requested: false,
                     preferred_window: None,
                     shortcut_specs: self.base_config.shortcut_specs.clone(),
                     startup_notice: None,

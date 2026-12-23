@@ -78,6 +78,7 @@ fn main() -> Result<()> {
 
     // Restore last session/window from state.json when targeting the same endpoint and no --session was passed.
     let same_endpoint = persisted.last_endpoint.as_deref() == Some(endpoint.as_str());
+    let session_requested = cli.session.is_some();
     let preferred_session = cli.session.or_else(|| {
         if same_endpoint {
             persisted.last_session_id.clone()
@@ -123,6 +124,7 @@ fn main() -> Result<()> {
             discover_hosts: true,
             passive: false,
             preferred_session,
+            session_requested,
             preferred_window,
             shortcut_specs,
             startup_notice: (!warnings.is_empty()).then(|| warnings.join(" · ")),

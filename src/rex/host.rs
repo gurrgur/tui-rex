@@ -441,7 +441,10 @@ pub struct HostConfig {
     /// read views for sidebar/Goto without creating sessions, attaching, or opening terminal data
     /// streams until the user selects or jumps to the host.
     pub passive: bool,
+    /// Session ID or label to open, else the server's choice.
     pub preferred_session: Option<String>,
+    /// The user named `preferred_session` (`--session`), so say so when it doesn't exist.
+    pub session_requested: bool,
     pub preferred_window: Option<String>,
     /// Every chord tui-rex intercepts (checked against the server keymap for shadowed bindings).
     pub shortcut_specs: Vec<String>,
@@ -642,8 +645,24 @@ struct PendingBorderResize {
     ratio: f64,
 }
 
+/// Make the next connection reopen what `snap` last showed rather than the startup preference, and
+/// drop the one-time startup messages. No-op until a connection has shown a session.
+fn resume_where_left_off(config: &mut HostConfig, snap: &HostSnapshot) {
+    let (session, window) = match &snap.target {
+        Some(t) => (t.session_id.clone(), Some(t.window_id.clone())),
+        None => match snap.sessions.iter().find(|s| s.active) {
+            Some(s) => (s.session_id.clone(), None),
+            None => return,
+        },
+    };
+    config.preferred_session = Some(session);
+    config.preferred_window = window;
+    config.session_requested = false;
+    config.startup_notice = None;
+}
+
 async fn run_host_loop(
-    config: HostConfig,
+    mut config: HostConfig,
     mut cmd_rx: mpsc::UnboundedReceiver<HostCommand>,
     snapshot_tx: watch::Sender<HostSnapshot>,
     wake_tx: Option<mpsc::UnboundedSender<String>>,
@@ -742,6 +761,7 @@ async fn run_host_loop(
                 if should_exit {
                     return;
                 }
+                resume_where_left_off(&mut config, &snapshot_tx.borrow());
             }
             Err(err) => {
                 let status = if transport::is_access_denied(&err) {
@@ -955,6 +975,15 @@ async fn run_connected_session(
         state.active_window_id = None;
         state.active_block_id = None;
         state.reconcile_selection();
+    } else if config.session_requested
+        && let Some(pref) = &config.preferred_session
+    {
+        let missing = format!("session `{pref}` not found");
+        let msg = match &config.startup_notice {
+            Some(first) => format!("{missing} · {first}"),
+            None => missing,
+        };
+        set_notice(&mut notice, msg);
     }
 
     // Restore preferred window from state.json if it exists in the active session.
