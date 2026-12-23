@@ -8,9 +8,10 @@ A Herdr-inspired terminal user interface client for the [Rex](https://www.superl
 
 ## Features
 
-- **Agent-aware workspace chrome:** session sidebar and tab strip with rolled-up activity/attention indicators (working, done, blocked, error, bell) and one-key jump to panes needing attention.
+- **Agents at a glance:** a collapsible sidebar list of every agent on every host with its state and latest message, blocked ones first. Tabs, sessions, the status bar and the terminal title show what needs attention, and one key or click jumps there.
 - **Full mouse & keyboard workflow:** clickable tabs/panes/headers, drag-and-drop pane splitting and tab/session reordering, scrollbars on panes and the command palette, and a unified `Ctrl+Shift` keymap with no prefix key.
-- **Command palette & Go To picker:** fuzzy search across commands (`Ctrl+Shift+P`) and panes across hosts/sessions (`Ctrl+Shift+G`).
+- **Command palette & Go To picker:** fuzzy search across commands (`Ctrl+Shift+P`) and panes across hosts/sessions (`Ctrl+Shift+G`), with a preview of the selected pane.
+- **Themes:** your terminal's own colors, or fixed `dark` and `light` palettes, with overrides for every color.
 - **Vim-style copy mode:** scrollback navigation, search (`/` / `?`), char/line/block visual selection, OSC 52 and native clipboard yanking.
 - **Multi-host & floating layers:** attach to local Unix sockets or remote WebSocket Rex servers, manage tiled splits and floating layers, and restore your last viewed session/window on restart.
 
@@ -27,7 +28,6 @@ A Herdr-inspired terminal user interface client for the [Rex](https://www.superl
 - Linux or macOS
 - [Rex](https://www.superlogical.com/rex) with API revision 8 to 37 (`rex version` prints it); tested with Rex 1.0.1, revision 31
 - A terminal with the [kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) for the `Ctrl+Shift` shortcuts (see [Terminal setup](#terminal-setup))
-- A [Nerd Font](https://www.nerdfonts.com) for the pane buttons, or `icons = "unicode"` in the [configuration](#configuration)
 
 ## Install
 
@@ -75,6 +75,8 @@ Every other action is in the command palette. Right-click a pane, tab or session
 - **No kitty keyboard protocol:** `Ctrl+Shift` shortcuts with a letter or Space are turned off, because the terminal sends them the same way as without Shift. Use `Alt+Shift+P` or the `⌘ Commands` button to open the palette.
 - **Inside tmux:** add `set -g extended-keys on` and `set -g extended-keys-format csi-u` to `tmux.conf`.
 
+- **Terminal title:** `tui-rex` sets it while running and restores it on exit. Set `terminal_title = false` to leave it alone.
+
 ### Remote servers
 
 `-S` takes a socket path or a `unix://`, `ws://`, `wss://`, `http://` or `https://` address. Hosts from `rex hosts` also show up in the sidebar, except those reached over SSH. For those, forward the server's socket and connect to it:
@@ -96,14 +98,20 @@ The activity badges come from programs that report their status to Rex with OSC 
 
 ```toml
 [ui]
-icons = "unicode"          # "nerd", "unicode" or "ascii"
+icons = "nerd"             # "unicode", "ascii" or "nerd" (needs a Nerd Font)
 image_protocol = "auto"    # "auto", "kitty", "sixel" or "none"
 close_confirm = "always"   # "always", "if_running" or "never"
+
+[theme]
+name = "dark"              # "terminal", "dark" or "light"
+accent = "#ff8800"         # override any color: "#rrggbb", 0-255 or a name
 
 [keys]                     # command IDs: tui-rex --list-commands
 "tab.close" = ["ctrl+shift+x"]
 "host.detach" = []         # unbind
 ```
+
+Theme colors: `bg`, `text`, `dim`, `accent`, `active_bg`, `active_text`, `bar_bg`, `bar_text`, `button_bg`, `button_text`, `success`, `warning`, `error`, `prompt`, `badge_text`, `alert_text`, `danger_bg`, `selection_bg`, `selection_text`, `scroll_track`, `scroll_thumb`, `scroll_thumb_focused`, `drop_valid`, `drop_invalid`. They apply to what `tui-rex` draws; programs in panes keep their own colors.
 
 The last viewed server, session and tab are stored in `~/.local/state/tui-rex/state.json` (or `$XDG_STATE_HOME/tui-rex/state.json`).
 

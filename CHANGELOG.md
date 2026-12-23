@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Collapsible agents list in the sidebar, across all hosts, blocked agents first. Click an agent to go to its pane, or the heading to collapse the list (`view.toggle_agents`).
+- "Go to Pane" shows each pane's folder and what it is doing, and previews the selected pane.
+- Themes: `[theme] name = "terminal"`, `"dark"` or `"light"`, with overrides for every color.
+- The terminal title shows the session and what needs attention. Turn it off with `terminal_title = false`.
+- The status bar shows the focused pane's folder and scroll position, and counts working agents and panes needing attention. Click the count to jump to the next one.
+
+### Changed
+
+- Pane buttons appear only on the focused pane and the one under the pointer. Other headers use the space for the agent's message.
+- The tab close button is three cells wide, like the pane buttons.
+- `icons` defaults to `"unicode"`, which needs no Nerd Font. Set `icons = "nerd"` for the previous look.
+- Session names use the terminal's text color, so they are readable on light backgrounds.
+
+### Fixed
+
+- Long notices in the status bar are no longer cut off at 48 characters.
+- Under tmux, startup no longer leaves garbage in the pane title.
+
 ## 0.2.0
 
 First release with prebuilt binaries for Linux and macOS (x86_64 and arm64).
