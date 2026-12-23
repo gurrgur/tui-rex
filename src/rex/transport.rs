@@ -56,44 +56,67 @@ pub fn normalize_host_endpoint(raw: &str) -> Option<String> {
     Some(format!("wss://{s}"))
 }
 
-/// Heuristic detection for remote authentication / pairing failures so the UI can surface clear
-/// `rex server pairing open` / `confirm` guidance instead of a generic reconnect loop.
-pub fn is_pairing_or_auth_error(err: &anyhow::Error) -> bool {
-    let msg = format!("{err:#}").to_ascii_lowercase();
-    msg.contains("401")
-        || msg.contains("403")
-        || msg.contains("unauthorized")
-        || msg.contains("forbidden")
-        || msg.contains("pairing")
-        || msg.contains("unpaired")
-        || msg.contains("authentication")
+/// Whether the server refused this client (HTTP 401/403, or a close/RPC error saying so) rather
+/// than being unreachable. Matches typed errors: message text can contain ports or paths.
+pub fn is_access_denied(err: &anyhow::Error) -> bool {
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    err.chain().any(|cause| {
+        if let Some(WsError::Http(resp)) = cause.downcast_ref::<WsError>() {
+            return matches!(resp.status().as_u16(), 401 | 403);
+        }
+        match cause.downcast_ref::<rexrs::Error>() {
+            Some(rexrs::Error::Api(e)) => matches!(e.status(), 401 | 403),
+            Some(rexrs::Error::Closed { reason, .. }) => {
+                let reason = reason.to_ascii_lowercase();
+                ["pairing", "unpaired", "unauthorized", "forbidden"]
+                    .iter()
+                    .any(|w| reason.contains(w))
+            }
+            _ => false,
+        }
+    })
 }
 
 /// Resolve the Rex endpoint from CLI override, config default, `REX_SERVER`, or default local Unix socket.
-pub fn resolve_endpoint(explicit: Option<&str>, config_default: &str) -> String {
-    let raw = explicit
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let trimmed = config_default.trim();
-            (!trimmed.is_empty() && trimmed != "local").then_some(trimmed)
-        });
-    if let Some(ep) = raw {
-        if ep == "local" {
-            return default_local_endpoint();
-        }
-        return ep.to_owned();
+pub fn resolve_endpoint(explicit: Option<&str>, config_default: &str) -> Result<String> {
+    let explicit = explicit.map(str::trim).filter(|s| !s.is_empty());
+    match explicit.unwrap_or(config_default.trim()) {
+        "" | "local" => default_local_endpoint(),
+        raw => parse_endpoint(raw),
     }
-    default_local_endpoint()
 }
 
-pub fn default_local_endpoint() -> String {
-    if let Ok(env) = std::env::var("REX_SERVER")
-        && !env.trim().is_empty()
-    {
-        return env.trim().to_owned();
+pub fn default_local_endpoint() -> Result<String> {
+    match std::env::var("REX_SERVER") {
+        Ok(env) if !env.trim().is_empty() => {
+            parse_endpoint(env.trim()).context("invalid REX_SERVER")
+        }
+        _ => Ok(format!("unix://{}", default_socket_path().display())),
     }
-    format!("unix://{}", default_socket_path().display())
+}
+
+/// Validate a user-supplied address and normalize it to what `open_socket` accepts:
+/// `unix://<raw path>` or a `ws(s)://` / `http(s)://` URL. Also takes the other forms Rex itself
+/// prints: a bare socket path, a percent-encoded `unix://` path, and `tcp://host:port`.
+pub fn parse_endpoint(raw: &str) -> Result<String> {
+    let expected = "expected unix:///path, ws://host:port, wss://host, or \"local\"";
+    if raw.starts_with("unix://") || raw.starts_with('/') {
+        return match rexrs::Endpoint::parse(raw) {
+            Ok(rexrs::Endpoint::Unix(path)) => Ok(format!("unix://{}", path.display())),
+            _ => bail!("invalid Rex server address `{raw}` ({expected})"),
+        };
+    }
+    let address = match raw.strip_prefix("tcp://") {
+        Some(rest) => format!("ws://{rest}"),
+        None => raw.to_owned(),
+    };
+    let valid = url::Url::parse(&address).is_ok_and(|url| {
+        matches!(url.scheme(), "ws" | "wss" | "http" | "https") && url.host_str().is_some()
+    });
+    if !valid {
+        bail!("invalid Rex server address `{raw}` ({expected})");
+    }
+    Ok(address)
 }
 
 pub fn default_socket_path() -> PathBuf {
@@ -445,8 +468,56 @@ pub fn parse_detached_response<T: serde::de::DeserializeOwned>(text: &str) -> Re
         .context("Rex response missing both payload and error")
 }
 
-#[cfg(all(test, unix, not(target_os = "macos")))]
+#[cfg(test)]
 mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::{Error as WsError, http::Response};
+
+    #[test]
+    fn parses_and_normalizes_endpoints() {
+        for (raw, want) in [
+            ("ws://127.0.0.1:1", "ws://127.0.0.1:1"),
+            ("https://studio.ts.net", "https://studio.ts.net"),
+            ("tcp://10.0.0.2:9000", "ws://10.0.0.2:9000"),
+            ("/tmp/rex.sock", "unix:///tmp/rex.sock"),
+            ("unix:///tmp/a%20b.sock", "unix:///tmp/a b.sock"),
+        ] {
+            assert_eq!(parse_endpoint(raw).unwrap(), want);
+        }
+        for bad in [
+            "foo://bar",
+            "studio",
+            "studio:9000",
+            "unix://",
+            "wss://",
+            "ssh://studio",
+        ] {
+            assert!(parse_endpoint(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn access_denied_needs_a_typed_refusal() {
+        let http = |status: u16| {
+            let resp = Response::builder().status(status).body(None).unwrap();
+            anyhow::Error::from(WsError::Http(Box::new(resp))).context("WebSocket handshake failed")
+        };
+        assert!(is_access_denied(&http(401)));
+        assert!(is_access_denied(&http(403)));
+        assert!(!is_access_denied(&http(502)));
+        let closed = rexrs::Error::Closed {
+            code: Some(1008),
+            reason: "device is unpaired".into(),
+        };
+        assert!(is_access_denied(&closed.into()));
+        // Port 14010 contains "401": unreachable, not refused.
+        let refused = anyhow::anyhow!("failed to connect to 127.0.0.1:14010: Connection refused");
+        assert!(!is_access_denied(&refused));
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod socket_path_tests {
     use super::*;
 
     #[test]

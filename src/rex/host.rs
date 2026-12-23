@@ -93,7 +93,7 @@ pub enum ConnectionStatus {
     Connected,
     Stale,
     Reconnecting(String),
-    NeedsPairing(String),
+    AccessDenied(String),
     NoServer(String),
 }
 
@@ -174,6 +174,21 @@ pub struct HostSnapshot {
 }
 
 impl HostSnapshot {
+    /// Viewing a host other than the primary one, so there is somewhere to go back to.
+    pub fn on_remote_host(&self) -> bool {
+        self.host_groups.len() > 1 && self.host_id != "local"
+    }
+
+    /// No usable workspace because the connection failed: the UI shows the reason, and plain keys
+    /// (`r` retry, `q` quit) act on it instead of going to a pane.
+    pub fn connection_failed(&self) -> bool {
+        match self.status {
+            ConnectionStatus::NoServer(_) | ConnectionStatus::AccessDenied(_) => true,
+            ConnectionStatus::Reconnecting(_) => self.panes.is_empty(),
+            _ => false,
+        }
+    }
+
     pub fn initial(endpoint: String) -> Self {
         Self::initial_for_host("local".to_owned(), "local".to_owned(), endpoint)
     }
@@ -644,10 +659,12 @@ async fn run_host_loop(
     let mut persisted_server_host_id: Option<String> = None;
     let mut persisted_discovered_hosts: Vec<DiscoveredHost> = Vec::new();
     let mut is_passive = config.passive;
-    let mut in_pairing_wait = false;
+    // Only announce the first attempt and explicit retries: automatic retries keep showing why the
+    // last attempt failed instead of flickering between the two.
+    let mut announce_connecting = true;
 
     loop {
-        if !in_pairing_wait {
+        if std::mem::take(&mut announce_connecting) {
             publish_status(
                 &snapshot_tx,
                 &config.host_id,
@@ -659,7 +676,6 @@ async fn run_host_loop(
         }
 
         if let Err(err) = transport::ensure_local_server(&config.endpoint, config.autostart).await {
-            in_pairing_wait = false;
             publish_status(
                 &snapshot_tx,
                 &config.host_id,
@@ -670,7 +686,10 @@ async fn run_host_loop(
             );
             loop {
                 match cmd_rx.recv().await {
-                    Some(HostCommand::Retry) => break,
+                    Some(HostCommand::Retry) => {
+                        announce_connecting = true;
+                        break;
+                    }
                     Some(HostCommand::Activate) => is_passive = false,
                     Some(HostCommand::ViewportResized {
                         cols,
@@ -700,7 +719,6 @@ async fn run_host_loop(
         {
             Ok(client) => {
                 backoff = Duration::from_millis(250);
-                in_pairing_wait = false;
                 reconnect_token = client
                     .welcome()
                     .client
@@ -726,11 +744,9 @@ async fn run_host_loop(
                 }
             }
             Err(err) => {
-                let status = if transport::is_pairing_or_auth_error(&err) {
-                    in_pairing_wait = true;
-                    ConnectionStatus::NeedsPairing(format!("{err:#}"))
+                let status = if transport::is_access_denied(&err) {
+                    ConnectionStatus::AccessDenied(format!("{err:#}"))
                 } else {
-                    in_pairing_wait = false;
                     ConnectionStatus::Reconnecting(format!("{err:#}"))
                 };
                 publish_status(
@@ -752,7 +768,7 @@ async fn run_host_loop(
                 cmd = cmd_rx.recv() => match cmd {
                     Some(HostCommand::Shutdown) | None => return,
                     Some(HostCommand::Retry) => {
-                        in_pairing_wait = false;
+                        announce_connecting = true;
                         break;
                     }
                     Some(HostCommand::Activate) => is_passive = false,

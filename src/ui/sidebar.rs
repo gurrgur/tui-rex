@@ -87,12 +87,12 @@ pub fn draw_sidebar(f: &mut RatatuiFrame<'_>, snap: &HostSnapshot, layout: &mut 
                 ConnectionStatus::Stale => " [stale]".into(),
                 ConnectionStatus::Connecting => " [..]".into(),
                 ConnectionStatus::Reconnecting(_) => " [reconn]".into(),
-                ConnectionStatus::NeedsPairing(_) => " [pair]".into(),
+                ConnectionStatus::AccessDenied(_) => " [denied]".into(),
                 ConnectionStatus::NoServer(_) => " [off]".into(),
             };
             let hdr_style = {
                 let hdr_color = match &group.status {
-                    ConnectionStatus::NeedsPairing(_) => Color::Magenta,
+                    ConnectionStatus::AccessDenied(_) => Color::Magenta,
                     ConnectionStatus::NoServer(_) => Color::Red,
                     _ if group.active => Color::Cyan,
                     _ => Color::Gray,

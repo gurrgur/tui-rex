@@ -13,7 +13,7 @@ use tui_rex::{
         mouse::{MouseController, MouseOutcome},
     },
     rex::{
-        host::{ConnectionStatus, HostCommand, HostConfig, HostSnapshot},
+        host::{HostCommand, HostConfig, HostSnapshot},
         manager::HostManager,
         transport::resolve_endpoint,
     },
@@ -70,7 +70,7 @@ fn main() -> Result<()> {
     }
 
     let mut persisted = UiStateStore::load_default();
-    let endpoint = resolve_endpoint(cli.server.as_deref(), &cfg.connection.default_server);
+    let endpoint = resolve_endpoint(cli.server.as_deref(), &cfg.connection.default_server)?;
     let (mut keymap, mut warnings) = cfg.keymap()?;
     let truecolor = detect_truecolor();
     let host_name = hostname_label();
@@ -359,12 +359,8 @@ fn handle_crossterm_event(
                 mouse.cancel_drag();
             }
             flush_pointer(mouse, mailbox);
-            let in_no_server = matches!(
-                current_snap.status,
-                ConnectionStatus::NoServer(_) | ConnectionStatus::NeedsPairing(_)
-            );
             router.sync_overlay_scroll(mailbox.overlay_scroll());
-            let action = router.handle_key(key, in_no_server, current_snap);
+            let action = router.handle_key(key, current_snap.connection_failed(), current_snap);
             if dispatch_action(action, router, chrome, manager, mailbox, current_snap) {
                 return true;
             }

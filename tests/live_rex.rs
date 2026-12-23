@@ -35,7 +35,7 @@ async fn live_rex_vertical_slice_roundtrip() {
         eprintln!("skipping live_rex test: {} does not exist", sock.display());
         return;
     }
-    let endpoint = default_local_endpoint();
+    let endpoint = default_local_endpoint().expect("valid REX_SERVER");
     let mut admin = match connect_control(&endpoint, "tui-rex-test-admin", None).await {
         Ok(c) => c,
         Err(err) => {
@@ -180,7 +180,7 @@ async fn live_rex_multipane_split_zoom_and_tabs() {
     if !sock.exists() {
         return;
     }
-    let endpoint = default_local_endpoint();
+    let endpoint = default_local_endpoint().expect("valid REX_SERVER");
     let Ok(mut admin) = connect_control(&endpoint, "tui-rex-m2-admin", None).await else {
         return;
     };
@@ -565,7 +565,7 @@ async fn live_rex_m4_yank_floating_layers_and_focus_history() {
     if !sock.exists() {
         return;
     }
-    let endpoint = default_local_endpoint();
+    let endpoint = default_local_endpoint().expect("valid REX_SERVER");
     let Ok(mut admin) = connect_control(&endpoint, "tui-rex-m4-admin", None).await else {
         return;
     };

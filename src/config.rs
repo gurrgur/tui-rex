@@ -1,4 +1,7 @@
-use crate::input::keymap::{KeyBinding, Keymap};
+use crate::{
+    input::keymap::{KeyBinding, Keymap},
+    rex::transport::parse_endpoint,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -109,6 +112,10 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.keymap()?;
+        if !matches!(self.connection.default_server.trim(), "" | "local") {
+            parse_endpoint(self.connection.default_server.trim())
+                .context("invalid connection.default_server")?;
+        }
         if self.ui.sidebar_width < 14 || self.ui.sidebar_width > 50 {
             bail!(
                 "invalid ui.sidebar_width `{}` (expected 14..=50)",
@@ -196,6 +203,9 @@ mod tests {
         }
         let mut bad = Config::default();
         bad.ui.image_protocol = "iterm2".to_owned();
+        assert!(bad.validate().is_err());
+        let mut bad = Config::default();
+        bad.connection.default_server = "foo://bar".to_owned();
         assert!(bad.validate().is_err());
     }
 }

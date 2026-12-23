@@ -175,16 +175,33 @@ pub fn draw_workspace(
     let focused_block_id = snap.target.as_ref().map(|t| t.block_id.as_str());
 
     let mut pane_cursor: Option<OuterCursor> = None;
+    let leave = if snap.on_remote_host() {
+        "`Esc` to go back"
+    } else {
+        "`q` to quit"
+    };
     match &snap.status {
-        ConnectionStatus::NeedsPairing(err) => {
+        ConnectionStatus::AccessDenied(err) => {
             draw_notice(
                 f,
                 layout.viewport_rect,
-                "Pairing Required",
+                "Access Denied",
                 &format!(
-                    "Host `{}` requires device pairing.\n\n{}\n\nOn the remote host, run:\n  rex server pairing open\nThen confirm the request with:\n  rex server pairing confirm <device_id>\n\nPress `r` to retry or select another host in the sidebar.",
+                    "Host `{}` refused this client.\n\n{}\n\nCheck on that host that this device may connect.\n\nPress `r` to retry or {leave}.",
                     sanitize_label(&snap.host_label, 48),
                     sanitize_label(err, 200),
+                ),
+            );
+        }
+        ConnectionStatus::Reconnecting(err) if snap.connection_failed() => {
+            draw_notice(
+                f,
+                layout.viewport_rect,
+                "Cannot Connect",
+                &format!(
+                    "{}\n\nEndpoint: {}\n\nRetrying automatically. Press `r` to retry now or {leave}.",
+                    sanitize_label(err, 240),
+                    sanitize_label(&snap.endpoint, 120)
                 ),
             );
         }
@@ -194,7 +211,7 @@ pub fn draw_workspace(
                 layout.viewport_rect,
                 "No Rex Server Available",
                 &format!(
-                    "{}\n\nEndpoint: {}\n\nPress `r` to retry or `q` to quit.",
+                    "{}\n\nEndpoint: {}\n\nPress `r` to retry or {leave}.",
                     sanitize_label(err, 240),
                     sanitize_label(&snap.endpoint, 120)
                 ),
@@ -1321,6 +1338,45 @@ mod pointer_tests {
             block_id: Some(b.into()),
             ..Default::default()
         }))
+    }
+
+    #[test]
+    fn failed_first_connection_shows_reason_endpoint_and_keys() {
+        let mut snap = HostSnapshot::initial("ws://nowhere:1".into());
+        snap.status = ConnectionStatus::Reconnecting("connection refused".into());
+        let cfg = UiRenderConfig {
+            chrome: ChromeLayoutConfig {
+                sidebar_visible: false,
+                sidebar_width: 20,
+                sidebar_auto_collapse_cols: 0,
+                pane_headers: PaneHeaderMode::Always,
+                pane_scrollbars: true,
+            },
+            tab_numbers: true,
+            truecolor: true,
+            icons: IconSet::Unicode,
+            pointer: PointerUi::default(),
+        };
+        let mut term = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        term.draw(|f| {
+            draw_workspace(f, &snap, &UiMode::Terminal, &cfg);
+        })
+        .unwrap();
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        for want in [
+            "Cannot Connect",
+            "connection refused",
+            "ws://nowhere:1",
+            "`q` to quit",
+        ] {
+            assert!(screen.contains(want), "missing {want}: {screen}");
+        }
     }
 
     /// Status chips live in the bottom status bar; hovering Commands paints it the active blue.

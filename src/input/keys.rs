@@ -981,7 +981,7 @@ impl InputRouter {
     pub fn handle_key(
         &mut self,
         event: KeyEvent,
-        in_no_server: bool,
+        connection_failed: bool,
         snap: &HostSnapshot,
     ) -> InputAction {
         let event = restore_shift(event);
@@ -1004,8 +1004,8 @@ impl InputRouter {
             return InputAction::None;
         }
 
-        if in_no_server && !self.mode.is_overlay() {
-            let on_remote = snap.host_groups.len() > 1 && snap.host_id != "local";
+        if connection_failed && !self.mode.is_overlay() {
+            let on_remote = snap.on_remote_host();
             match event.code {
                 KeyCode::Char('r') | KeyCode::Char('R') => return InputAction::Retry,
                 KeyCode::Esc if on_remote => return InputAction::ReturnToPrimaryHost,

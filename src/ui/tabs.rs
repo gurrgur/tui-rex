@@ -67,8 +67,8 @@ pub fn status_chips(snap: &HostSnapshot, mode: &UiMode) -> Vec<(String, Style)> 
             " RECONNECTING ".to_owned(),
             Style::default().fg(Color::Black).bg(Color::Yellow),
         )),
-        ConnectionStatus::NeedsPairing(_) => chips.push((
-            " PAIR ".to_owned(),
+        ConnectionStatus::AccessDenied(_) => chips.push((
+            " DENIED ".to_owned(),
             Style::default()
                 .fg(Color::White)
                 .bg(Color::Magenta)
