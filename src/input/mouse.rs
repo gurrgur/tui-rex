@@ -165,11 +165,13 @@ impl MouseController {
         }
     }
 
-    fn set_hovered_pane(&mut self, block_id: Option<&str>) {
-        if self.pointer.hovered_pane.as_deref() != block_id {
-            self.pointer.hovered_pane = block_id.map(str::to_owned);
+    /// Track the pointer, redrawing only when it enters another pane.
+    fn set_position(&mut self, col: u16, row: u16, layout: &ComputedLayout) {
+        let pane = |(c, r)| layout.pane_at(c, r).map(|p| p.block_id.as_str());
+        if self.pointer.position.and_then(pane) != pane((col, row)) {
             self.pointer_dirty = true;
         }
+        self.pointer.position = Some((col, row));
     }
 
     fn set_scrollbar_hover(&mut self, track: Option<Rect>) {
@@ -227,6 +229,8 @@ impl MouseController {
             self.last_view = Some(view);
             self.set_hover(None);
             self.set_scrollbar_hover(None);
+            // Which pane is under the pointer may have changed.
+            self.pointer_dirty |= self.pointer.position.is_some();
         }
         let stale = match &self.drag {
             Some(ActiveDrag::Pending { source, .. } | ActiveDrag::Dragging { source, .. }) => {
@@ -272,8 +276,7 @@ impl MouseController {
         ) {
             if matches!(event.kind, MouseEventKind::Moved) {
                 self.set_hover(hover_target(layout, snap, col, row));
-                let pane = layout.pane_at(col, row).map(|p| p.block_id.as_str());
-                self.set_hovered_pane(pane);
+                self.set_position(col, row, layout);
             }
             let track = layout
                 .pane_at(col, row)
@@ -1578,7 +1581,9 @@ fn hover_target(
         return Some((t.close_btn?, hint));
     }
     let pane = layout.pane_at(col, row)?;
-    let &(b, r) = pane.buttons.iter().find(|(_, r)| hit(r))?;
+    // Hovering is what makes the hidden ones appear.
+    let mut buttons = pane.buttons.iter().chain(&pane.hidden_buttons);
+    let &(b, r) = buttons.find(|(_, r)| hit(r))?;
     let target = block_target(snap, &pane.block_id);
     Some((r, command_hint(header_button_command(b), &target, snap)))
 }
@@ -1724,6 +1729,32 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, InputAction::Host(HostCommand::ToggleZoom { .. })))
         );
+    }
+
+    #[test]
+    fn entering_an_unfocused_header_hints_its_button_and_follows_layout_changes() {
+        let (mut layout, mut snap) = header_layout();
+        let r = layout.panes[0].buttons[0].1;
+        layout.panes[0].hide_buttons();
+        let mut router = InputRouter::new("never".into(), false);
+        let mut mouse = MouseController::default();
+        let mut moved = |mouse: &mut MouseController, col, row| {
+            let ev = left(MouseEventKind::Moved, col, row);
+            mouse.handle_mouse(ev, &layout, &snap, &mut router);
+        };
+        moved(&mut mouse, r.x, r.y);
+        let pointer = mouse.take_pointer().expect("entered a pane");
+        assert_eq!(pointer.hover.map(|(rect, _)| rect), Some(r));
+        moved(&mut mouse, 5, 5);
+        mouse.take_pointer();
+        moved(&mut mouse, 6, 6);
+        assert!(mouse.take_pointer().is_none(), "same pane: no redraw");
+
+        // Another pane may be under the resting pointer now.
+        snap.view_revision += 1;
+        mouse.on_snapshot(&snap);
+        let pointer = mouse.take_pointer().expect("view changed");
+        assert_eq!(pointer.position, Some((6, 6)));
     }
 
     #[test]
@@ -2255,6 +2286,7 @@ mod tests {
             content_rect: Rect::new(0, 0, 10, 5),
             title_rect: None,
             buttons: Vec::new(),
+            hidden_buttons: Vec::new(),
             scrollbar_rect: None,
         });
 

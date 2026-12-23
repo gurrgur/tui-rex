@@ -5,7 +5,7 @@ use crate::{
         activity::{GotoEntry, ProgramState},
         host::HostSnapshot,
     },
-    ui::terminal::sanitize_label,
+    ui::terminal::{ellipsize, sanitize_label},
 };
 
 /// Panes whose program reports its status to Rex: those needing help first, else in tab order so
@@ -52,7 +52,8 @@ pub fn terminal_title(snap: &HostSnapshot) -> String {
     let mut title = "tui-rex".to_owned();
     if let Some(session) = snap.active_session_label.as_deref() {
         title.push_str(": ");
-        title.push_str(session);
+        // Leaves room for the counts.
+        title.push_str(&ellipsize(session, 60));
     }
     if let Some(attention) = Counts::of(&snap.goto_entries).attention() {
         title.push_str(&format!(" ({attention})"));
@@ -125,5 +126,7 @@ mod tests {
         snap.active_session_label = Some("api\x07\x1b]52;c;x".into());
         snap.goto_entries = vec![entry(ProgramState::Blocked)];
         assert_eq!(terminal_title(&snap), "tui-rex: api]52;c;x (1 blocked)");
+        snap.active_session_label = Some("x".repeat(200));
+        assert!(terminal_title(&snap).ends_with("… (1 blocked)"));
     }
 }

@@ -71,6 +71,8 @@ pub struct PaneSlot {
     pub title_rect: Option<Rect>,
     pub content_rect: Rect,
     pub buttons: Vec<(HeaderButton, Rect)>,
+    /// Buttons that would show if the pointer were on this pane.
+    pub hidden_buttons: Vec<(HeaderButton, Rect)>,
     /// 1-column lane right of the content, reserved even while there is no scrollback so the
     /// pane width doesn't change when history appears.
     pub scrollbar_rect: Option<Rect>,
@@ -86,7 +88,7 @@ impl PaneSlot {
 
     /// Give the buttons' space to the title.
     pub fn hide_buttons(&mut self) {
-        self.buttons.clear();
+        self.hidden_buttons = std::mem::take(&mut self.buttons);
         self.title_rect = self.header_rect;
     }
 }
@@ -98,8 +100,9 @@ pub struct PointerUi {
     pub hover: Option<(Rect, String)>,
     /// Scrollbar lane under the pointer.
     pub hovered_scrollbar: Option<Rect>,
-    /// Pane under the pointer: its header shows buttons even when it isn't focused.
-    pub hovered_pane: Option<String>,
+    /// Where the pointer is, at least to the pane: that pane's header shows buttons even when it
+    /// isn't focused. A position, so it stays right when the layout changes under the pointer.
+    pub position: Option<(u16, u16)>,
     pub drop: Option<DropPreview>,
     /// Window drawn instead of the active one while a pane drag dwells on its tab (client-local).
     pub peek_window: Option<String>,
@@ -645,6 +648,7 @@ fn build_pane_slot_inner(block_id: String, outer_rect: Rect, show_header: bool) 
             title_rect: None,
             content_rect: outer_rect,
             buttons: Vec::new(),
+            hidden_buttons: Vec::new(),
             scrollbar_rect: None,
         };
     }
@@ -684,6 +688,7 @@ fn build_pane_slot_inner(block_id: String, outer_rect: Rect, show_header: bool) 
         title_rect: Some(Rect::new(header.x, header.y, header.width - buttons_w, 1)),
         content_rect,
         buttons,
+        hidden_buttons: Vec::new(),
         scrollbar_rect: None,
     }
 }

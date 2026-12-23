@@ -229,7 +229,12 @@ fn draw_agents(
         .filter(|e| e.state == ProgramState::Blocked)
         .count();
     let (count, style) = if blocked > 0 {
-        (format!("{blocked} blocked "), bold.fg(theme().warning))
+        let text = if width >= 19 {
+            format!("{blocked} blocked ")
+        } else {
+            format!("{blocked}! ")
+        };
+        (text, bold.fg(theme().warning))
     } else {
         (format!("{} ", agents.len()), bold.fg(theme().dim))
     };

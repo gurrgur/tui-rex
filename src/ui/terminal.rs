@@ -156,6 +156,11 @@ pub fn draw_workspace(
             fallback_block,
         ),
     };
+    let hovered_pane = cfg
+        .pointer
+        .position
+        .and_then(|(x, y)| layout.pane_at(x, y))
+        .map(|p| p.block_id.clone());
     // Alternate-screen apps and non-terminal blocks have no scrollback: no scrollbar lane.
     let no_scrollback = |p: &PaneSlot| {
         snap.frames.get(&p.block_id).is_some_and(|f| f.alt_screen)
@@ -172,7 +177,7 @@ pub fn draw_workspace(
         }
         // Buttons only where they are likely to be used; other headers keep the space for status.
         if fallback_block != Some(p.block_id.as_str())
-            && cfg.pointer.hovered_pane.as_deref() != Some(p.block_id.as_str())
+            && hovered_pane.as_deref() != Some(p.block_id.as_str())
         {
             p.hide_buttons();
         }
@@ -384,6 +389,7 @@ fn draw_floating_layer(
     let block = Block::default()
         .borders(Borders::ALL)
         .title(title)
+        .style(theme().base())
         .border_style(border_style);
     f.render_widget(block, layer.outer_rect);
 
@@ -1441,7 +1447,7 @@ mod pointer_tests {
             owner: None,
             is_terminal: true,
         });
-        let buttons = |hovered: Option<&str>| {
+        let buttons = |position: Option<(u16, u16)>| {
             let cfg = UiRenderConfig {
                 chrome: ChromeLayoutConfig {
                     sidebar_visible: false,
@@ -1455,7 +1461,7 @@ mod pointer_tests {
                 truecolor: true,
                 icons: IconSet::Unicode,
                 pointer: PointerUi {
-                    hovered_pane: hovered.map(str::to_owned),
+                    position,
                     ..Default::default()
                 },
             };
@@ -1473,7 +1479,7 @@ mod pointer_tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(buttons(None), [4, 0]);
-        assert_eq!(buttons(Some("b2")), [4, 4]);
+        assert_eq!(buttons(Some((70, 5))), [4, 4]);
     }
 
     #[test]
@@ -1771,7 +1777,7 @@ mod pointer_tests {
             }),
             peek_window: Some("w2".into()),
             hovered_scrollbar: None,
-            hovered_pane: None,
+            position: None,
         };
         for (w, h) in [(100, 30), (40, 10), (12, 4), (1, 1)] {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();

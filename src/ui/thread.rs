@@ -96,10 +96,19 @@ pub fn query_cell_px() -> Option<(u16, u16)> {
 /// Global idempotent restore usable from the panic hook, `SIGTSTP`, and normal teardown.
 pub fn restore_outer_terminal() {
     let _io_guard = lock_stdout();
+    let title_saved = TITLE_SAVED.swap(false, Ordering::SeqCst);
+    let mut out = io::stdout();
+    if title_saved {
+        let _ = out.write_all(b"\x1b[23;2t");
+    }
     if !TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+        if title_saved {
+            // Startup failed between saving the title and entering the alternate screen.
+            let _ = out.flush();
+            let _ = disable_raw_mode();
+        }
         return;
     }
-    let mut out = io::stdout();
     let _ = out.write_all(ESU);
     if KITTY_GRAPHICS_ACTIVE.swap(false, Ordering::SeqCst) {
         let _ = out.write_all(b"\x1b_Ga=d,d=A,q=2\x1b\\");
@@ -109,9 +118,6 @@ pub fn restore_outer_terminal() {
     }
     if MOUSE_ENABLED.swap(false, Ordering::SeqCst) {
         let _ = execute!(out, DisableMouseCapture);
-    }
-    if TITLE_SAVED.swap(false, Ordering::SeqCst) {
-        let _ = out.write_all(b"\x1b[23;2t");
     }
     let _ = execute!(
         out,
@@ -200,7 +206,9 @@ impl Drop for TerminalGuard {
 /// Remember the terminal's title until `restore_outer_terminal`.
 fn save_title() {
     if !TITLE_SAVED.swap(true, Ordering::SeqCst) {
-        let _ = io::stdout().write_all(b"\x1b[22;2t");
+        let mut out = io::stdout();
+        let _ = out.write_all(b"\x1b[22;2t");
+        let _ = out.flush();
     }
 }
 
