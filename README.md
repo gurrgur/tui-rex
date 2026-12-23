@@ -9,7 +9,10 @@ A Herdr-inspired terminal user interface client for the [Rex](https://www.superl
 
 `tui-rex` is a thin client with no custom daemon: sessions, PTYs, layouts, multi-host routing, undo-close, and program/agent activity live in Rex. Detaching exits the TUI while everything keeps running on the server.
 
-![tui-rex workspace](assets/workspace.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/workspace.png">
+  <img src="assets/workspace-light.png" alt="tui-rex workspace">
+</picture>
 
 ## Features
 
