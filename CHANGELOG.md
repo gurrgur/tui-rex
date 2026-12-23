@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- Sixel images no longer leave parts of themselves behind when a pane scrolls. Unchanged images are also not sent again with every frame.
 - Sessions created by other clients show their agents and panes without being opened first.
 - Long notices in the status bar are no longer cut off at 48 characters.
 - Under tmux, startup no longer leaves garbage in the pane title.

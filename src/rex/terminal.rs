@@ -106,7 +106,7 @@ pub struct Cell {
 
 /// Fully owned, `Send` terminal frame handed from the per-host `LocalSet` VT thread to the
 /// dedicated Render OS thread.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Frame {
     pub cols: u16,
     pub rows: u16,

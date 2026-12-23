@@ -513,16 +513,20 @@ impl RenderThread {
                             }
 
                             let _ = terminal.backend_mut().write_all(BSU);
-                            kitty_gfx.invalidate_sixel_cells(terminal.current_buffer_mut());
                             let mut cursor_out: Option<OuterCursor> = None;
-                            let _ = terminal.draw(|f| {
+                            let drawn = terminal.draw(|f| {
                                 let (lay, cur) = draw_workspace(f, &snap, &mode, &render_cfg);
                                 computed = Some(lay);
                                 cursor_out = cur;
                             });
+                            let cells = drawn
+                                .ok()
+                                .filter(|_| kitty_gfx.needs_cells())
+                                .map(|frame| frame.buffer.clone());
                             if let Some(lay) = computed.as_ref() {
                                 let _ = kitty_gfx.sync(
                                     terminal.backend_mut(),
+                                    cells.as_ref(),
                                     &snap,
                                     lay,
                                     query_cell_px(),

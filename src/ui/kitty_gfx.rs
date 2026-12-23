@@ -3,12 +3,16 @@ use crate::{
         host::HostSnapshot,
         terminal::{FramePlacement, KittyImageData},
     },
-    ui::layout::ComputedLayout,
+    ui::{layout::ComputedLayout, tabs::display_width},
 };
 use base64::Engine as _;
-use ratatui::layout::Rect;
+use ratatui::{
+    backend::Backend,
+    buffer::{Buffer, Cell},
+    layout::Rect,
+};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     io::{self, Write},
     sync::Arc,
     time::{Duration, Instant},
@@ -197,6 +201,8 @@ pub struct KittyGraphicsRenderer {
     sixel_lru: VecDeque<SixelCacheKey>,
     sixel_cache_bytes: usize,
     last_placements: Vec<OuterPlacement>,
+    /// Sixel: the cells drawn under `last_placements`.
+    last_cells: Vec<(u16, u16, Cell)>,
 }
 
 impl KittyGraphicsRenderer {
@@ -210,41 +216,23 @@ impl KittyGraphicsRenderer {
             sixel_lru: VecDeque::new(),
             sixel_cache_bytes: 0,
             last_placements: Vec::new(),
+            last_cells: Vec::new(),
         }
     }
 
-    /// Invalidate ratatui's previous-frame buffer cells that were painted over by Sixel graphics
-    /// on the last frame so ratatui's diff repaints the true underlying text/background/overlays
-    /// before new Sixel placements are emitted (eliminating ghost Sixel artifacts).
-    pub fn invalidate_sixel_cells(&self, prev_buf: &mut ratatui::buffer::Buffer) {
-        if self.protocol != ImageProtocol::Sixel || self.last_placements.is_empty() {
-            return;
-        }
-        let area = *prev_buf.area();
-        for pl in &self.last_placements {
-            let x0 = pl.outer_col.saturating_sub(1);
-            let y0 = pl.outer_row.saturating_sub(1);
-            let x1 = x0
-                .saturating_add(pl.cols.min(u32::from(u16::MAX)) as u16)
-                .min(area.x.saturating_add(area.width));
-            let y1 = y0
-                .saturating_add(pl.rows.min(u32::from(u16::MAX)) as u16)
-                .min(area.y.saturating_add(area.height));
-            for y in y0.max(area.y)..y1 {
-                for x in x0.max(area.x)..x1 {
-                    if let Some(cell) = prev_buf.cell_mut((x, y)) {
-                        cell.set_symbol("\u{0000}");
-                    }
-                }
-            }
-        }
+    /// Whether `sync` needs the drawn cells: Sixel images are pixels in the cells themselves.
+    pub fn needs_cells(&self) -> bool {
+        self.protocol == ImageProtocol::Sixel
     }
 
     /// Synchronize outer terminal graphics (Kitty or Sixel) with the current rendered frame.
-    /// Must be called inside `BSU`/`ESU` after `terminal.draw(...)`.
-    pub fn sync<W: Write>(
+    /// Must be called inside `BSU`/`ESU` after `terminal.draw(...)`; `cells` is what that drew, if
+    /// `needs_cells`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync<W: Write + Backend>(
         &mut self,
         out: &mut W,
+        cells: Option<&Buffer>,
         snap: &HostSnapshot,
         layout: &ComputedLayout,
         cell_px: Option<(u16, u16)>,
@@ -261,6 +249,7 @@ impl KittyGraphicsRenderer {
             self.uploaded.clear();
             self.lru.clear();
             self.last_placements.clear();
+            self.last_cells.clear();
         }
 
         let mut desired: Vec<(OuterPlacement, Arc<KittyImageData>)> = Vec::new();
@@ -340,10 +329,21 @@ impl KittyGraphicsRenderer {
                 Ok(())
             }
             ImageProtocol::Sixel => {
-                // Sort by z-order and emit cached Sixel placements (ratatui already repainted any
-                // invalidated cells from the previous frame via `invalidate_sixel_cells`).
+                let Some(cells) = cells else {
+                    return Ok(());
+                };
+                desired.sort_by_key(|(pl, _)| pl.z);
+                let desired_meta: Vec<_> = desired.iter().map(|(p, _)| p.clone()).collect();
+                let under = cells_under(&desired_meta, cells);
+                if desired_meta == self.last_placements && under == self.last_cells {
+                    // Nothing was drawn over the images, so they are still intact.
+                    return Ok(());
+                }
+                // Drawing over a cell is what removes an image from it. ratatui only draws cells
+                // that changed, which leaves the old image in blank ones.
+                let stale = cells_under(&self.last_placements, cells);
+                out.draw(stale.iter().map(|(x, y, cell)| (*x, *y, cell)))?;
                 if !desired.is_empty() {
-                    desired.sort_by_key(|(pl, _)| pl.z);
                     let (cw, ch) = cell_px
                         .filter(|&(w, h)| w > 0 && h > 0)
                         .map(|(w, h)| (u32::from(w), u32::from(h)))
@@ -369,7 +369,8 @@ impl KittyGraphicsRenderer {
                     }
                     out.write_all(b"\x1b8")?;
                 }
-                self.last_placements = desired.into_iter().map(|(p, _)| p).collect();
+                self.last_placements = desired_meta;
+                self.last_cells = under;
                 Ok(())
             }
         }
@@ -454,6 +455,31 @@ impl KittyGraphicsRenderer {
         self.lru.push_back(key.clone());
         Ok(id)
     }
+}
+
+/// The drawn cells `placements` cover, each once and in reading order. The second half of a wide
+/// character can't be drawn on its own, so the first half stands for it.
+fn cells_under(placements: &[OuterPlacement], drawn: &Buffer) -> Vec<(u16, u16, Cell)> {
+    let area = *drawn.area();
+    let mut covered = BTreeSet::new();
+    for pl in placements {
+        let rect = Rect::new(
+            pl.outer_col.saturating_sub(1),
+            pl.outer_row.saturating_sub(1),
+            pl.cols.min(u32::from(u16::MAX)) as u16,
+            pl.rows.min(u32::from(u16::MAX)) as u16,
+        );
+        covered.extend(rect.intersection(area).positions().map(|p| (p.y, p.x)));
+    }
+    let head = |x: u16, y: u16| {
+        let tail = x > area.x && display_width(drawn[(x - 1, y)].symbol()) > 1;
+        if tail { x - 1 } else { x }
+    };
+    let heads: BTreeSet<_> = covered.into_iter().map(|(y, x)| (y, head(x, y))).collect();
+    heads
+        .into_iter()
+        .map(|(y, x)| (x, y, drawn[(x, y)].clone()))
+        .collect()
 }
 
 fn collect_pane_placements(
@@ -798,6 +824,194 @@ mod tests {
         );
         assert!(sixel.contains("!7~"), "7 full-height columns RLE: {sixel}");
         assert!(sixel.ends_with("\x1b\\"), "{sixel}");
+    }
+
+    #[derive(Clone, Default)]
+    struct Output(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+    impl Write for Output {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A screen that knows which cells show image pixels: Sixel output adds them, drawing a
+    /// character removes them.
+    #[derive(Default)]
+    struct SixelScreen {
+        at: (u16, u16),
+        saved: (u16, u16),
+        image_cells: BTreeSet<(u16, u16)>,
+        images_drawn: usize,
+    }
+
+    impl SixelScreen {
+        const CELL: (u32, u32) = (10, 20);
+
+        fn feed(&mut self, out: &str) {
+            let mut rest = out;
+            while let Some(c) = rest.chars().next() {
+                if let Some(dcs) = rest.strip_prefix("\x1bP") {
+                    let (body, after) = dcs.split_once("\x1b\\").unwrap();
+                    let raster = body.split_once("\"1;1;").unwrap().1;
+                    let mut size = raster.split(|c: char| !c.is_ascii_digit());
+                    let mut cells = |cell: u32| {
+                        let px: u32 = size.next().unwrap().parse().unwrap();
+                        px.div_ceil(cell) as u16
+                    };
+                    let (w, h) = (cells(Self::CELL.0), cells(Self::CELL.1));
+                    for y in 0..h {
+                        self.image_cells
+                            .extend((0..w).map(|x| (self.at.0 + x, self.at.1 + y)));
+                    }
+                    self.images_drawn += 1;
+                    rest = after;
+                } else if let Some(csi) = rest.strip_prefix("\x1b[") {
+                    let end = csi.find(|c: char| c.is_ascii_alphabetic()).unwrap();
+                    if &csi[end..=end] == "H" {
+                        let (y, x) = csi[..end].split_once(';').unwrap();
+                        self.at = (x.parse::<u16>().unwrap() - 1, y.parse::<u16>().unwrap() - 1);
+                    }
+                    rest = &csi[end + 1..];
+                } else if let Some(after) = rest.strip_prefix("\x1b7") {
+                    self.saved = self.at;
+                    rest = after;
+                } else if let Some(after) = rest.strip_prefix("\x1b8") {
+                    self.at = self.saved;
+                    rest = after;
+                } else {
+                    for _ in 0..display_width(&c.to_string()) {
+                        self.image_cells.remove(&self.at);
+                        self.at.0 += 1;
+                    }
+                    rest = &rest[c.len_utf8()..];
+                }
+            }
+        }
+    }
+
+    /// Scrolling moves an image over blank cells and text. Nothing of it may stay behind.
+    #[test]
+    fn sixel_images_leave_nothing_behind_when_they_move() {
+        use ratatui::{Terminal, TerminalOptions, Viewport, backend::CrosstermBackend};
+        let area = Rect::new(0, 0, 30, 12);
+        let content = Rect::new(5, 1, 25, 10);
+        let image = Arc::new(KittyImageData {
+            width: 60,
+            height: 80,
+            format: 24,
+            pixels: vec![200; 60 * 80 * 3],
+        });
+        let snap_at = |row: Option<i32>| {
+            let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
+            let placements = row
+                .map(|row| FramePlacement {
+                    source_id: 1,
+                    image_id: 7,
+                    placement_id: 1,
+                    image_generation: 1,
+                    col: 2,
+                    row,
+                    cols: 6,
+                    rows: 4,
+                    src_x: 0,
+                    src_y: 0,
+                    src_w: 60,
+                    src_h: 80,
+                    z: 0,
+                    image: Arc::clone(&image),
+                })
+                .into_iter()
+                .collect();
+            let frame = crate::rex::terminal::Frame {
+                placements,
+                ..Default::default()
+            };
+            snap.frames.insert("b1".into(), Arc::new(frame));
+            snap
+        };
+        let layout = ComputedLayout {
+            panes_rendered: true,
+            panes: vec![crate::ui::layout::PaneSlot {
+                block_id: "b1".into(),
+                outer_rect: content,
+                header_rect: None,
+                title_rect: None,
+                content_rect: content,
+                buttons: Vec::new(),
+                hidden_buttons: Vec::new(),
+                scrollbar_rect: None,
+            }],
+            ..Default::default()
+        };
+
+        let output = Output::default();
+        let mut term = Terminal::with_options(
+            CrosstermBackend::new(output.clone()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(area),
+            },
+        )
+        .unwrap();
+        let mut gfx = KittyGraphicsRenderer::new(ImageProtocol::Sixel);
+        let mut screen = SixelScreen::default();
+        // `text` stands on row 6 of the pane, with a wide character, in the image's way.
+        let mut show = |row: Option<i32>, text: &str, overlay: bool| {
+            let cells = term
+                .draw(|f| {
+                    f.buffer_mut().set_string(
+                        content.x + 1,
+                        content.y + 6,
+                        text,
+                        ratatui::style::Style::default(),
+                    )
+                })
+                .unwrap()
+                .buffer
+                .clone();
+            gfx.sync(
+                term.backend_mut(),
+                Some(&cells),
+                &snap_at(row),
+                &layout,
+                Some((10, 20)),
+                overlay,
+                false,
+            )
+            .unwrap();
+            let out = output.0.take();
+            screen.feed(&String::from_utf8(out).unwrap());
+            let visible = row
+                .filter(|_| !overlay)
+                .map_or(0..0, |r| r.max(0)..(r + 4).min(10));
+            let want: BTreeSet<_> = visible
+                .flat_map(|y| (2..8).map(move |x| (content.x + x, content.y + y as u16)))
+                .collect();
+            assert_eq!(
+                screen.image_cells, want,
+                "image at {row:?}, overlay {overlay}"
+            );
+            screen.images_drawn
+        };
+        // Up through the pane and out at the top, then in from the bottom.
+        for row in (-4..=8).rev().chain(-4..=8) {
+            show(Some(row), "日 text", false);
+        }
+        let before = show(Some(3), "日 text", false);
+        assert_eq!(
+            show(Some(3), "日 text", false),
+            before,
+            "unchanged: not sent"
+        );
+        assert_eq!(show(Some(3), "日 test", false), before + 1, "text under it");
+        show(Some(3), "日 test", true);
+        show(Some(3), "日 test", false);
+        show(None, "日 test", false);
     }
 
     #[test]
