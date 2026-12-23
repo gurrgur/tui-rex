@@ -40,6 +40,16 @@ impl IconSet {
         }
     }
 
+    /// Arrow of a sidebar heading that collapses.
+    pub fn disclosure(self, collapsed: bool) -> &'static str {
+        match (self, collapsed) {
+            (Self::Ascii, true) => ">",
+            (Self::Ascii, false) => "v",
+            (_, true) => "▶",
+            (_, false) => "▼",
+        }
+    }
+
     /// Glyph for buttons that open the command palette.
     pub fn palette(self) -> &'static str {
         match self {

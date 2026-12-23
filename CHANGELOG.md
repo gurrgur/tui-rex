@@ -4,7 +4,7 @@
 
 ### Added
 
-- Collapsible agents list in the sidebar, across all hosts, blocked agents first. Click an agent to go to its pane, or the heading to collapse the list (`view.toggle_agents`).
+- Collapsible agents list at the bottom of the sidebar, across all hosts, blocked agents first. Click an agent to go to its pane, or the heading to collapse the list (`view.toggle_agents`).
 - "Go to Pane" shows each pane's folder and what it is doing, and previews the selected pane.
 - Themes: `[theme] name = "terminal"`, `"dark"` or `"light"`, with overrides for every color.
 - The terminal title shows the session and what needs attention. Turn it off with `terminal_title = false`.

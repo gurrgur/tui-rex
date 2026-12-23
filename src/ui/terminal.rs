@@ -178,7 +178,7 @@ pub fn draw_workspace(
         }
     }
 
-    draw_sidebar(f, snap, cfg.chrome.agents_collapsed, &mut layout);
+    draw_sidebar(f, snap, cfg.chrome.agents_collapsed, cfg.icons, &mut layout);
     draw_tab_bar(f, snap, &mut layout, cfg.tab_numbers, cfg.icons);
 
     let focused_block_id = snap.target.as_ref().map(|t| t.block_id.as_str());

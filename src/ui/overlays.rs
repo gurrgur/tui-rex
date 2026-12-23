@@ -369,7 +369,7 @@ fn draw_palette_overlay(
                 buf.set_string(
                     inner.x,
                     y,
-                    format!("▾ {}", sanitize_label(label, list_iw.saturating_sub(2))),
+                    format!("▼ {}", sanitize_label(label, list_iw.saturating_sub(2))),
                     Style::default()
                         .fg(theme().accent)
                         .add_modifier(Modifier::BOLD),

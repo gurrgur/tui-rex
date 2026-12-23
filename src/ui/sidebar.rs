@@ -6,6 +6,7 @@ use crate::{
     },
     ui::{
         agents::{agents, describe},
+        icons::IconSet,
         layout::{ComputedLayout, SidebarAgentSlot, SidebarHostSlot, SidebarRowSlot},
         tabs::display_width,
         terminal::{ellipsize, sanitize_label},
@@ -44,6 +45,7 @@ pub fn draw_sidebar(
     f: &mut RatatuiFrame<'_>,
     snap: &HostSnapshot,
     agents_collapsed: bool,
+    icons: IconSet,
     layout: &mut ComputedLayout,
 ) {
     let Some(area) = layout.sidebar_rect else {
@@ -111,7 +113,7 @@ pub fn draw_sidebar(
                 host_id: group.host_id.clone(),
                 rect: host_rect,
             });
-            let arrow = if group.collapsed { ">" } else { "v" };
+            let arrow = icons.disclosure(group.collapsed);
             let status_tag = match &group.status {
                 ConnectionStatus::Connected => String::new(),
                 ConnectionStatus::Stale => " [stale]".into(),
@@ -170,10 +172,11 @@ pub fn draw_sidebar(
         draw_more_row(buf, area, sessions_end, hidden + 1, layout);
     }
     if agents_h > 0 {
-        // One blank row separates the lists.
-        let y = area.y + sessions_h + 1;
-        let agents_area = Rect::new(area.x, y, area.width, agents_h - 1);
-        draw_agents(buf, agents_area, &agents, agents_collapsed, layout);
+        // At the bottom, so it stays put as sessions come and go. At least one blank row
+        // separates the lists.
+        let h = agents_h - 1;
+        let agents_area = Rect::new(area.x, area.bottom() - h, area.width, h);
+        draw_agents(buf, agents_area, &agents, agents_collapsed, icons, layout);
     }
 
     if let Some(border_x) = layout.sidebar_border_x {
@@ -215,12 +218,13 @@ fn draw_agents(
     area: Rect,
     agents: &[&GotoEntry],
     collapsed: bool,
+    icons: IconSet,
     layout: &mut ComputedLayout,
 ) {
     let width = usize::from(area.width);
     let heading = Rect::new(area.x, area.y, area.width, 1);
     layout.agents_header = Some(heading);
-    let arrow = if collapsed { ">" } else { "v" };
+    let arrow = icons.disclosure(collapsed);
     let bold = theme().base().add_modifier(Modifier::BOLD);
     buf.set_string(
         area.x,
@@ -394,7 +398,7 @@ mod tests {
                 sidebar_rect: Some(Rect::new(0, 0, 30, 4)),
                 ..Default::default()
             };
-            draw_sidebar(f, &snap, false, &mut layout);
+            draw_sidebar(f, &snap, false, IconSet::Unicode, &mut layout);
         })
         .unwrap();
         let buf = term.backend().buffer();
@@ -435,7 +439,7 @@ mod tests {
             sidebar_rect: Some(Rect::new(0, 0, 40, h)),
             ..Default::default()
         };
-        term.draw(|f| draw_sidebar(f, snap, collapsed, &mut layout))
+        term.draw(|f| draw_sidebar(f, snap, collapsed, IconSet::Unicode, &mut layout))
             .unwrap();
         let buf = term.backend().buffer();
         let rows = (0..h)
@@ -471,16 +475,16 @@ mod tests {
             agent("two", ProgramState::Blocked, None),
         ];
         let (rows, layout) = render(&snap, false, 10);
-        assert_eq!(rows[2], "");
-        assert!(rows[3].starts_with(" v Agents") && rows[3].ends_with("1 blocked"));
-        assert_eq!(rows[4], " ! two · work · blocked");
-        assert_eq!(rows[5], " ● one · work · running tests");
-        assert_eq!(rows[6], "");
+        assert_eq!(rows[1], " · work");
+        assert!(rows[2..7].iter().all(String::is_empty), "{rows:?}");
+        assert!(rows[7].starts_with(" ▼ Agents") && rows[7].ends_with("1 blocked"));
+        assert_eq!(rows[8], " ! two · work · blocked");
+        assert_eq!(rows[9], " ● one · work · running tests");
         let ids: Vec<_> = layout.sidebar_agents.iter().map(|a| &a.block_id).collect();
         assert_eq!(ids, ["two", "one"]);
 
         let (rows, layout) = render(&snap, true, 10);
-        assert!(rows[3].starts_with(" > Agents") && rows[3].ends_with("1 blocked"));
+        assert!(rows[9].starts_with(" ▶ Agents") && rows[9].ends_with("1 blocked"));
         assert!(layout.sidebar_agents.is_empty());
         assert!(layout.agents_header.is_some());
 
