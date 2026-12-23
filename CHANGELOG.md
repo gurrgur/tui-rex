@@ -1,10 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+Agents at a glance, a settings dialog, and themes that match your terminal.
 
 ### Added
 
-- Settings dialog (`Ctrl+,`, the `Settings` button, or `s` when no server can be reached). Changes apply at once and are saved to `config.toml`, keeping comments and formatting.
+- Settings dialog (`Ctrl+,`, the `≡ Settings` button, or `s` when no server can be reached). Changes apply at once and are saved to `config.toml`, keeping comments and formatting.
 - Switch to another Rex server without restarting, from the settings dialog.
 - Collapsible agents list at the bottom of the sidebar, across all hosts, blocked agents first. Click an agent to go to its pane, or the heading to collapse the list (`view.toggle_agents`).
 - "Go to Pane" shows each pane's folder and what it is doing, and previews the selected pane.
@@ -15,6 +17,7 @@
 
 ### Changed
 
+- Tabs, sessions, agents and panes light up softly under the pointer.
 - Pane buttons appear only on the focused pane and the one under the pointer. Other headers use the space for the agent's message.
 - The tab close button is three cells wide, like the pane buttons.
 - `icons` defaults to `"unicode"`, which needs no Nerd Font. Set `icons = "nerd"` for the previous look.
