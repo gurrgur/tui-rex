@@ -246,6 +246,9 @@ impl HostSnapshot {
 
 #[derive(Clone, Debug)]
 pub enum HostCommand {
+    /// Look at `HostSettings` again. Unlike `Retry`, leaves a host alone that is waiting to
+    /// reconnect.
+    SettingsChanged,
     /// Keep `HostSnapshot::preview` showing `(session, block)`; `None` stops.
     Preview(Option<(String, String)>),
     /// Forward a logical key payload through pipelined `client.key` to the focused block.
@@ -1333,6 +1336,7 @@ async fn run_connected_session(
                     HostCommand::FocusHistoryReverse
                         | HostCommand::PaneViewports { .. }
                         | HostCommand::Preview(_)
+                        | HostCommand::SettingsChanged
                         | HostCommand::ViewportResized { .. }
                         | HostCommand::MouseEvent { .. }
                         | HostCommand::HydrateAllForGoto
@@ -2635,6 +2639,8 @@ async fn run_connected_session(
                         );
                         border_resize_at.get_or_insert_with(|| Instant::now() + FRAME_BUDGET);
                     }
+                    // Every turn of the loop reads them, and publishes a snapshot below.
+                    HostCommand::SettingsChanged => {}
                     HostCommand::Retry => {
                         // Only restart streams that failed; keep healthy panes uninterrupted.
                         let errored_ids: Vec<String> = stream_errors.keys().cloned().collect();
@@ -3161,6 +3167,11 @@ async fn tell_pane_colors(
     wanted: Option<&PaneColors>,
     told: &mut HashMap<String, PaneColors>,
 ) {
+    let open = state.terminal_blocks().count();
+    if told.len() > open {
+        let ids: HashSet<&str> = state.terminal_blocks().map(|(_, b)| b).collect();
+        told.retain(|id, _| ids.contains(id.as_str()));
+    }
     for (session_id, block_id) in state.terminal_blocks() {
         if told.get(block_id) == wanted {
             continue;

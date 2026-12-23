@@ -311,6 +311,50 @@ pub fn dialog_block<'a>(title: impl Into<ratatui::widgets::block::Title<'a>>) ->
         .border_style(Style::new().fg(theme().border))
 }
 
+/// `None` for `Reset`. The 16 ANSI colours are xterm's, as the terminal's own aren't known.
+fn to_rgb(color: Color) -> Option<(u8, u8, u8)> {
+    const ANSI: [u32; 16] = [
+        0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5, 0x7f7f7f,
+        0xff0000, 0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff, 0x00ffff, 0xffffff,
+    ];
+    let index = match color {
+        Color::Reset => return None,
+        Color::Rgb(r, g, b) => return Some((r, g, b)),
+        Color::Indexed(i) => i,
+        Color::Black => 0,
+        Color::Red => 1,
+        Color::Green => 2,
+        Color::Yellow => 3,
+        Color::Blue => 4,
+        Color::Magenta => 5,
+        Color::Cyan => 6,
+        Color::Gray => 7,
+        Color::DarkGray => 8,
+        Color::LightRed => 9,
+        Color::LightGreen => 10,
+        Color::LightYellow => 11,
+        Color::LightBlue => 12,
+        Color::LightMagenta => 13,
+        Color::LightCyan => 14,
+        Color::White => 15,
+    };
+    let cube = |v: u8| if v == 0 { 0 } else { 55 + 40 * v };
+    Some(match index {
+        0..16 => {
+            let [_, r, g, b] = ANSI[usize::from(index)].to_be_bytes();
+            (r, g, b)
+        }
+        16..232 => {
+            let i = index - 16;
+            (cube(i / 36), cube(i / 6 % 6), cube(i % 6))
+        }
+        232.. => {
+            let v = 8 + 10 * (index - 232);
+            (v, v, v)
+        }
+    })
+}
+
 /// Colours programs in panes are told they run on, so they can match a light or dark theme.
 /// `None` when the terminal's colours aren't known.
 pub fn pane_colors(
@@ -319,10 +363,7 @@ pub fn pane_colors(
     foreground: Option<(u8, u8, u8)>,
 ) -> Option<PaneColors> {
     let theme = Theme::from_config(cfg, true, background).ok()?;
-    let or_terminal = |color, terminal| match color {
-        Color::Rgb(r, g, b) => Some((r, g, b)),
-        _ => terminal,
-    };
+    let or_terminal = |color, terminal| to_rgb(color).or(terminal);
     let bg = or_terminal(theme.pane_bg, background)?;
     let scheme = Theme::matching(Some(bg));
     let fallback = if scheme == "light" {
@@ -406,6 +447,17 @@ mod tests {
             look("dark", None, None),
             (DARK.pane_bg, told("#1d1d20", "#e6e6e8", "dark"))
         );
+        // Overrides count, however they are written.
+        for (value, want) in [
+            ("#102030", "#102030"),
+            ("black", "#000000"),
+            ("231", "#ffffff"),
+            ("234", "#1c1c1c"),
+        ] {
+            let told = pane_colors(&cfg("dark", &[("pane_bg", value)]), navy, grey).unwrap();
+            assert_eq!(told.background, want);
+            assert_eq!(told.scheme == "light", want == "#ffffff");
+        }
         assert_eq!(
             look("auto", Some((255, 255, 255)), None).1,
             told("#ffffff", "#000000", "light")

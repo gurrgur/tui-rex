@@ -90,10 +90,10 @@ impl HostManager {
         }
     }
 
-    /// Reconnect what is waiting to, and refresh the rest.
-    pub fn retry_all(&self) {
+    /// Send `cmd` to every host.
+    pub fn send_all(&self, cmd: &HostCommand) {
         for host in self.hosts.values() {
-            host.handle.send(HostCommand::Retry);
+            host.handle.send(cmd.clone());
         }
     }
 

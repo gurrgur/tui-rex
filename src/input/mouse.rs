@@ -159,7 +159,14 @@ impl MouseController {
         })
     }
 
+    /// The overlay that hid the hover is gone: show what the pointer is on now.
+    pub fn overlay_closed(&mut self) {
+        self.pointer_dirty = true;
+    }
+
     fn set_pointer(&mut self, pointer: PointerUi) {
+        // So that coming back to the same thing counts as a change.
+        self.last_hover = None;
         if self.pointer != pointer {
             self.pointer = pointer;
             self.pointer_dirty = true;
@@ -275,9 +282,8 @@ impl MouseController {
         }
         if router.mode().is_overlay() {
             if matches!(event.kind, MouseEventKind::Moved) {
-                // For when the overlay closes.
+                // For when the overlay closes; nothing shows it until then.
                 self.pointer.position = Some((col, row));
-                self.pointer_dirty = true;
             }
             let track = if router.mode().has_scroll_list() {
                 let dragging_sb = matches!(self.drag, Some(ActiveDrag::ListScrollbar { .. }));
@@ -1919,6 +1925,15 @@ mod tests {
         mouse.take_pointer();
         moved(&mut mouse, 6, 6);
         assert!(mouse.take_pointer().is_none(), "same pane: no redraw");
+
+        // After a drag, coming back to where it started counts as entering it.
+        moved(&mut mouse, r.x, r.y);
+        mouse.cancel_drag();
+        assert_eq!(mouse.take_pointer().unwrap().position, None);
+        moved(&mut mouse, r.x, r.y);
+        assert_eq!(mouse.take_pointer().unwrap().position, Some((r.x, r.y)));
+        moved(&mut mouse, 6, 6);
+        mouse.take_pointer();
 
         // Another pane may be under the resting pointer now.
         snap.view_revision += 1;

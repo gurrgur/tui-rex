@@ -258,6 +258,7 @@ async fn run_input_loop(
     router.set_settings(live.context(guard));
     let mut mouse = MouseController::default();
     let mut preview: Option<(String, String, String)> = None;
+    let mut overlay_open = false;
 
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -328,6 +329,11 @@ async fn run_input_loop(
             current_snap = manager.latest();
             apply_snapshot(&current_snap, &mut router, &mut mouse, manager, &mailbox);
             preview = None;
+        }
+
+        if std::mem::replace(&mut overlay_open, router.mode().is_overlay()) && !overlay_open {
+            mouse.overlay_closed();
+            flush_pointer(&mut mouse, &mailbox);
         }
 
         let wanted = router.wanted_preview(&current_snap);

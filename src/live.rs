@@ -10,7 +10,7 @@ use tui_rex::{
         settings::{Message, SettingsContext, SettingsRequest},
     },
     rex::{
-        host::HostSettings,
+        host::{HostCommand, HostSettings},
         manager::HostManager,
         transport::{connect_control, ensure_local_server, resolve_endpoint},
     },
@@ -113,17 +113,12 @@ impl LiveSettings {
                     Ok(cfg) => {
                         self.cfg = cfg;
                         self.apply(guard, mailbox, chrome);
-                        if matches!(
-                            setting,
-                            Setting::Theme
-                                | Setting::ProgramColors
-                                | Setting::Autostart
-                                | Setting::DoneBadges
-                        ) {
-                            // Hosts otherwise notice at their next event, or never while they
-                            // wait for the user.
-                            manager.retry_all();
-                        }
+                        // Hosts otherwise notice at their next event.
+                        manager.send_all(&match setting {
+                            // This one may be what a missing server is waiting for.
+                            Setting::Autostart => HostCommand::Retry,
+                            _ => HostCommand::SettingsChanged,
+                        });
                         self.save(setting, value)
                     }
                     Err(err) => Some(format!("{err:#}")),
@@ -214,7 +209,7 @@ impl LiveSettings {
         changed
     }
 
-    /// Hand the hosts their settings. They notice at their next event; see `retry_all`.
+    /// Hand the hosts their settings. They notice at their next event; see `SettingsChanged`.
     pub fn update_hosts(&self, guard: &TerminalGuard) {
         self.host.update(&self.cfg);
         let caps = guard.caps();
