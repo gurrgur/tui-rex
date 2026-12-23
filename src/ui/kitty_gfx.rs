@@ -16,8 +16,9 @@ use std::{
 
 const MAX_CACHED_IMAGES: usize = 64;
 const MAX_SIXEL_CACHE_BYTES: usize = 16 * 1024 * 1024;
-/// Every terminal answers DA1, so only slow links wait this long.
-const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Only slow links wait this long: the caller has just seen the terminal answer DA1. Giving up
+/// early would leave the replies to be read as typed keys. As long as crossterm's own probe.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PROBE_BYTES: usize = 4096;
 const CHUNK_BYTES: usize = 4096;
 const MAX_SIXEL_DIM: u32 = 1920;

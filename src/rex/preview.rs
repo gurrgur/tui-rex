@@ -22,6 +22,8 @@ const MAX_LINES: usize = 100;
 /// Skips panes the selection only passes over.
 const DELAY: Duration = Duration::from_millis(80);
 const REFRESH: Duration = Duration::from_secs(1);
+/// After a failed load.
+const RETRY: Duration = Duration::from_secs(5);
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The end of a pane's screen as plain text.
@@ -148,7 +150,9 @@ impl PreviewLoader {
             return None;
         }
         // Older servers render the whole scrollback for each request: load once.
-        if api_revision >= MIN_FORMAT_AREA_API {
+        if text.is_none() {
+            self.due = Some(Instant::now() + RETRY);
+        } else if api_revision >= MIN_FORMAT_AREA_API {
             self.due = Some(Instant::now() + REFRESH);
         }
         // A pane that can't be read is empty rather than loading forever, but a failed refresh

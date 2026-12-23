@@ -792,7 +792,11 @@ fn draw_notice(f: &mut RatatuiFrame<'_>, area: Rect, title: &str, body: &str) {
         return;
     }
     let widget = Paragraph::new(body)
-        .block(Block::default().borders(Borders::ALL).title(title))
+        .block(
+            Block::bordered()
+                .title(title)
+                .border_style(Style::default().fg(theme().border)),
+        )
         .wrap(Wrap { trim: false });
     f.render_widget(widget, area);
 }

@@ -29,7 +29,7 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 use std::{
     cell::Cell,
     collections::HashMap,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -152,14 +152,15 @@ impl TerminalGuard {
             enable_raw_mode()?;
             // Before the graphics probe, which tmux takes for a title.
             save_title();
-            let kb = supports_keyboard_enhancement().unwrap_or(false);
-            let caps = if probe {
+            let keyboard = supports_keyboard_enhancement();
+            // Don't ask a terminal that just failed to answer, nor read replies from a pipe.
+            let caps = if probe && keyboard.is_ok() && io::stdin().is_terminal() {
                 probe_terminal()
             } else {
                 TerminalCaps::default()
             };
             let _ = disable_raw_mode();
-            (kb, caps)
+            (keyboard.unwrap_or(false), caps)
         };
 
         let kitty_enhanced = enter_outer_modes(kitty_supported, mouse_capture)?;
