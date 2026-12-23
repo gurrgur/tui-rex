@@ -8,6 +8,7 @@ use crate::{
         terminal::{CellWidthKind, CursorInfo, CursorShape, Frame},
     },
     ui::{
+        agents::Counts,
         icons::IconSet,
         layout::{
             ChromeLayoutConfig, ComputedLayout, DividerSlot, DropPreview, FloatingLayerSlot,
@@ -168,7 +169,7 @@ pub fn draw_workspace(
         }
     }
 
-    draw_sidebar(f, snap, &mut layout);
+    draw_sidebar(f, snap, cfg.chrome.agents_collapsed, &mut layout);
     draw_tab_bar(f, snap, &mut layout, cfg.tab_numbers, cfg.icons);
 
     let focused_block_id = snap.target.as_ref().map(|t| t.block_id.as_str());
@@ -320,7 +321,7 @@ pub fn draw_workspace(
     if layout.status_bar_rect.height > 0 {
         draw_status_bar(f, &mut layout, snap, mode, cfg);
     }
-    draw_pointer(f, &cfg.pointer, &layout.palette_btns);
+    draw_pointer(f, &cfg.pointer, &layout);
 
     // Overlays draw last and own the outer cursor (e.g., Prompt input bar).
     let overlay_cursor = draw_overlay(
@@ -550,18 +551,24 @@ pub(crate) fn draw_scrollbar_track(
 }
 
 /// Hover highlight and drag preview, drawn over the workspace (below overlays).
-fn draw_pointer(f: &mut RatatuiFrame<'_>, pointer: &PointerUi, palette_btns: &[Rect]) {
+fn draw_pointer(f: &mut RatatuiFrame<'_>, pointer: &PointerUi, layout: &ComputedLayout) {
     let buf = f.buffer_mut();
     let area = *buf.area();
     let clip = |r: Rect| r.intersection(area);
     if let Some((r, _)) = &pointer.hover {
-        // Commands lights up in the active blue, other buttons invert.
-        let blue = palette_btns.contains(r);
+        // Commands lights up in the active blue, sidebar rows get a quiet background, other
+        // buttons invert.
+        let blue = layout.palette_btns.contains(r);
+        let row = layout.agents_header == Some(*r)
+            || layout.sidebar_more.contains(r)
+            || layout.sidebar_agents.iter().any(|a| a.rect == *r);
         for p in clip(*r).positions() {
             if let Some(cell) = buf.cell_mut(p) {
                 let st = cell.style();
                 cell.set_style(if blue {
                     theme().active()
+                } else if row {
+                    st.fg(theme().button_text).bg(theme().button_bg)
                 } else {
                     st.add_modifier(Modifier::REVERSED)
                 });
@@ -971,6 +978,48 @@ pub fn gate_cursor(
     })
 }
 
+/// Folder, scroll position and agent message of the focused pane, for the status bar.
+fn focused_pane_context(snap: &HostSnapshot, width: usize) -> Option<String> {
+    let block_id = snap.target.as_ref().map(|t| t.block_id.as_str())?;
+    let mut parts = Vec::new();
+    // First, because it explains why typing seems to do nothing.
+    if let Some(frame) = snap.frames.get(block_id)
+        && frame.scrollback_offset > 0
+    {
+        parts.push(format!("↑ {} lines", frame.scrollback_offset));
+    }
+    if let Some(info) = snap.panes.get(block_id) {
+        if let Some(cwd) = info.cwd.as_deref().filter(|c| !c.is_empty()) {
+            parts.push(display_path(cwd, 40));
+        }
+        parts.extend(
+            info.status_msg
+                .as_deref()
+                .map(|m| m.trim().to_owned())
+                .filter(|m| !m.is_empty()),
+        );
+    }
+    let text = sanitize_label(&parts.join(" · "), width.saturating_sub(2));
+    (!text.is_empty()).then_some(text)
+}
+
+/// `path` with `$HOME` as `~`, or only its last two folders when longer than `max` cells.
+pub(crate) fn display_path(path: &str, max: usize) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let home = home.trim_end_matches('/');
+    let full = match path.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+            format!("~{rest}")
+        }
+        _ => path.to_owned(),
+    };
+    if crate::ui::tabs::display_width(&full) <= max {
+        full
+    } else {
+        format!("…/{}", short_cwd(path))
+    }
+}
+
 fn draw_status_bar(
     f: &mut RatatuiFrame<'_>,
     layout: &mut ComputedLayout,
@@ -1006,6 +1055,35 @@ fn draw_status_bar(
         f.buffer_mut().set_string(right, area.y, &text, style);
         right -= 1;
     }
+    // What the agents elsewhere are up to; the part that needs you is a button.
+    let counts = Counts::of(&snap.goto_entries);
+    if let Some(text) = counts.attention() {
+        let text = format!(" {text} ");
+        let w = text.chars().count() as u16;
+        if right.saturating_sub(area.x) >= w + 24 {
+            right -= w;
+            let style = if counts.blocked > 0 {
+                theme().warning_badge()
+            } else if counts.failed > 0 {
+                theme().error_badge()
+            } else {
+                theme().button()
+            };
+            f.buffer_mut().set_string(right, area.y, &text, style);
+            layout.attention_btn = Some(Rect::new(right, area.y, w, 1));
+            right -= 1;
+        }
+    }
+    if counts.working > 0 {
+        let text = format!("● {} working ", counts.working);
+        let w = text.chars().count() as u16;
+        if right.saturating_sub(area.x) >= w + 24 {
+            right -= w;
+            let style = Style::default().fg(theme().bar_text).bg(theme().bar_bg);
+            f.buffer_mut().set_string(right, area.y, &text, style);
+            f.buffer_mut()[(right, area.y)].set_fg(theme().success);
+        }
+    }
     let area = Rect::new(area.x, area.y, right - area.x, 1);
     let mut spans = Vec::new();
 
@@ -1024,7 +1102,7 @@ fn draw_status_bar(
         ));
     } else if let Some((_, hint)) = &cfg.pointer.hover {
         spans.push(Span::styled(
-            format!(" {} ", sanitize_label(hint, 60)),
+            format!(" {} ", sanitize_label(hint, 120)),
             Style::default().fg(theme().badge_text).bg(theme().accent),
         ));
     } else if let Some(notice) = snap.notice.as_deref() {
@@ -1036,15 +1114,10 @@ fn draw_status_bar(
                 .add_modifier(Modifier::BOLD),
         ));
     } else if *mode == UiMode::Terminal
-        && let Some(message) = snap
-            .target
-            .as_ref()
-            .and_then(|t| snap.panes.get(&t.block_id))
-            .and_then(|p| p.status_msg.as_deref())
-            .filter(|m| !m.trim().is_empty())
+        && let Some(context) = focused_pane_context(snap, usize::from(area.width))
     {
         spans.push(Span::styled(
-            format!(" {} ", sanitize_label(message, 60)),
+            format!(" {context} "),
             Style::default().fg(theme().bar_text),
         ));
     } else if !snap.shadowed_bindings.is_empty() && *mode == UiMode::Terminal {
@@ -1107,32 +1180,36 @@ fn draw_status_bar(
         spans.push(Span::styled(hint, Style::default().fg(theme().bar_text)));
     }
 
-    // Only show location when the session list isn't visible. Cap it when feedback needs room.
-    if layout.sidebar_rect.is_none()
-        && let Some(session) = snap.active_session_label.as_deref()
-    {
-        let remote = snap.host_id != "local" || !snap.endpoint.starts_with("unix://");
-        let host = sanitize_label(&snap.host_label, 14);
-        let location = if remote && !host.is_empty() {
-            format!("{host} / {session}")
-        } else {
-            session.to_owned()
-        };
-        let budget = if spans.is_empty() {
-            area.width
-        } else {
-            area.width / 3
-        };
-        let location = sanitize_label(&location, usize::from(budget.saturating_sub(2).min(32)));
-        if !location.is_empty() {
-            spans.insert(
-                0,
-                Span::styled(
-                    format!(" {location} "),
-                    Style::default().fg(theme().bar_text),
-                ),
-            );
-        }
+    // Where the focused pane is, as far as the sidebar doesn't already show it.
+    let host = sanitize_label(&snap.host_label, 14);
+    let remote = snap.host_id != "local" || !snap.endpoint.starts_with("unix://");
+    let session = snap
+        .active_session_label
+        .as_deref()
+        .filter(|_| layout.sidebar_rect.is_none());
+    let location = match session {
+        Some(session) if remote && !host.is_empty() => format!("{host} / {session}"),
+        Some(session) => session.to_owned(),
+        None if remote => host,
+        None => String::new(),
+    };
+    // Cap it when feedback needs room.
+    let budget = if spans.is_empty() {
+        area.width
+    } else {
+        area.width / 3
+    };
+    let location = sanitize_label(&location, usize::from(budget.saturating_sub(2).min(32)));
+    if !location.is_empty() {
+        spans.insert(
+            0,
+            Span::styled(
+                format!(" {location} "),
+                Style::default()
+                    .fg(theme().bar_text)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        );
     }
 
     let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(theme().bar_bg));
@@ -1310,6 +1387,7 @@ mod tests {
                 sidebar_auto_collapse_cols: 90,
                 pane_headers: PaneHeaderMode::Hidden,
                 pane_scrollbars: false,
+                agents_collapsed: false,
             },
             tab_numbers: true,
             truecolor: true,
@@ -1394,6 +1472,7 @@ mod pointer_tests {
                     sidebar_auto_collapse_cols: 0,
                     pane_headers: PaneHeaderMode::Always,
                     pane_scrollbars: true,
+                    agents_collapsed: false,
                 },
                 tab_numbers: true,
                 truecolor: true,
@@ -1431,6 +1510,7 @@ mod pointer_tests {
                 sidebar_auto_collapse_cols: 0,
                 pane_headers: PaneHeaderMode::Always,
                 pane_scrollbars: true,
+                agents_collapsed: false,
             },
             tab_numbers: true,
             truecolor: true,
@@ -1471,6 +1551,7 @@ mod pointer_tests {
                 sidebar_auto_collapse_cols: 0,
                 pane_headers: PaneHeaderMode::Always,
                 pane_scrollbars: true,
+                agents_collapsed: false,
             },
             tab_numbers: true,
             truecolor: true,
@@ -1568,6 +1649,7 @@ mod pointer_tests {
                 sidebar_auto_collapse_cols: 0,
                 pane_headers: PaneHeaderMode::Always,
                 pane_scrollbars: false,
+                agents_collapsed: false,
             },
             tab_numbers: true,
             truecolor: true,
@@ -1629,6 +1711,7 @@ mod pointer_tests {
                 sidebar_auto_collapse_cols: 0,
                 pane_headers: PaneHeaderMode::Always,
                 pane_scrollbars: false,
+                agents_collapsed: false,
             },
             tab_numbers: true,
             truecolor: true,
@@ -1694,6 +1777,7 @@ mod pointer_tests {
                 sidebar_auto_collapse_cols: 0,
                 pane_headers: PaneHeaderMode::Always,
                 pane_scrollbars: false,
+                agents_collapsed: false,
             },
             tab_numbers: true,
             truecolor: true,

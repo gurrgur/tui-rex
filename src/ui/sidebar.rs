@@ -1,17 +1,20 @@
 use crate::{
     rex::{
-        activity::ProgramState,
+        activity::{GotoEntry, ProgramState},
         host::{ConnectionStatus, HostSnapshot},
         state::SessionItem,
     },
     ui::{
-        layout::{ComputedLayout, SidebarHostSlot, SidebarRowSlot},
+        agents::{agents, describe},
+        layout::{ComputedLayout, SidebarAgentSlot, SidebarHostSlot, SidebarRowSlot},
+        tabs::display_width,
         terminal::sanitize_label,
         theme::theme,
     },
 };
 use ratatui::{
     Frame as RatatuiFrame,
+    buffer::Buffer,
     layout::Rect,
     style::{Color, Modifier, Style},
 };
@@ -37,7 +40,12 @@ pub fn is_dot(state: ProgramState) -> bool {
 
 /// Draw the collapsible left workspace sidebar and vertical border, showing per-session rolled-up
 /// agent status badges and attention counts, and populating `layout.sidebar_rows`.
-pub fn draw_sidebar(f: &mut RatatuiFrame<'_>, snap: &HostSnapshot, layout: &mut ComputedLayout) {
+pub fn draw_sidebar(
+    f: &mut RatatuiFrame<'_>,
+    snap: &HostSnapshot,
+    agents_collapsed: bool,
+    layout: &mut ComputedLayout,
+) {
     let Some(area) = layout.sidebar_rect else {
         return;
     };
@@ -73,10 +81,29 @@ pub fn draw_sidebar(f: &mut RatatuiFrame<'_>, snap: &HostSnapshot, layout: &mut 
         layout.new_session_btns.push((r, None));
     }
 
+    let agents = agents(snap);
+    let session_rows = if multi_host {
+        snap.host_groups
+            .iter()
+            .map(|g| 1 + if g.collapsed { 0 } else { g.sessions.len() })
+            .sum()
+    } else {
+        snap.sessions.len()
+    };
+    let (sessions_h, agents_h) = split_heights(
+        area.height,
+        1 + session_rows,
+        agents.len(),
+        agents_collapsed,
+    );
+    // The last row says how many don't fit.
+    let hidden = (1 + session_rows).saturating_sub(usize::from(sessions_h));
+    let sessions_end = area.y + sessions_h - u16::from(hidden > 0 && sessions_h > 1);
+
     let mut row_y = area.y + 1;
     if multi_host {
         for group in &snap.host_groups {
-            if row_y >= area.y + area.height {
+            if row_y >= sessions_end {
                 break;
             }
             let host_rect = Rect::new(area.x, row_y, area.width, 1);
@@ -122,7 +149,7 @@ pub fn draw_sidebar(f: &mut RatatuiFrame<'_>, snap: &HostSnapshot, layout: &mut 
                 continue;
             }
             for s in &group.sessions {
-                if row_y >= area.y + area.height {
+                if row_y >= sessions_end {
                     break;
                 }
                 draw_session_row(buf, area, row_y, &group.host_id, s, layout, true);
@@ -131,12 +158,22 @@ pub fn draw_sidebar(f: &mut RatatuiFrame<'_>, snap: &HostSnapshot, layout: &mut 
         }
     } else {
         for s in &snap.sessions {
-            if row_y >= area.y + area.height {
+            if row_y >= sessions_end {
                 break;
             }
             draw_session_row(buf, area, row_y, &snap.host_id, s, layout, false);
             row_y += 1;
         }
+    }
+
+    if hidden > 0 && sessions_h > 1 {
+        draw_more_row(buf, area, sessions_end, hidden + 1, layout);
+    }
+    if agents_h > 0 {
+        // One blank row separates the lists.
+        let y = area.y + sessions_h + 1;
+        let agents_area = Rect::new(area.x, y, area.width, agents_h - 1);
+        draw_agents(buf, agents_area, &agents, agents_collapsed, layout);
     }
 
     if let Some(border_x) = layout.sidebar_border_x {
@@ -150,9 +187,109 @@ pub fn draw_sidebar(f: &mut RatatuiFrame<'_>, snap: &HostSnapshot, layout: &mut 
     }
 }
 
+/// Rows for `(sessions, agents)` in `height`, given how many each would like. The agents part
+/// includes the blank row above it. Agents take what sessions leave, or up to half when both are
+/// long, and disappear when there are none.
+fn split_heights(height: u16, sessions: usize, agents: usize, collapsed: bool) -> (u16, u16) {
+    if agents == 0 || height < 6 {
+        return (height, 0);
+    }
+    let h = usize::from(height);
+    let want = 2 + if collapsed { 0 } else { agents };
+    let agents_h = want.min(h.saturating_sub(sessions).max(h / 2));
+    let sessions_h = sessions.min(h - agents_h);
+    (sessions_h as u16, agents_h as u16)
+}
+
+fn draw_more_row(buf: &mut Buffer, area: Rect, y: u16, count: usize, layout: &mut ComputedLayout) {
+    let text = sanitize_label(&format!("   +{count} more"), usize::from(area.width));
+    buf.set_string(area.x, y, text, theme().base().fg(theme().dim));
+    layout
+        .sidebar_more
+        .push(Rect::new(area.x, y, area.width, 1));
+}
+
+/// The collapsible agents list: a heading with a count, then one row per agent.
+fn draw_agents(
+    buf: &mut Buffer,
+    area: Rect,
+    agents: &[&GotoEntry],
+    collapsed: bool,
+    layout: &mut ComputedLayout,
+) {
+    let width = usize::from(area.width);
+    let heading = Rect::new(area.x, area.y, area.width, 1);
+    layout.agents_header = Some(heading);
+    let arrow = if collapsed { ">" } else { "v" };
+    let bold = theme().base().add_modifier(Modifier::BOLD);
+    buf.set_string(
+        area.x,
+        area.y,
+        sanitize_label(&format!(" {arrow} Agents"), width),
+        bold.fg(theme().accent),
+    );
+    // Collapsing must not hide that someone is waiting.
+    let blocked = agents
+        .iter()
+        .filter(|e| e.state == ProgramState::Blocked)
+        .count();
+    let (count, style) = if blocked > 0 {
+        (format!("{blocked} blocked "), bold.fg(theme().warning))
+    } else {
+        (format!("{} ", agents.len()), bold.fg(theme().dim))
+    };
+    if count.len() + 9 <= width {
+        buf.set_string(area.right() - count.len() as u16, area.y, count, style);
+    }
+    if collapsed {
+        return;
+    }
+
+    let room = usize::from(area.height - 1);
+    let shown = if agents.len() > room {
+        room.saturating_sub(1)
+    } else {
+        agents.len()
+    };
+    let mut y = area.y + 1;
+    for e in &agents[..shown] {
+        let (glyph, color) = state_badge(e.state, e.unseen_bell);
+        buf.set_string(area.x + 1, y, glyph, bold.fg(color));
+        // The pane name stands out; the focused pane's in the accent colour.
+        let name = sanitize_label(&e.block_label, width.saturating_sub(3));
+        let name_style = if e.is_active {
+            bold.fg(theme().accent)
+        } else {
+            theme().base()
+        };
+        buf.set_string(area.x + 3, y, &name, name_style);
+        let used = 3 + display_width(&name);
+        let description = describe(e);
+        let rest = description.strip_prefix(&e.block_label).unwrap_or("");
+        buf.set_string(
+            area.x + used as u16,
+            y,
+            sanitize_label(rest, width.saturating_sub(used)),
+            theme().base().fg(theme().dim),
+        );
+        layout.sidebar_agents.push(SidebarAgentSlot {
+            host_id: e.host_id.clone(),
+            session_id: e.session_id.clone(),
+            window_id: e.window_id.clone(),
+            block_id: e.block_id.clone(),
+            description,
+            rect: Rect::new(area.x, y, area.width, 1),
+        });
+        y += 1;
+    }
+    if shown < agents.len() && room > 0 {
+        draw_more_row(buf, area, y, agents.len() - shown, layout);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_session_row(
-    buf: &mut ratatui::buffer::Buffer,
+    buf: &mut Buffer,
     area: Rect,
     row_y: u16,
     host_id: &str,
@@ -257,7 +394,7 @@ mod tests {
                 sidebar_rect: Some(Rect::new(0, 0, 30, 4)),
                 ..Default::default()
             };
-            draw_sidebar(f, &snap, &mut layout);
+            draw_sidebar(f, &snap, false, &mut layout);
         })
         .unwrap();
         let buf = term.backend().buffer();
@@ -268,5 +405,116 @@ mod tests {
                 .iter()
                 .any(|c| c.symbol() == "●" && c.fg == Color::Green)
         );
+    }
+
+    fn agent(id: &str, state: ProgramState, msg: Option<&str>) -> GotoEntry {
+        GotoEntry {
+            host_id: "local".into(),
+            host_label: "local".into(),
+            session_id: "s1".into(),
+            session_label: "work".into(),
+            window_id: "w1".into(),
+            window_label: "main".into(),
+            block_id: id.into(),
+            block_label: id.into(),
+            app_name: Some("pi".into()),
+            process_name: None,
+            title: None,
+            cwd: None,
+            state,
+            blocked_kind: None,
+            status_msg: msg.map(str::to_owned),
+            unseen_bell: false,
+            is_active: false,
+        }
+    }
+
+    fn render(snap: &HostSnapshot, collapsed: bool, h: u16) -> (Vec<String>, ComputedLayout) {
+        let mut term = Terminal::new(TestBackend::new(40, h)).unwrap();
+        let mut layout = ComputedLayout {
+            sidebar_rect: Some(Rect::new(0, 0, 40, h)),
+            ..Default::default()
+        };
+        term.draw(|f| draw_sidebar(f, snap, collapsed, &mut layout))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let rows = (0..h)
+            .map(|y| (0..40).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .map(|r| r.trim_end().to_owned())
+            .collect();
+        (rows, layout)
+    }
+
+    fn session(id: &str) -> SessionItem {
+        SessionItem {
+            session_id: id.into(),
+            label: id.into(),
+            active: false,
+            state: ProgramState::Idle,
+            attention_state: None,
+            blocked_kind: None,
+            progress: None,
+            unseen_bell: false,
+            attention_count: 0,
+        }
+    }
+
+    #[test]
+    fn agents_list_puts_blocked_first_and_collapses_to_a_count() {
+        let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
+        snap.sessions = vec![session("work")];
+        let mut shell = agent("fish", ProgramState::Idle, None);
+        shell.app_name = None;
+        snap.goto_entries = vec![
+            shell,
+            agent("one", ProgramState::Working, Some("running tests")),
+            agent("two", ProgramState::Blocked, None),
+        ];
+        let (rows, layout) = render(&snap, false, 10);
+        assert_eq!(rows[2], "");
+        assert!(rows[3].starts_with(" v Agents") && rows[3].ends_with("1 blocked"));
+        assert_eq!(rows[4], " ! two · work · blocked");
+        assert_eq!(rows[5], " ● one · work · running tests");
+        assert_eq!(rows[6], "");
+        let ids: Vec<_> = layout.sidebar_agents.iter().map(|a| &a.block_id).collect();
+        assert_eq!(ids, ["two", "one"]);
+
+        let (rows, layout) = render(&snap, true, 10);
+        assert!(rows[3].starts_with(" > Agents") && rows[3].ends_with("1 blocked"));
+        assert!(layout.sidebar_agents.is_empty());
+        assert!(layout.agents_header.is_some());
+
+        snap.goto_entries.truncate(1);
+        let (_, layout) = render(&snap, false, 10);
+        assert!(layout.agents_header.is_none(), "no heading without agents");
+    }
+
+    #[test]
+    fn long_lists_share_the_sidebar_and_count_what_is_hidden() {
+        let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
+        snap.sessions = (0..9).map(|i| session(&format!("s{i}"))).collect();
+        snap.goto_entries = (0..9)
+            .map(|i| agent(&format!("a{i}"), ProgramState::Working, None))
+            .collect();
+        for h in 1..40 {
+            let (rows, layout) = render(&snap, false, h);
+            let more = |r: &String| {
+                r.trim()
+                    .strip_prefix('+')
+                    .and_then(|r| r.strip_suffix(" more"))
+                    .map(|n| n.parse::<usize>().unwrap())
+            };
+            let hidden: Vec<usize> = rows.iter().filter_map(more).collect();
+            assert_eq!(hidden.len(), layout.sidebar_more.len());
+            if h >= 6 {
+                let shown = layout.sidebar_rows.len() + layout.sidebar_agents.len();
+                assert_eq!(
+                    shown + hidden.iter().sum::<usize>(),
+                    18,
+                    "height {h}: {rows:?}"
+                );
+                assert!(!layout.sidebar_agents.is_empty() || h < 8, "height {h}");
+            }
+        }
     }
 }

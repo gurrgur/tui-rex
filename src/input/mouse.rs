@@ -542,6 +542,17 @@ impl MouseController {
                 )]);
             }
 
+            if layout
+                .attention_btn
+                .is_some_and(|r| rect_contains(r, col, row))
+            {
+                return MouseOutcome::Actions(vec![router.run_command(
+                    Command::PaneNextAttention,
+                    &Target::Focused,
+                    snap,
+                )]);
+            }
+
             // 1. Sidebar border drag.
             if layout.sidebar_border_x == Some(col)
                 && layout
@@ -577,6 +588,37 @@ impl MouseController {
                     origin: (col, row),
                 });
                 return MouseOutcome::None;
+            }
+
+            // 2c. Agents list: heading, rows, and `+N more`.
+            if layout
+                .agents_header
+                .is_some_and(|r| rect_contains(r, col, row))
+            {
+                return MouseOutcome::Actions(vec![InputAction::ToggleAgents]);
+            }
+            if let Some(a) = layout
+                .sidebar_agents
+                .iter()
+                .find(|a| rect_contains(a.rect, col, row))
+            {
+                return MouseOutcome::Actions(vec![InputAction::JumpToHost {
+                    host_id: a.host_id.clone(),
+                    session_id: a.session_id.clone(),
+                    window_id: a.window_id.clone(),
+                    block_id: a.block_id.clone(),
+                }]);
+            }
+            if layout
+                .sidebar_more
+                .iter()
+                .any(|r| rect_contains(*r, col, row))
+            {
+                return MouseOutcome::Actions(vec![router.run_command(
+                    Command::PaletteGoto,
+                    &Target::Focused,
+                    snap,
+                )]);
             }
 
             // 3. Top tab bar `+` button or tab pill click.
@@ -1504,6 +1546,19 @@ fn hover_target(
             command_hint(Command::SessionNew, &Target::Focused, snap),
         ));
     }
+    if let Some(a) = layout.sidebar_agents.iter().find(|a| hit(&a.rect)) {
+        return Some((a.rect, a.description.clone()));
+    }
+    let focused = |cmd| command_hint(cmd, &Target::Focused, snap);
+    if let Some(r) = layout.agents_header.filter(|r| hit(r)) {
+        return Some((r, focused(Command::ViewToggleAgents)));
+    }
+    if let Some(r) = layout.sidebar_more.iter().find(|r| hit(r)) {
+        return Some((*r, focused(Command::PaletteGoto)));
+    }
+    if let Some(r) = layout.attention_btn.filter(|r| hit(r)) {
+        return Some((r, focused(Command::PaneNextAttention)));
+    }
     if let Some(r) = layout.new_tab_btn.filter(|r| hit(r)) {
         return Some((r, command_hint(Command::TabNew, &Target::Focused, snap)));
     }
@@ -1569,6 +1624,7 @@ mod tests {
             sidebar_auto_collapse_cols: 0,
             pane_headers: crate::ui::layout::PaneHeaderMode::Always,
             pane_scrollbars: false,
+            agents_collapsed: false,
         };
         let layout = crate::ui::layout::compute_layout(
             Rect::new(0, 0, 60, 20),
@@ -1670,6 +1726,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn agents_list_and_attention_count_are_clickable() {
+        let mut layout = ComputedLayout {
+            agents_header: Some(Rect::new(0, 3, 20, 1)),
+            attention_btn: Some(Rect::new(40, 9, 11, 1)),
+            sidebar_more: vec![Rect::new(0, 5, 20, 1)],
+            ..Default::default()
+        };
+        layout
+            .sidebar_agents
+            .push(crate::ui::layout::SidebarAgentSlot {
+                host_id: "studio".into(),
+                session_id: "s1".into(),
+                window_id: "w1".into(),
+                block_id: "b9".into(),
+                description: "pi · work · running tests".into(),
+                rect: Rect::new(0, 4, 20, 1),
+            });
+        let snap = HostSnapshot::initial("unix:///tmp/r".into());
+        let mut mouse = MouseController::default();
+        let mut click = |col, row| {
+            // A fresh router each time: `+N more` opens an overlay that captures the mouse.
+            let mut router = InputRouter::new("never".into(), true);
+            let ev = left(MouseEventKind::Down(MouseButton::Left), col, row);
+            match mouse.handle_mouse(ev, &layout, &snap, &mut router) {
+                MouseOutcome::Actions(mut a) => a.remove(0),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert!(matches!(click(5, 3), InputAction::ToggleAgents));
+        assert!(matches!(
+            click(5, 4),
+            InputAction::JumpToHost { host_id, block_id, .. }
+                if host_id == "studio" && block_id == "b9"
+        ));
+        assert!(matches!(click(5, 5), InputAction::HydrateAllForGoto));
+        assert!(matches!(click(45, 9), InputAction::JumpNextAttention));
+
+        let (_, hint) = hover_target(&layout, &snap, 5, 4).unwrap();
+        assert_eq!(hint, "pi · work · running tests");
+    }
+
     /// Two side-by-side panes b1 | b2 in tab w1, plus tab w2 (anchor w2-b), with headers.
     fn two_pane_layout() -> (ComputedLayout, HostSnapshot) {
         use rexrs::api::session::{Split, ViewLayoutNode};
@@ -1695,6 +1793,7 @@ mod tests {
             sidebar_auto_collapse_cols: 0,
             pane_headers: crate::ui::layout::PaneHeaderMode::Always,
             pane_scrollbars: false,
+            agents_collapsed: false,
         };
         let mut layout = crate::ui::layout::compute_layout(
             Rect::new(0, 0, 81, 24),
@@ -1981,6 +2080,7 @@ mod tests {
             sidebar_auto_collapse_cols: 0,
             pane_headers: crate::ui::layout::PaneHeaderMode::Always,
             pane_scrollbars: true,
+            agents_collapsed: false,
         };
         let layout = crate::ui::layout::compute_layout(
             Rect::new(0, 0, 60, 24),

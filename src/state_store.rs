@@ -12,6 +12,7 @@ pub struct UiStateStore {
     pub last_window_id: Option<String>,
     pub sidebar_visible: Option<bool>,
     pub sidebar_width: Option<u16>,
+    pub agents_collapsed: Option<bool>,
 }
 
 impl UiStateStore {
@@ -78,6 +79,7 @@ mod tests {
             last_window_id: Some("window:2".into()),
             sidebar_visible: Some(false),
             sidebar_width: Some(28),
+            agents_collapsed: Some(true),
         };
         st.save(&path).unwrap();
         assert_eq!(UiStateStore::load(&path), st);

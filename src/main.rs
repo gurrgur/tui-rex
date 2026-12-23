@@ -126,6 +126,7 @@ fn main() -> Result<()> {
         sidebar_auto_collapse_cols: cfg.ui.sidebar_auto_collapse_cols,
         pane_headers: PaneHeaderMode::parse(&cfg.ui.pane_headers),
         pane_scrollbars: cfg.ui.pane_scrollbars,
+        agents_collapsed: persisted.agents_collapsed.unwrap_or(false),
     };
 
     let primary_label = if endpoint.starts_with("unix://") {
@@ -222,6 +223,7 @@ fn main() -> Result<()> {
     }
     persisted.sidebar_visible = Some(chrome.sidebar_visible);
     persisted.sidebar_width = Some(chrome.sidebar_width);
+    persisted.agents_collapsed = Some(chrome.agents_collapsed);
     persisted.save_default();
 
     // Stop rendering and restore outer terminal BEFORE joining host threads.
@@ -408,6 +410,10 @@ fn dispatch_action(
     match action {
         InputAction::None | InputAction::ModeChanged => {}
         InputAction::SendKey(payload) => manager.send_active(HostCommand::Key(payload)),
+        InputAction::ToggleAgents => {
+            chrome.agents_collapsed = !chrome.agents_collapsed;
+            mailbox.set_chrome(*chrome);
+        }
         InputAction::ToggleSidebar => {
             chrome.sidebar_visible = !chrome.sidebar_visible;
             mailbox.set_chrome(*chrome);

@@ -34,6 +34,8 @@ pub struct ChromeLayoutConfig {
     pub pane_headers: PaneHeaderMode,
     /// Reserve a scrollbar lane at each pane's right edge.
     pub pane_scrollbars: bool,
+    /// Show only the heading of the sidebar's agents list.
+    pub agents_collapsed: bool,
 }
 
 /// Window buttons in a pane header, left to right.
@@ -147,6 +149,18 @@ pub struct SidebarRowSlot {
     pub rect: Rect,
 }
 
+/// An agent in the sidebar; clicking it jumps to the pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidebarAgentSlot {
+    pub host_id: String,
+    pub session_id: String,
+    pub window_id: String,
+    pub block_id: String,
+    /// The untruncated row, for the status bar while hovering.
+    pub description: String,
+    pub rect: Rect,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PaletteRowSlot {
     /// `PaletteEntry::key` of the row.
@@ -206,6 +220,13 @@ pub struct ComputedLayout {
     pub tabs: Vec<TabSlot>,
     pub sidebar_hosts: Vec<SidebarHostSlot>,
     pub sidebar_rows: Vec<SidebarRowSlot>,
+    /// Heading that collapses / expands the agents list.
+    pub agents_header: Option<Rect>,
+    pub sidebar_agents: Vec<SidebarAgentSlot>,
+    /// `+N more` rows for sidebar entries that don't fit; they open "Go to Pane".
+    pub sidebar_more: Vec<Rect>,
+    /// Status-bar count of panes needing attention; clicking it jumps to the next one.
+    pub attention_btn: Option<Rect>,
     pub palette_rows: Vec<PaletteRowSlot>,
     /// Scrollbar geometry for the command palette when its rows overflow the visible list.
     pub palette_scrollbar: Option<PaletteScrollbarSlot>,
@@ -1133,6 +1154,7 @@ mod tests {
             sidebar_auto_collapse_cols: 90,
             pane_headers: PaneHeaderMode::Auto,
             pane_scrollbars: false,
+            agents_collapsed: false,
         };
         let layout = compute_layout(Rect::new(0, 0, 100, 30), chrome, Some(&tree), None, None);
         assert!(layout.sidebar_rect.is_some());
@@ -1164,6 +1186,7 @@ mod tests {
             sidebar_auto_collapse_cols: 90,
             pane_headers: PaneHeaderMode::Auto,
             pane_scrollbars: false,
+            agents_collapsed: false,
         };
         let narrow = compute_layout(Rect::new(0, 0, 80, 24), chrome, Some(&tree), None, None);
         assert!(narrow.sidebar_rect.is_none());

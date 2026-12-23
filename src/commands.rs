@@ -77,6 +77,7 @@ pub enum Command {
     SessionRename,
     SessionDestroy,
     ViewToggleSidebar,
+    ViewToggleAgents,
     HostRetry,
     HostDetach,
 }
@@ -173,6 +174,7 @@ impl Command {
         Command::SessionRename,
         Command::SessionDestroy,
         Command::ViewToggleSidebar,
+        Command::ViewToggleAgents,
         Command::HostRetry,
         Command::HostDetach,
     ];
@@ -302,6 +304,12 @@ impl Command {
                 "Toggle Sidebar",
                 C::View,
                 &["ctrl+shift+b"],
+            ),
+            Self::ViewToggleAgents => spec(
+                "view.toggle_agents",
+                "Collapse / Expand Agents List",
+                C::View,
+                &[],
             ),
             Self::HostRetry => spec("host.retry", "Retry Connection", C::Host, &[]),
             Self::HostDetach => spec("host.detach", "Detach", C::Host, &["ctrl+shift+q"]),

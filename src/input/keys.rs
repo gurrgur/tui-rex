@@ -200,6 +200,8 @@ pub enum InputAction {
     ModeChanged,
     /// Toggle left workspace sidebar visibility.
     ToggleSidebar,
+    /// Collapse / expand the sidebar's agents list.
+    ToggleAgents,
     /// Select a session on a specific host (switching active host if needed).
     SelectHostSession {
         host_id: String,
@@ -834,6 +836,7 @@ impl InputRouter {
                 }
             }
             Command::ViewToggleSidebar => InputAction::ToggleSidebar,
+            Command::ViewToggleAgents => InputAction::ToggleAgents,
             Command::HostRetry => InputAction::Retry,
             Command::HostDetach => InputAction::Detach,
         }

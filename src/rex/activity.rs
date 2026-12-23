@@ -851,7 +851,7 @@ impl GotoFilter {
 }
 
 /// Flattened block row for the palette's goto view and the `pane.next_attention` queue.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GotoEntry {
     pub host_id: String,
     pub host_label: String,

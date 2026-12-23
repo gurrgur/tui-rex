@@ -1,3 +1,4 @@
+pub mod agents;
 pub mod icons;
 pub mod kitty_gfx;
 pub mod layout;
