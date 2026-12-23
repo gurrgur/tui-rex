@@ -67,12 +67,12 @@ tui-rex --check                # validate configuration and keymap
 | Toggle Sidebar | `Ctrl+Shift+B` |
 | Detach | `Ctrl+Shift+Q` |
 
-Every other action is in the command palette and the right-click menus.
+Every other action is in the command palette. Right-click a pane, tab or session for its own actions.
 
 ### Terminal setup
 
 - **Shortcut does nothing:** many terminals use `Ctrl+Shift+T/N/W/P` themselves (kitty, Ghostty on Linux, GNOME Terminal, Konsole), and those keys never reach `tui-rex`. Unbind them in the terminal, or pick other keys in `[keys]`.
-- **No kitty keyboard protocol:** `Ctrl+Shift+letter` shortcuts are turned off, because they look the same as `Ctrl+letter`. Use `Alt+Shift+P` or the `⌘ Commands` button to open the palette.
+- **No kitty keyboard protocol:** `Ctrl+Shift` shortcuts with a letter or Space are turned off, because the terminal sends them the same way as without Shift. Use `Alt+Shift+P` or the `⌘ Commands` button to open the palette.
 - **Inside tmux:** add `set -g extended-keys on` and `set -g extended-keys-format csi-u` to `tmux.conf`.
 
 ### Remote servers
@@ -105,7 +105,7 @@ close_confirm = "always"   # "always", "if_running" or "never"
 "host.detach" = []         # unbind
 ```
 
-The last viewed server, session and tab are stored in `~/.local/state/tui-rex/state.json`.
+The last viewed server, session and tab are stored in `~/.local/state/tui-rex/state.json` (or `$XDG_STATE_HOME/tui-rex/state.json`).
 
 ## Development
 
