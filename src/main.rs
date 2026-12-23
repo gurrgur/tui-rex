@@ -2,10 +2,10 @@ use anyhow::Result;
 use clap::Parser;
 use crossterm::event::{Event, EventStream};
 use futures_util::StreamExt;
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{collections::HashMap, io::Write, path::PathBuf, time::Duration};
 use tokio::sync::mpsc;
 use tui_rex::{
-    commands::set_chord_labels,
+    commands::{Command, set_chord_labels},
     config::{Config, detect_truecolor},
     input::keymap::Keymap,
     input::{
@@ -48,6 +48,10 @@ struct Cli {
     #[arg(long)]
     print_config: bool,
 
+    /// List the command IDs that `[keys]` can bind, with their current shortcuts, and exit
+    #[arg(long)]
+    list_commands: bool,
+
     /// Validate configuration and exit
     #[arg(long)]
     check: bool,
@@ -63,6 +67,19 @@ fn main() -> Result<()> {
             println!("warning: {w}");
         }
         println!("config ok ({} warnings)", warnings.len());
+        return Ok(());
+    }
+    if cli.list_commands {
+        let mut out = String::new();
+        for &cmd in Command::ALL {
+            let spec = cmd.spec();
+            let chords = keymap.chords(cmd).join(", ");
+            let line = format!("{:<22} {:<34} {chords}", spec.id, spec.title);
+            out.push_str(line.trim_end());
+            out.push('\n');
+        }
+        // A closed pipe (`| head`) is not an error.
+        let _ = std::io::stdout().write_all(out.as_bytes());
         return Ok(());
     }
     if cli.print_config {

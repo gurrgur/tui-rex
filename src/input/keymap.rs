@@ -272,6 +272,15 @@ impl Keymap {
         out
     }
 
+    /// Every chord bound to `cmd`.
+    pub fn chords(&self, cmd: Command) -> Vec<String> {
+        self.bindings
+            .iter()
+            .filter(|(_, c)| *c == cmd)
+            .map(|(chord, _)| chord.label())
+            .collect()
+    }
+
     /// Every bound chord, for checking which rex server bindings tui-rex shadows.
     pub fn chord_specs(&self) -> Vec<String> {
         self.bindings.iter().map(|(c, _)| c.label()).collect()
