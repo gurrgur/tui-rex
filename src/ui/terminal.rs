@@ -193,7 +193,7 @@ pub fn draw_workspace(
                 ),
             );
         }
-        ConnectionStatus::Reconnecting(err) if snap.connection_failed() => {
+        ConnectionStatus::Reconnecting(err) if snap.no_workspace() => {
             draw_notice(
                 f,
                 layout.viewport_rect,
@@ -223,7 +223,7 @@ pub fn draw_workspace(
                 layout.viewport_rect,
                 "Connecting",
                 &format!(
-                    "Connecting to Rex at {}...",
+                    "Connecting to Rex at {}...\n\nPress {leave}.",
                     sanitize_label(&snap.endpoint, 120)
                 ),
             );

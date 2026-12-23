@@ -981,7 +981,7 @@ impl InputRouter {
     pub fn handle_key(
         &mut self,
         event: KeyEvent,
-        connection_failed: bool,
+        no_workspace: bool,
         snap: &HostSnapshot,
     ) -> InputAction {
         let event = restore_shift(event);
@@ -1004,7 +1004,7 @@ impl InputRouter {
             return InputAction::None;
         }
 
-        if connection_failed && !self.mode.is_overlay() {
+        if no_workspace && !self.mode.is_overlay() {
             let on_remote = snap.on_remote_host();
             match event.code {
                 KeyCode::Char('r') | KeyCode::Char('R') => return InputAction::Retry,

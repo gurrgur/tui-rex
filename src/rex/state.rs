@@ -173,7 +173,7 @@ pub struct WindowTab {
     pub anchor_block_id: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PaneInfo {
     pub block_id: String,
     pub label: String,

@@ -179,12 +179,14 @@ impl HostSnapshot {
         self.host_groups.len() > 1 && self.host_id != "local"
     }
 
-    /// No usable workspace because the connection failed: the UI shows the reason, and plain keys
-    /// (`r` retry, `q` quit) act on it instead of going to a pane.
-    pub fn connection_failed(&self) -> bool {
+    /// No workspace to type into because there is no connection (yet): the UI shows why, and plain
+    /// keys (`r` retry, `q` quit) act on that instead of going to a pane.
+    pub fn no_workspace(&self) -> bool {
         match self.status {
             ConnectionStatus::NoServer(_) | ConnectionStatus::AccessDenied(_) => true,
-            ConnectionStatus::Reconnecting(_) => self.panes.is_empty(),
+            ConnectionStatus::Connecting | ConnectionStatus::Reconnecting(_) => {
+                self.panes.is_empty()
+            }
             _ => false,
         }
     }
@@ -4642,6 +4644,67 @@ fn normalize_chord(spec: &str) -> Option<(Vec<&'static str>, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_keys_reach_panes_unless_there_is_no_workspace() {
+        let mut snap = HostSnapshot::initial("ws://nowhere:1".into());
+        for (status, without_panes, with_panes) in [
+            (ConnectionStatus::Connecting, true, false),
+            (ConnectionStatus::Reconnecting("x".into()), true, false),
+            (ConnectionStatus::NoServer("x".into()), true, true),
+            (ConnectionStatus::Connected, false, false),
+        ] {
+            snap.status = status;
+            snap.panes.clear();
+            assert_eq!(snap.no_workspace(), without_panes, "{:?}", snap.status);
+            snap.panes.insert("b".into(), PaneInfo::default());
+            assert_eq!(snap.no_workspace(), with_panes, "{:?}", snap.status);
+        }
+    }
+
+    /// Automatic retries keep the failure on screen; an explicit retry announces itself.
+    #[tokio::test]
+    async fn only_explicit_retries_announce_connecting() {
+        // Drops every connection. While one is open, the status is that of the attempt in progress.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = HostConfig {
+            host_id: "local".into(),
+            host_label: "local".into(),
+            endpoint: format!("ws://127.0.0.1:{port}"),
+            autostart: false,
+            discover_hosts: false,
+            passive: false,
+            preferred_session: None,
+            session_requested: false,
+            preferred_window: None,
+            shortcut_specs: vec![],
+            startup_notice: None,
+            done_badge_ttl_secs: 0,
+            osc52_clipboard: false,
+            osc52_max_bytes: 0,
+            client_label: "test".into(),
+        };
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (snap_tx, snap_rx) = watch::channel(HostSnapshot::initial(config.endpoint.clone()));
+        let run = run_host_loop(config, cmd_rx, snap_tx, None);
+        let check = async {
+            let announced = || snap_rx.borrow().status == ConnectionStatus::Connecting;
+            let first = listener.accept().await.unwrap();
+            assert!(announced());
+            drop(first);
+            let automatic = listener.accept().await.unwrap();
+            assert!(!announced());
+            drop(automatic);
+            cmd_tx.send(HostCommand::Retry).unwrap();
+            let _explicit = listener.accept().await.unwrap();
+            assert!(announced());
+        };
+        tokio::select! {
+            () = run => unreachable!("host loop ended"),
+            () = check => {}
+        }
+    }
 
     #[test]
     fn normalizes_rex_keymap_chord_variants() {

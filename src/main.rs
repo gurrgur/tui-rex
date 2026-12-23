@@ -63,6 +63,7 @@ fn main() -> Result<()> {
     let (mut keymap, keymap_warnings) = cfg.keymap()?;
     warnings.extend(keymap_warnings);
     if cli.check {
+        resolve_endpoint(cli.server.as_deref(), &cfg.connection.default_server)?;
         for w in &warnings {
             println!("warning: {w}");
         }
@@ -344,7 +345,7 @@ fn handle_crossterm_event(
             }
             flush_pointer(mouse, mailbox);
             router.sync_overlay_scroll(mailbox.overlay_scroll());
-            let action = router.handle_key(key, current_snap.connection_failed(), current_snap);
+            let action = router.handle_key(key, current_snap.no_workspace(), current_snap);
             if dispatch_action(action, router, chrome, manager, mailbox, current_snap) {
                 return true;
             }

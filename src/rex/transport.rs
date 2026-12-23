@@ -68,7 +68,7 @@ pub fn is_access_denied(err: &anyhow::Error) -> bool {
             Some(rexrs::Error::Api(e)) => matches!(e.status(), 401 | 403),
             Some(rexrs::Error::Closed { reason, .. }) => {
                 let reason = reason.to_ascii_lowercase();
-                ["pairing", "unpaired", "unauthorized", "forbidden"]
+                ["pair", "authenticat", "unauthorized", "forbidden", "denied"]
                     .iter()
                     .any(|w| reason.contains(w))
             }
@@ -82,7 +82,8 @@ pub fn resolve_endpoint(explicit: Option<&str>, config_default: &str) -> Result<
     let explicit = explicit.map(str::trim).filter(|s| !s.is_empty());
     match explicit.unwrap_or(config_default.trim()) {
         "" | "local" => default_local_endpoint(),
-        raw => parse_endpoint(raw),
+        raw if explicit.is_some() => parse_endpoint(raw),
+        raw => parse_endpoint(raw).context("invalid connection.default_server"),
     }
 }
 
@@ -222,7 +223,11 @@ async fn open_io(endpoint: &str, url: &url::Url) -> Result<Box<dyn Io>> {
             .with_context(|| format!("failed to connect to Rex Unix socket {path}"))?;
         return Ok(Box::new(stream));
     }
-    let host = url.host_str().context("Rex endpoint needs a host")?;
+    // `TcpStream::connect` takes IPv6 addresses without the URL's brackets.
+    let host = url
+        .host_str()
+        .context("Rex endpoint needs a host")?
+        .trim_matches(['[', ']']);
     let port = url
         .port_or_known_default()
         .context("Rex endpoint needs a port")?;
@@ -492,6 +497,17 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn connects_to_bracketed_ipv6_hosts() {
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            return; // no IPv6 on this machine
+        };
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = parse_endpoint(&format!("tcp://[::1]:{port}")).unwrap();
+        let url = url::Url::parse(&endpoint).unwrap();
+        assert!(open_io(&endpoint, &url).await.is_ok());
+    }
+
     #[test]
     fn access_denied_needs_a_typed_refusal() {
         let http = |status: u16| {
@@ -501,11 +517,17 @@ mod tests {
         assert!(is_access_denied(&http(401)));
         assert!(is_access_denied(&http(403)));
         assert!(!is_access_denied(&http(502)));
-        let closed = rexrs::Error::Closed {
-            code: Some(1008),
-            reason: "device is unpaired".into(),
-        };
-        assert!(is_access_denied(&closed.into()));
+        for (reason, denied) in [
+            ("device is not paired", true),
+            ("authentication required", true),
+            ("no common API revision", false),
+        ] {
+            let closed = rexrs::Error::Closed {
+                code: Some(1008),
+                reason: reason.into(),
+            };
+            assert_eq!(is_access_denied(&closed.into()), denied, "{reason}");
+        }
         // Port 14010 contains "401": unreachable, not refused.
         let refused = anyhow::anyhow!("failed to connect to 127.0.0.1:14010: Connection refused");
         assert!(!is_access_denied(&refused));
