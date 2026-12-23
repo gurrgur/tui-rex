@@ -1,5 +1,10 @@
 # tui-rex
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/mascot.svg">
+  <img src="assets/mascot-light.svg" alt="tui-rex mascot: a pixel-art T-rex holding a cursor block" width="140" align="right">
+</picture>
+
 A Herdr-inspired terminal user interface client for the [Rex](https://www.superlogical.com/rex) terminal multiplexer.
 
 `tui-rex` is a thin client with no custom daemon: sessions, PTYs, layouts, multi-host routing, undo-close, and program/agent activity live in Rex. Detaching exits the TUI while everything keeps running on the server.
