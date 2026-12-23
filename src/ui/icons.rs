@@ -50,6 +50,15 @@ impl IconSet {
         }
     }
 
+    /// Glyph of the button that opens the settings.
+    pub fn settings(self) -> &'static str {
+        match self {
+            Self::Nerd => "\u{f0493}", // nf-md-cog
+            Self::Unicode => "⚙",
+            Self::Ascii => "*",
+        }
+    }
+
     /// Glyph for buttons that open the command palette.
     pub fn palette(self) -> &'static str {
         match self {

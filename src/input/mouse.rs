@@ -2,6 +2,7 @@ use crate::{
     commands::{Command, Target, chord_label},
     input::drag::{self, DRAG_THRESHOLD, DragSource},
     input::keys::{ContextMenuItem, InputAction, InputRouter, UiMode, key_event_to_rex_payload},
+    input::settings::Part,
     rex::host::{HostCommand, HostSnapshot, ScrollAction, YankScope},
     ui::layout::{
         ComputedLayout, DividerSlot, HeaderButton, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, PointerUi,
@@ -42,7 +43,7 @@ enum ActiveDrag {
         target: u64,
     },
     /// Dragging the command palette scrollbar thumb.
-    PaletteScrollbar {
+    ListScrollbar {
         track: Rect,
         total_rows: usize,
         visible_rows: usize,
@@ -259,10 +260,10 @@ impl MouseController {
         }
         if router.mode().is_overlay() {
             self.set_hover(None);
-            let track = if matches!(router.mode(), UiMode::Palette { .. }) {
-                let dragging_sb = matches!(self.drag, Some(ActiveDrag::PaletteScrollbar { .. }));
+            let track = if router.mode().has_scroll_list() {
+                let dragging_sb = matches!(self.drag, Some(ActiveDrag::ListScrollbar { .. }));
                 layout
-                    .palette_scrollbar
+                    .list_scrollbar
                     .as_ref()
                     .map(|s| s.track)
                     .filter(|r| dragging_sb || rect_contains(*r, col, row))
@@ -289,9 +290,9 @@ impl MouseController {
         // server never gets stuck with a pressed button, then suppress all pane forwarding.
         if router.mode().is_overlay() {
             let mut actions = Vec::new();
-            let keep_palette_sb = matches!(router.mode(), UiMode::Palette { .. })
-                && matches!(self.drag, Some(ActiveDrag::PaletteScrollbar { .. }));
-            if !keep_palette_sb {
+            let keep_list_sb = router.mode().has_scroll_list()
+                && matches!(self.drag, Some(ActiveDrag::ListScrollbar { .. }));
+            if !keep_list_sb {
                 if let Some(ActiveDrag::PaneMouse {
                     block_id,
                     button,
@@ -333,7 +334,7 @@ impl MouseController {
                         ));
                     }
                 }
-            } else if matches!(router.mode(), UiMode::Palette { .. }) {
+            } else if router.mode().has_scroll_list() {
                 let hit = layout
                     .palette_rows
                     .iter()
@@ -341,7 +342,7 @@ impl MouseController {
                     .map(|r| r.key.clone());
                 match event.kind {
                     MouseEventKind::Drag(MouseButton::Left) => {
-                        if let Some(ActiveDrag::PaletteScrollbar {
+                        if let Some(ActiveDrag::ListScrollbar {
                             track,
                             total_rows,
                             visible_rows,
@@ -351,16 +352,16 @@ impl MouseController {
                             let top =
                                 list_scrollbar_top_at(total_rows, visible_rows, track, row, grab);
                             let max_scroll = total_rows.saturating_sub(visible_rows);
-                            if router.set_palette_scroll(top, max_scroll) {
+                            if router.set_list_scroll(top, max_scroll) {
                                 actions.push(InputAction::ModeChanged);
                             }
                         }
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
-                        if matches!(self.drag, Some(ActiveDrag::PaletteScrollbar { .. })) {
+                        if matches!(self.drag, Some(ActiveDrag::ListScrollbar { .. })) {
                             self.drag = None;
                             let track = layout
-                                .palette_scrollbar
+                                .list_scrollbar
                                 .as_ref()
                                 .map(|s| s.track)
                                 .filter(|r| rect_contains(*r, col, row));
@@ -368,8 +369,8 @@ impl MouseController {
                         }
                     }
                     MouseEventKind::ScrollUp => {
-                        if let Some(sb) = &layout.palette_scrollbar
-                            && router.scroll_palette(
+                        if let Some(sb) = &layout.list_scrollbar
+                            && router.scroll_list(
                                 -WHEEL_SCROLL_LINES,
                                 sb.total_rows.saturating_sub(sb.visible_rows),
                             )
@@ -378,8 +379,8 @@ impl MouseController {
                         }
                     }
                     MouseEventKind::ScrollDown => {
-                        if let Some(sb) = &layout.palette_scrollbar
-                            && router.scroll_palette(
+                        if let Some(sb) = &layout.list_scrollbar
+                            && router.scroll_list(
                                 WHEEL_SCROLL_LINES,
                                 sb.total_rows.saturating_sub(sb.visible_rows),
                             )
@@ -388,7 +389,7 @@ impl MouseController {
                         }
                     }
                     MouseEventKind::Moved => {
-                        if !matches!(self.drag, Some(ActiveDrag::PaletteScrollbar { .. }))
+                        if !matches!(self.drag, Some(ActiveDrag::ListScrollbar { .. }))
                             && let Some(key) = hit
                             && router.hover_palette_key(&key)
                         {
@@ -396,7 +397,7 @@ impl MouseController {
                         }
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
-                        if let Some(sb) = &layout.palette_scrollbar
+                        if let Some(sb) = &layout.list_scrollbar
                             && rect_contains(sb.track, col, row)
                         {
                             let thumb = list_scrollbar_thumb(
@@ -417,16 +418,26 @@ impl MouseController {
                                 row,
                                 grab,
                             );
-                            self.drag = Some(ActiveDrag::PaletteScrollbar {
+                            self.drag = Some(ActiveDrag::ListScrollbar {
                                 track: sb.track,
                                 total_rows: sb.total_rows,
                                 visible_rows: sb.visible_rows,
                                 grab,
                             });
-                            if router.set_palette_scroll(
-                                top,
-                                sb.total_rows.saturating_sub(sb.visible_rows),
-                            ) {
+                            if router
+                                .set_list_scroll(top, sb.total_rows.saturating_sub(sb.visible_rows))
+                            {
+                                actions.push(InputAction::ModeChanged);
+                            }
+                        } else if let UiMode::Settings(_) = router.mode() {
+                            let at = |r: &Rect| rect_contains(*r, col, row);
+                            if let Some(slot) = layout.settings_rows.iter().find(|s| at(&s.rect)) {
+                                let control = slot.controls.iter().find(|(_, r)| at(r));
+                                let part = control.map_or(Part::Label, |(part, _)| *part);
+                                router.click_setting(slot.setting, part);
+                                actions.push(InputAction::ModeChanged);
+                            } else if !layout.settings_rect.is_some_and(|r| at(&r)) {
+                                router.close_overlay();
                                 actions.push(InputAction::ModeChanged);
                             }
                         } else {
@@ -545,6 +556,12 @@ impl MouseController {
                 )]);
             }
 
+            if layout
+                .settings_btn
+                .is_some_and(|r| rect_contains(r, col, row))
+            {
+                return MouseOutcome::Actions(vec![router.open_settings()]);
+            }
             if layout
                 .attention_btn
                 .is_some_and(|r| rect_contains(r, col, row))
@@ -1037,7 +1054,7 @@ impl MouseController {
             Some(
                 ActiveDrag::Pending { .. }
                 | ActiveDrag::Dragging { .. }
-                | ActiveDrag::PaletteScrollbar { .. },
+                | ActiveDrag::ListScrollbar { .. },
             ) => MouseOutcome::None,
             Some(ActiveDrag::Scrollbar {
                 block_id,
@@ -1222,7 +1239,7 @@ impl MouseController {
             }
             Some(ActiveDrag::Sidebar)
             | Some(ActiveDrag::Scrollbar { .. })
-            | Some(ActiveDrag::PaletteScrollbar { .. })
+            | Some(ActiveDrag::ListScrollbar { .. })
             | Some(ActiveDrag::Divider(_))
             | Some(ActiveDrag::FloatingMove { .. })
             | Some(ActiveDrag::FloatingResize { .. }) => MouseOutcome::None,
@@ -1559,6 +1576,9 @@ fn hover_target(
     if let Some(r) = layout.sidebar_more.iter().find(|r| hit(r)) {
         return Some((*r, focused(Command::PaletteGoto)));
     }
+    if let Some(r) = layout.settings_btn.filter(|r| hit(r)) {
+        return Some((r, focused(Command::ViewSettings)));
+    }
     if let Some(r) = layout.attention_btn.filter(|r| hit(r)) {
         return Some((r, focused(Command::PaneNextAttention)));
     }
@@ -1729,6 +1749,109 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, InputAction::Host(HostCommand::ToggleZoom { .. })))
         );
+    }
+
+    #[test]
+    fn settings_wheel_and_scrollbar_move_the_view_and_clicks_change_values() {
+        use crate::{
+            input::settings::{SettingsContext, SettingsRequest},
+            settings::Setting,
+        };
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let snap = HostSnapshot::initial("unix:///tmp/r".into());
+        let mut router = InputRouter::new("never".into(), true);
+        router.set_settings(SettingsContext::default());
+        router.open_settings();
+        let mut mouse = MouseController::default();
+        let draw = |router: &mut InputRouter| {
+            let mut term = Terminal::new(TestBackend::new(80, 16)).unwrap();
+            let mut layout = ComputedLayout::default();
+            term.draw(|f| {
+                let mode = router.mode().clone();
+                crate::ui::overlays::draw_overlay(
+                    f,
+                    f.area(),
+                    &mode,
+                    &snap,
+                    None,
+                    true,
+                    &mut layout,
+                );
+            })
+            .unwrap();
+            router.sync_overlay_scroll(layout.overlay_scroll);
+            layout
+        };
+        let view = |router: &mut InputRouter| {
+            let d = router.settings_dialog().unwrap();
+            (d.scroll, d.selected)
+        };
+        let layout = draw(&mut router);
+        let row = layout.settings_rows[0].rect;
+        let bar = layout.list_scrollbar.clone().expect("16 rows are too few");
+        let max = bar.total_rows - bar.visible_rows;
+
+        // The wheel moves the view by a few rows and stops at both ends; the selection stays.
+        let mut wheel = |router: &mut InputRouter, kind| {
+            let layout = draw(router);
+            mouse.handle_mouse(left(kind, row.x + 5, row.y), &layout, &snap, router);
+            draw(router);
+        };
+        wheel(&mut router, MouseEventKind::ScrollDown);
+        let step = WHEEL_SCROLL_LINES as usize;
+        assert_eq!(view(&mut router), (step, Setting::Theme));
+        for _ in 0..20 {
+            wheel(&mut router, MouseEventKind::ScrollDown);
+        }
+        assert_eq!(view(&mut router), (max, Setting::Theme));
+        for _ in 0..20 {
+            wheel(&mut router, MouseEventKind::ScrollUp);
+        }
+        assert_eq!(view(&mut router), (0, Setting::Theme));
+
+        // Dragging the scrollbar to the end does the same.
+        let (x, top, end) = (bar.track.x, bar.track.y, bar.track.bottom() - 1);
+        for (kind, y) in [
+            (MouseEventKind::Down(MouseButton::Left), top),
+            (MouseEventKind::Drag(MouseButton::Left), end),
+            (MouseEventKind::Up(MouseButton::Left), end),
+        ] {
+            let layout = draw(&mut router);
+            mouse.handle_mouse(left(kind, x, y), &layout, &snap, &mut router);
+        }
+        assert_eq!(view(&mut router), (max, Setting::Theme));
+
+        // A switch flips and is selected, and the view stays put.
+        let layout = draw(&mut router);
+        let slot = layout
+            .settings_rows
+            .iter()
+            .find(|s| s.setting == Setting::Autostart)
+            .unwrap();
+        let control = slot.controls[0].1;
+        let down = MouseEventKind::Down(MouseButton::Left);
+        mouse.handle_mouse(
+            left(down, control.x, control.y),
+            &layout,
+            &snap,
+            &mut router,
+        );
+        assert_eq!(
+            router.take_settings_request(),
+            Some(SettingsRequest::Change(
+                Setting::Autostart,
+                Some(toml::Value::Boolean(false))
+            ))
+        );
+        assert_eq!(view(&mut router), (max, Setting::Autostart));
+
+        // Inside the dialog but beside a row: nothing. Outside: closes.
+        let area = layout.settings_rect.unwrap();
+        mouse.handle_mouse(left(down, area.x, area.y), &layout, &snap, &mut router);
+        assert!(router.settings_dialog().is_some());
+        mouse.handle_mouse(left(down, 0, 0), &layout, &snap, &mut router);
+        assert!(router.settings_dialog().is_none());
     }
 
     #[test]

@@ -12,6 +12,7 @@ A Herdr-inspired terminal user interface client for the [Rex](https://www.superl
 - **Full mouse & keyboard workflow:** clickable tabs/panes/headers, drag-and-drop pane splitting and tab/session reordering, scrollbars on panes and the command palette, and a unified `Ctrl+Shift` keymap with no prefix key.
 - **Command palette & Go To picker:** fuzzy search across commands (`Ctrl+Shift+P`) and panes across hosts/sessions (`Ctrl+Shift+G`), with a preview of the selected pane.
 - **Themes:** neutral dark and light palettes, chosen from your terminal's background, with overrides for every color.
+- **Settings dialog:** theme, icons, image format, Rex server and more, applied without a restart.
 - **Vim-style copy mode:** scrollback navigation, search (`/` / `?`), char/line/block visual selection, OSC 52 and native clipboard yanking.
 - **Multi-host & floating layers:** attach to local Unix sockets or remote WebSocket Rex servers, manage tiled splits and floating layers, and restore your last viewed session/window on restart.
 
@@ -65,6 +66,7 @@ tui-rex --check                # validate configuration and keymap
 | New Tab / Prev / Next | `Ctrl+Shift+T` / `Ctrl+Shift+PageUp` / `Ctrl+Shift+PageDown` |
 | New Session | `Ctrl+Shift+N` |
 | Toggle Sidebar | `Ctrl+Shift+B` |
+| Settings | `Ctrl+,` |
 | Detach | `Ctrl+Shift+Q` |
 
 Every other action is in the command palette. Right-click a pane, tab or session for its own actions.
@@ -72,7 +74,7 @@ Every other action is in the command palette. Right-click a pane, tab or session
 ### Terminal setup
 
 - **Shortcut does nothing:** many terminals use `Ctrl+Shift+T/N/W/P` themselves (kitty, Ghostty on Linux, GNOME Terminal, Konsole), and those keys never reach `tui-rex`. Unbind them in the terminal, or pick other keys in `[keys]`.
-- **No kitty keyboard protocol:** `Ctrl+Shift` shortcuts with a letter or Space are turned off, because the terminal sends them the same way as without Shift. Use `Alt+Shift+P` or the `⌘ Commands` button to open the palette.
+- **No kitty keyboard protocol:** `Ctrl+Shift` shortcuts with a letter or Space are turned off, because the terminal sends them the same way as without Shift. `Ctrl+,` doesn't arrive at all. Use `Alt+Shift+P` or the `⌘ Commands` button to open the palette.
 - **Inside tmux:** add `set -g extended-keys on` and `set -g extended-keys-format csi-u` to `tmux.conf`.
 
 - **Terminal title:** `tui-rex` sets it while running and restores it on exit. Set `terminal_title = false` to leave it alone.
@@ -93,6 +95,8 @@ The Rex server decides who may connect. If you see "Access Denied", change that 
 The activity badges come from programs that report their status to Rex with OSC 7501, such as [Pi](https://github.com/earendil-works/pi). For other programs, `tui-rex` shows the running process, bells, progress (OSC 9;4) and desktop notifications.
 
 ## Configuration
+
+Press `Ctrl+,` or click `⚙` in the status bar to change the common settings. Changes apply at once, including switching to another Rex server, and are saved to the config file without touching the rest of it.
 
 `tui-rex` reads `~/.config/tui-rex/config.toml` (or `$XDG_CONFIG_HOME/tui-rex/config.toml`). All settings are optional; `tui-rex --print-config` shows every setting and its value, and `tui-rex --check` reports mistakes.
 

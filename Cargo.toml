@@ -27,6 +27,7 @@ socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["rt", "net", "time", "macros", "sync", "fs", "io-util", "process", "signal"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 toml = "0.8"
+toml_edit = "0.22"
 url = "2"
 
 [dev-dependencies]

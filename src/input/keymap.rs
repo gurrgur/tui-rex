@@ -118,11 +118,11 @@ impl Chord {
     }
 
     /// Without the kitty protocol a `ctrl+shift+<char>` press is the same byte as `ctrl+<char>`,
-    /// so binding it would steal the plain ctrl chord from the pane.
+    /// so binding it would steal the plain ctrl chord from the pane. `ctrl+,` arrives as `,`.
     pub fn needs_kitty(&self) -> bool {
-        self.mods
-            .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
-            && matches!(self.code, KeyCode::Char(_))
+        self.mods.contains(KeyModifiers::CONTROL)
+            && (self.mods.contains(KeyModifiers::SHIFT) && matches!(self.code, KeyCode::Char(_))
+                || matches!(self.code, KeyCode::Char(',' | '.' | ';' | '\'' | '=')))
     }
 
     pub fn label(&self) -> String {

@@ -172,6 +172,14 @@ pub struct PaletteRowSlot {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsRowSlot {
+    pub setting: crate::settings::Setting,
+    pub rect: Rect,
+    /// Clickable parts, first match wins; the rest of the row is the label.
+    pub controls: Vec<(crate::input::settings::Part, Rect)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextMenuRowSlot {
     pub index: usize,
     pub rect: Rect,
@@ -231,8 +239,12 @@ pub struct ComputedLayout {
     /// Status-bar count of panes needing attention; clicking it jumps to the next one.
     pub attention_btn: Option<Rect>,
     pub palette_rows: Vec<PaletteRowSlot>,
-    /// Scrollbar geometry for the command palette when its rows overflow the visible list.
-    pub palette_scrollbar: Option<PaletteScrollbarSlot>,
+    pub settings_rect: Option<Rect>,
+    pub settings_rows: Vec<SettingsRowSlot>,
+    /// Status-bar button opening the settings dialog.
+    pub settings_btn: Option<Rect>,
+    /// Scrollbar of the open palette or settings dialog, when its rows overflow the visible list.
+    pub list_scrollbar: Option<ListScrollbarSlot>,
     /// First visible row of the palette / context menu in this frame (fed back to the router so
     /// hovering never re-scrolls the list under the pointer).
     pub overlay_scroll: usize,
@@ -246,9 +258,9 @@ pub struct ComputedLayout {
     pub context_menu_rows: Vec<ContextMenuRowSlot>,
 }
 
-/// Scrollbar track and row counts for the command palette list.
+/// Scrollbar track and row counts of a dialog's list.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PaletteScrollbarSlot {
+pub struct ListScrollbarSlot {
     pub track: Rect,
     pub total_rows: usize,
     pub visible_rows: usize,

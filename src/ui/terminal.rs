@@ -201,7 +201,7 @@ pub fn draw_workspace(
                 layout.viewport_rect,
                 "Access Denied",
                 &format!(
-                    "Host `{}` refused this client.\n\n{}\n\nCheck on that host that this device may connect.\n\nPress `r` to retry or {leave}.",
+                    "Host `{}` refused this client.\n\n{}\n\nCheck on that host that this device may connect.\n\nPress `r` to retry, `s` for settings or {leave}.",
                     sanitize_label(&snap.host_label, 48),
                     sanitize_label(err, 200),
                 ),
@@ -213,7 +213,7 @@ pub fn draw_workspace(
                 layout.viewport_rect,
                 "Cannot Connect",
                 &format!(
-                    "{}\n\nEndpoint: {}\n\nRetrying automatically. Press `r` to retry now or {leave}.",
+                    "{}\n\nEndpoint: {}\n\nRetrying automatically. Press `r` to retry now, `s` for settings or {leave}.",
                     sanitize_label(err, 240),
                     sanitize_label(&snap.endpoint, 120)
                 ),
@@ -225,7 +225,7 @@ pub fn draw_workspace(
                 layout.viewport_rect,
                 "No Rex Server Available",
                 &format!(
-                    "{}\n\nEndpoint: {}\n\nPress `r` to retry or {leave}.",
+                    "{}\n\nEndpoint: {}\n\nPress `r` to retry, `s` for settings or {leave}.",
                     sanitize_label(err, 240),
                     sanitize_label(&snap.endpoint, 120)
                 ),
@@ -995,7 +995,7 @@ fn focused_pane_context(snap: &HostSnapshot, width: usize) -> Option<String> {
 }
 
 /// `path` with `$HOME` as `~`, or only its last two folders when longer than `max` cells.
-pub(crate) fn display_path(path: &str, max: usize) -> String {
+pub fn display_path(path: &str, max: usize) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
     let home = home.trim_end_matches('/');
     let full = match path.strip_prefix(home) {
@@ -1029,7 +1029,12 @@ fn draw_status_bar(
         f.buffer_mut()
             .set_string(btn.x, btn.y, &btn_text, theme().button());
         layout.palette_btns.push(btn);
-        Rect::new(full.x, full.y, full.width - btn_w, 1)
+        let gear = Rect::new(btn.x - 3, full.y, 3, 1);
+        let glyph = format!(" {} ", cfg.icons.settings());
+        f.buffer_mut()
+            .set_string(gear.x, gear.y, glyph, theme().button());
+        layout.settings_btn = Some(gear);
+        Rect::new(full.x, full.y, full.width - btn_w - 3, 1)
     } else {
         full
     };

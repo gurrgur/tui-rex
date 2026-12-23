@@ -1,12 +1,16 @@
 use crate::{
     commands::{Command, Target, resolve_block, resolve_window, target_exists},
     input::keymap::Keymap,
-    input::palette::{self, Dest, PaletteEntry},
+    input::{
+        palette::{self, Dest, PaletteEntry},
+        settings::{Part, SettingsContext, SettingsDialog, SettingsRequest},
+    },
     rex::{
         activity::GotoFilter,
         host::{HostCommand, HostSnapshot, ScrollAction, YankScope},
         prompt::{RexPromptAnswer, RexPromptItem, RexPromptKind},
     },
+    settings::Setting,
     ui::{
         layout::{NavDirection, find_resize_border},
         terminal::sanitize_label,
@@ -112,6 +116,7 @@ pub enum UiMode {
         follow_selection: bool,
         dest: Option<Dest>,
     },
+    Settings(Box<SettingsDialog>),
     Prompt {
         kind: PromptKind,
         input: String,
@@ -144,10 +149,16 @@ impl UiMode {
             self,
             Self::ContextMenu { .. }
                 | Self::Palette { .. }
+                | Self::Settings(_)
                 | Self::Prompt { .. }
                 | Self::Confirm { .. }
                 | Self::RexPrompt { .. }
         )
+    }
+
+    /// Dialogs with a list that the wheel and a scrollbar move.
+    pub fn has_scroll_list(&self) -> bool {
+        matches!(self, Self::Palette { .. } | Self::Settings(_))
     }
 
     pub fn chip_label(&self) -> Option<&'static str> {
@@ -157,6 +168,7 @@ impl UiMode {
             Self::Copy { .. } => Some("COPY"),
             Self::ContextMenu { .. } => Some("MENU"),
             Self::Palette { .. } => Some("PALETTE"),
+            Self::Settings(_) => Some("SETTINGS"),
             Self::Prompt { .. } => Some("PROMPT"),
             Self::Confirm { .. } => Some("CONFIRM"),
             Self::RexPrompt { .. } => Some("REX PROMPT"),
@@ -247,6 +259,8 @@ pub enum InputAction {
 pub struct InputRouter {
     keymap: Keymap,
     close_confirm: String,
+    settings: SettingsContext,
+    settings_request: Option<SettingsRequest>,
     mode: UiMode,
     kitty_enhanced: bool,
     /// Normalized keys whose press was forwarded to the pane; prevents leaking Release events for
@@ -259,6 +273,8 @@ impl InputRouter {
         Self {
             keymap: Keymap::default(),
             close_confirm,
+            settings: SettingsContext::default(),
+            settings_request: None,
             mode: UiMode::Terminal,
             kitty_enhanced,
             forwarded_presses: HashSet::new(),
@@ -274,33 +290,77 @@ impl InputRouter {
         &self.mode
     }
 
-    /// Scroll the palette viewport by `delta` rows without moving the selection.
-    pub fn scroll_palette(&mut self, delta: isize, max_scroll: usize) -> bool {
-        let UiMode::Palette {
-            scroll,
-            follow_selection,
-            ..
-        } = &mut self.mode
-        else {
-            return false;
-        };
-        let next = (*scroll as isize + delta).clamp(0, max_scroll as isize) as usize;
-        if next == *scroll {
-            return false;
+    /// Take over changed settings; an open dialog shows them.
+    pub fn set_settings(&mut self, context: SettingsContext) {
+        self.close_confirm
+            .clone_from(&context.config.ui.close_confirm);
+        if let UiMode::Settings(dialog) = &mut self.mode {
+            dialog.context = context.clone();
         }
-        *scroll = next;
-        *follow_selection = false;
-        true
+        self.settings = context;
     }
 
-    /// Jump the palette viewport to `top` without moving the selection (scrollbar click/drag).
-    pub fn set_palette_scroll(&mut self, top: usize, max_scroll: usize) -> bool {
-        let UiMode::Palette {
-            scroll,
-            follow_selection,
-            ..
-        } = &mut self.mode
-        else {
+    /// The open settings dialog.
+    pub fn settings_dialog(&mut self) -> Option<&mut SettingsDialog> {
+        match &mut self.mode {
+            UiMode::Settings(dialog) => Some(dialog),
+            _ => None,
+        }
+    }
+
+    /// What the settings dialog wants done since the last call.
+    pub fn take_settings_request(&mut self) -> Option<SettingsRequest> {
+        self.settings_request.take()
+    }
+
+    pub fn open_settings(&mut self) -> InputAction {
+        self.mode = UiMode::Settings(Box::new(SettingsDialog::new(self.settings.clone())));
+        InputAction::ModeChanged
+    }
+
+    pub fn click_setting(&mut self, setting: Setting, part: Part) {
+        if let UiMode::Settings(dialog) = &mut self.mode {
+            self.settings_request = dialog.click(setting, part);
+        }
+    }
+
+    fn handle_settings_key(&mut self, event: KeyEvent) -> InputAction {
+        let UiMode::Settings(dialog) = &mut self.mode else {
+            return InputAction::None;
+        };
+        let toggles = self.keymap.lookup(&event) == Some(Command::ViewSettings);
+        if toggles || (event.code == KeyCode::Esc && dialog.editing.is_none()) {
+            self.mode = UiMode::Terminal;
+        } else {
+            self.settings_request = dialog.handle_key(event);
+        }
+        InputAction::ModeChanged
+    }
+
+    fn list_scroll_mut(&mut self) -> Option<(&mut usize, &mut bool)> {
+        match &mut self.mode {
+            UiMode::Palette {
+                scroll,
+                follow_selection,
+                ..
+            } => Some((scroll, follow_selection)),
+            UiMode::Settings(d) => Some((&mut d.scroll, &mut d.follow_selection)),
+            _ => None,
+        }
+    }
+
+    /// Scroll the open list by `delta` rows without moving the selection.
+    pub fn scroll_list(&mut self, delta: isize, max_scroll: usize) -> bool {
+        let Some((scroll, _)) = self.list_scroll_mut() else {
+            return false;
+        };
+        let top = scroll.saturating_add_signed(delta);
+        self.set_list_scroll(top, max_scroll)
+    }
+
+    /// Jump the open list to `top` without moving the selection (scrollbar click/drag).
+    pub fn set_list_scroll(&mut self, top: usize, max_scroll: usize) -> bool {
+        let Some((scroll, follow_selection)) = self.list_scroll_mut() else {
             return false;
         };
         let next = top.min(max_scroll);
@@ -584,6 +644,7 @@ impl InputRouter {
                 ..
             }
             | UiMode::ContextMenu { scroll, .. } => *scroll = top,
+            UiMode::Settings(d) if d.follow_selection => d.scroll = top,
             _ => {}
         }
     }
@@ -863,6 +924,7 @@ impl InputRouter {
             }
             Command::ViewToggleSidebar => InputAction::ToggleSidebar,
             Command::ViewToggleAgents => InputAction::ToggleAgents,
+            Command::ViewSettings => self.open_settings(),
             Command::HostRetry => InputAction::Retry,
             Command::HostDetach => InputAction::Detach,
         }
@@ -938,6 +1000,10 @@ impl InputRouter {
                 let at = (*cursor).min(input.len());
                 input.insert_str(at, &clean);
                 *cursor = at + clean.len();
+                InputAction::ModeChanged
+            }
+            UiMode::Settings(dialog) => {
+                dialog.paste(text);
                 InputAction::ModeChanged
             }
             UiMode::Palette {
@@ -1037,6 +1103,8 @@ impl InputRouter {
             let on_remote = snap.on_remote_host();
             match event.code {
                 KeyCode::Char('r') | KeyCode::Char('R') => return InputAction::Retry,
+                // A wrong server address is fixed there.
+                KeyCode::Char('s') | KeyCode::Char('S') => return self.open_settings(),
                 KeyCode::Esc if on_remote => return InputAction::ReturnToPrimaryHost,
                 KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Esc if !on_remote => {
                     return InputAction::Detach;
@@ -1058,6 +1126,7 @@ impl InputRouter {
             UiMode::Copy { .. } => self.handle_copy_key(event, snap),
             UiMode::ContextMenu { .. } => self.handle_context_menu_key(event, snap),
             UiMode::Palette { .. } => self.handle_palette_key(event, snap),
+            UiMode::Settings(_) => self.handle_settings_key(event),
             UiMode::Prompt { .. } => self.handle_prompt_key(event),
             UiMode::Confirm { .. } => self.handle_confirm_key(event),
             UiMode::RexPrompt { .. } => self.handle_rex_prompt_key(event, snap),
@@ -1633,9 +1702,6 @@ impl InputRouter {
             return InputAction::None;
         };
 
-        let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = event.modifiers.contains(KeyModifiers::ALT);
-
         match event.code {
             KeyCode::Esc => {
                 self.mode = UiMode::Terminal;
@@ -1673,60 +1739,7 @@ impl InputRouter {
                     }
                 };
             }
-            KeyCode::Left => *cursor = prev_grapheme_boundary(input, *cursor),
-            KeyCode::Right => *cursor = next_grapheme_boundary(input, *cursor),
-            KeyCode::Home => *cursor = 0,
-            KeyCode::End => *cursor = input.len(),
-            KeyCode::Backspace => {
-                if *cursor > 0 {
-                    let prev = prev_grapheme_boundary(input, *cursor);
-                    input.drain(prev..*cursor);
-                    *cursor = prev;
-                }
-            }
-            KeyCode::Delete => {
-                if *cursor < input.len() {
-                    let next = next_grapheme_boundary(input, *cursor);
-                    input.drain(*cursor..next);
-                }
-            }
-            KeyCode::Char('a') if ctrl => *cursor = 0,
-            KeyCode::Char('e') if ctrl => *cursor = input.len(),
-            KeyCode::Char('b') if ctrl => *cursor = prev_grapheme_boundary(input, *cursor),
-            KeyCode::Char('f') if ctrl => *cursor = next_grapheme_boundary(input, *cursor),
-            KeyCode::Char('h') if ctrl => {
-                if *cursor > 0 {
-                    let prev = prev_grapheme_boundary(input, *cursor);
-                    input.drain(prev..*cursor);
-                    *cursor = prev;
-                }
-            }
-            KeyCode::Char('d') if ctrl => {
-                if *cursor < input.len() {
-                    let next = next_grapheme_boundary(input, *cursor);
-                    input.drain(*cursor..next);
-                }
-            }
-            KeyCode::Char('u') if ctrl => {
-                input.drain(..*cursor);
-                *cursor = 0;
-            }
-            KeyCode::Char('k') if ctrl => {
-                input.truncate(*cursor);
-            }
-            KeyCode::Char('w') if ctrl => {
-                let start = prev_word_boundary(input, *cursor);
-                input.drain(start..*cursor);
-                *cursor = start;
-            }
-            KeyCode::Char(c) if !ctrl && !alt => {
-                let clean = sanitize_label(&c.to_string(), 4);
-                if !clean.is_empty() {
-                    input.insert_str(*cursor, &clean);
-                    *cursor += clean.len();
-                }
-            }
-            _ => {}
+            _ => edit_text(input, cursor, event),
         }
         InputAction::ModeChanged
     }
@@ -1984,6 +1997,68 @@ fn grapheme_boundaries(s: &str) -> Vec<usize> {
         bounds.push(byte_pos);
     }
     bounds
+}
+
+/// Line editing for text fields: arrows, Home/End, deletion and the usual Ctrl shortcuts.
+pub(crate) fn edit_text(input: &mut String, cursor: &mut usize, event: KeyEvent) {
+    let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = event.modifiers.contains(KeyModifiers::ALT);
+    match event.code {
+        KeyCode::Left => *cursor = prev_grapheme_boundary(input, *cursor),
+        KeyCode::Right => *cursor = next_grapheme_boundary(input, *cursor),
+        KeyCode::Home => *cursor = 0,
+        KeyCode::End => *cursor = input.len(),
+        KeyCode::Backspace => {
+            if *cursor > 0 {
+                let prev = prev_grapheme_boundary(input, *cursor);
+                input.drain(prev..*cursor);
+                *cursor = prev;
+            }
+        }
+        KeyCode::Delete => {
+            if *cursor < input.len() {
+                let next = next_grapheme_boundary(input, *cursor);
+                input.drain(*cursor..next);
+            }
+        }
+        KeyCode::Char('a') if ctrl => *cursor = 0,
+        KeyCode::Char('e') if ctrl => *cursor = input.len(),
+        KeyCode::Char('b') if ctrl => *cursor = prev_grapheme_boundary(input, *cursor),
+        KeyCode::Char('f') if ctrl => *cursor = next_grapheme_boundary(input, *cursor),
+        KeyCode::Char('h') if ctrl => {
+            if *cursor > 0 {
+                let prev = prev_grapheme_boundary(input, *cursor);
+                input.drain(prev..*cursor);
+                *cursor = prev;
+            }
+        }
+        KeyCode::Char('d') if ctrl => {
+            if *cursor < input.len() {
+                let next = next_grapheme_boundary(input, *cursor);
+                input.drain(*cursor..next);
+            }
+        }
+        KeyCode::Char('u') if ctrl => {
+            input.drain(..*cursor);
+            *cursor = 0;
+        }
+        KeyCode::Char('k') if ctrl => {
+            input.truncate(*cursor);
+        }
+        KeyCode::Char('w') if ctrl => {
+            let start = prev_word_boundary(input, *cursor);
+            input.drain(start..*cursor);
+            *cursor = start;
+        }
+        KeyCode::Char(c) if !ctrl && !alt => {
+            let clean = sanitize_label(&c.to_string(), 4);
+            if !clean.is_empty() {
+                input.insert_str(*cursor, &clean);
+                *cursor += clean.len();
+            }
+        }
+        _ => {}
+    }
 }
 
 fn prev_grapheme_boundary(s: &str, idx: usize) -> usize {

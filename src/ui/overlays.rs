@@ -12,7 +12,7 @@ use crate::{
     ui::{
         agents,
         layout::{
-            ComputedLayout, ContextMenuRowSlot, DialogId, PaletteRowSlot, PaletteScrollbarSlot,
+            ComputedLayout, ContextMenuRowSlot, DialogId, ListScrollbarSlot, PaletteRowSlot,
             list_scrollbar_thumb,
         },
         sidebar::state_badge,
@@ -62,6 +62,9 @@ pub fn draw_overlay(
             truecolor,
             layout,
         ),
+        UiMode::Settings(dialog) => {
+            crate::ui::settings::draw_settings(f, total, dialog, hovered_scrollbar, layout)
+        }
         UiMode::ContextMenu {
             title,
             x,
@@ -207,7 +210,7 @@ fn draw_dialog_buttons(
 
 /// First visible row: keep `top` unless `selected` would leave the window, and never scroll past
 /// the end.
-fn keep_visible(top: usize, selected: usize, visible: usize, total: usize) -> usize {
+pub(crate) fn keep_visible(top: usize, selected: usize, visible: usize, total: usize) -> usize {
     let visible = visible.max(1);
     let top = if selected < top {
         selected
@@ -219,7 +222,7 @@ fn keep_visible(top: usize, selected: usize, visible: usize, total: usize) -> us
     top.min(total.saturating_sub(visible))
 }
 
-fn centered_rect(total: Rect, width: u16, height: u16) -> Rect {
+pub(crate) fn centered_rect(total: Rect, width: u16, height: u16) -> Rect {
     let w = width
         .min(total.width.saturating_sub(2))
         .max(10)
@@ -481,7 +484,7 @@ fn draw_palette_overlay(
                 true,
                 theme().bg,
             );
-            layout.palette_scrollbar = Some(PaletteScrollbarSlot {
+            layout.list_scrollbar = Some(ListScrollbarSlot {
                 track,
                 total_rows: rows.len(),
                 visible_rows: list_h,
@@ -1234,7 +1237,7 @@ mod tests {
 
         let (layout, text) = draw(&router, None);
         let sb = layout
-            .palette_scrollbar
+            .list_scrollbar
             .clone()
             .expect("command list overflows height 14");
         assert!(sb.total_rows > sb.visible_rows);

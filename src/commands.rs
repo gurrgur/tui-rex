@@ -78,6 +78,7 @@ pub enum Command {
     SessionDestroy,
     ViewToggleSidebar,
     ViewToggleAgents,
+    ViewSettings,
     HostRetry,
     HostDetach,
 }
@@ -175,6 +176,7 @@ impl Command {
         Command::SessionDestroy,
         Command::ViewToggleSidebar,
         Command::ViewToggleAgents,
+        Command::ViewSettings,
         Command::HostRetry,
         Command::HostDetach,
     ];
@@ -311,6 +313,7 @@ impl Command {
                 C::View,
                 &[],
             ),
+            Self::ViewSettings => spec("view.settings", "Settings…", C::View, &["ctrl+,"]),
             Self::HostRetry => spec("host.retry", "Retry Connection", C::Host, &[]),
             Self::HostDetach => spec("host.detach", "Detach", C::Host, &["ctrl+shift+q"]),
         }

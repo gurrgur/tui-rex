@@ -1,8 +1,11 @@
+mod live;
+
 use anyhow::Result;
 use clap::Parser;
 use crossterm::event::{Event, EventStream};
 use futures_util::StreamExt;
-use std::{collections::HashMap, io::Write, path::PathBuf, time::Duration};
+use live::LiveSettings;
+use std::{collections::HashMap, io::Write, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tui_rex::{
     commands::{Command, set_chord_labels},
@@ -19,13 +22,11 @@ use tui_rex::{
     },
     state_store::UiStateStore,
     ui::{
-        icons::IconSet,
         kitty_gfx::ImageProtocol,
         layout::{ChromeLayoutConfig, PaneHeaderMode, find_neighbor_block},
         theme::{Theme, set_theme},
         thread::{
-            RenderMailbox, RenderSettings, RenderThread, TerminalGuard, query_cell_px,
-            restore_outer_terminal,
+            RenderMailbox, RenderThread, TerminalGuard, query_cell_px, restore_outer_terminal,
         },
     },
 };
@@ -102,6 +103,7 @@ fn main() -> Result<()> {
 
     let mut persisted = UiStateStore::load_default();
     let endpoint = resolve_endpoint(cli.server.as_deref(), &cfg.connection.default_server)?;
+    let config_path = cli.config.clone().or_else(Config::default_path);
     let truecolor = detect_truecolor();
     let host_name = hostname_label();
     let client_label = format!("tui-rex@{host_name}");
@@ -131,12 +133,6 @@ fn main() -> Result<()> {
         agents_collapsed: persisted.agents_collapsed.unwrap_or(false),
     };
 
-    let primary_label = if endpoint.starts_with("unix://") {
-        host_name.clone()
-    } else {
-        endpoint.clone()
-    };
-
     let mut guard = TerminalGuard::enter(cfg.ui.mouse_capture)?;
     set_theme(Theme::from_config(
         &cfg.theme,
@@ -151,11 +147,22 @@ fn main() -> Result<()> {
     }
     set_chord_labels(keymap.labels());
     let shortcut_specs = keymap.chord_specs();
+    let mut live = LiveSettings {
+        path: config_path,
+        truecolor,
+        host: HostSettings::new(&cfg),
+        host_name,
+        client_label,
+        server_flag: cli.server,
+        endpoint,
+        attempt: None,
+        cfg,
+    };
     let mut manager = HostManager::spawn(
         HostConfig {
             host_id: "local".to_owned(),
-            host_label: primary_label,
-            endpoint: endpoint.clone(),
+            host_label: live.host_label(),
+            endpoint: live.endpoint.clone(),
             autostart: true,
             discover_hosts: true,
             passive: false,
@@ -164,13 +171,13 @@ fn main() -> Result<()> {
             preferred_window,
             shortcut_specs,
             startup_notice: (!warnings.is_empty()).then(|| warnings.join(" · ")),
-            settings: HostSettings::new(&cfg),
-            client_label,
+            settings: Arc::clone(&live.host),
+            client_label: live.client_label.clone(),
         },
         persisted.last_host_id.clone(),
     );
 
-    let settings = render_settings(&cfg, &guard);
+    let settings = live.render(&guard);
     guard.set_kitty_graphics_active(settings.image_protocol == ImageProtocol::Kitty);
 
     let (vp_tx, vp_rx) = mpsc::unbounded_channel::<ViewportUpdate>();
@@ -193,7 +200,7 @@ fn main() -> Result<()> {
         vp_rx,
         render.mailbox(),
         keymap,
-        cfg.ui.close_confirm.clone(),
+        &mut live,
         &mut chrome,
     ));
 
@@ -201,6 +208,7 @@ fn main() -> Result<()> {
     // new host discovery during shutdown (`latest_readonly`). Only persist session/window IDs when
     // viewing the primary host so a remote host's IDs are never fed into primary bootstrap.
     let final_snap = manager.latest_readonly();
+    let endpoint = live.endpoint;
     let endpoint_changed = persisted.last_endpoint.as_deref() != Some(endpoint.as_str());
     persisted.last_endpoint = Some(endpoint);
     persisted.last_host_id = Some(manager.active_host_id().to_owned());
@@ -231,16 +239,6 @@ fn main() -> Result<()> {
     res
 }
 
-fn render_settings(cfg: &Config, guard: &TerminalGuard) -> RenderSettings {
-    RenderSettings {
-        tab_numbers: cfg.ui.tab_numbers,
-        forward_notifications: cfg.ui.forward_notifications,
-        terminal_title: cfg.ui.terminal_title,
-        image_protocol: ImageProtocol::resolve(&cfg.ui.image_protocol, guard.caps()),
-        icons: IconSet::parse(&cfg.ui.icons),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn run_input_loop(
     guard: &mut TerminalGuard,
@@ -248,12 +246,14 @@ async fn run_input_loop(
     mut vp_rx: mpsc::UnboundedReceiver<ViewportUpdate>,
     mailbox: RenderMailbox,
     keymap: Keymap,
-    close_confirm: String,
+    live: &mut LiveSettings,
     chrome: &mut ChromeLayoutConfig,
 ) -> Result<()> {
     let mut current_snap = manager.latest();
     let mut events = EventStream::new();
+    let close_confirm = live.cfg.ui.close_confirm.clone();
     let mut router = InputRouter::new(close_confirm, guard.kitty_enhanced()).with_keymap(keymap);
+    router.set_settings(live.context(guard));
     let mut mouse = MouseController::default();
     let mut preview: Option<(String, String, String)> = None;
 
@@ -266,7 +266,12 @@ async fn run_input_loop(
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(libc::SIGCONT))?;
 
     loop {
+        let mut server_changed = false;
         tokio::select! {
+            result = live.attempt_result() => {
+                server_changed = live.finish_attempt(result, &mut router, guard, manager);
+                mailbox.set_mode(router.mode().clone());
+            }
             snap_opt = manager.next_snapshot() => {
                 let Some(snap) = snap_opt else {
                     break;
@@ -307,6 +312,20 @@ async fn run_input_loop(
                 let _ = guard.resume_after_sigcont();
                 mailbox.resume();
             }
+        }
+
+        if let Some(request) = router.take_settings_request() {
+            server_changed = live.handle(request, &mut router, guard, &mailbox, chrome, manager);
+            mailbox.set_mode(router.mode().clone());
+        }
+        if live.attempt.is_some() && router.settings_dialog().is_none() {
+            // Closing the dialog calls the switch off.
+            live.attempt = None;
+        }
+        if server_changed {
+            current_snap = manager.latest();
+            apply_snapshot(&current_snap, &mut router, &mut mouse, manager, &mailbox);
+            preview = None;
         }
 
         let wanted = router.wanted_preview(&current_snap);

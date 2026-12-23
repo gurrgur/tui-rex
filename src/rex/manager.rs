@@ -90,6 +90,31 @@ impl HostManager {
         }
     }
 
+    /// Leave every host and start over with another primary server.
+    pub fn replace_primary(&mut self, endpoint: String, host_label: String) {
+        let config = HostConfig {
+            endpoint,
+            host_label,
+            preferred_session: None,
+            session_requested: false,
+            preferred_window: None,
+            startup_notice: None,
+            ..self.base_config.clone()
+        };
+        let mut old = std::mem::replace(self, Self::spawn(config, None));
+        // The renderer only takes notifications, copies and frames newer than the last it saw.
+        self.global_notif_seq = old.global_notif_seq;
+        self.global_clipboard_seq = old.global_clipboard_seq;
+        self.merged_frame_seq = old.merged_frame_seq;
+        // It reports pane sizes only when they change, which they may not.
+        let rects = std::mem::take(&mut old.last_pane_rects);
+        self.set_pane_viewports(rects, old.last_cell_px);
+        // Their threads end on their own; waiting for them would freeze the UI.
+        for (_, host) in old.hosts.drain() {
+            let _ = host.handle.into_shutdown_handle();
+        }
+    }
+
     pub fn active_host_id(&self) -> &str {
         &self.active_host_id
     }
