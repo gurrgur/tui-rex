@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/mascot.svg">
-  <img src="assets/mascot-light.svg" alt="tui-rex mascot: a pixel-art T-rex holding a cursor block" width="140" align="right">
+  <img src="assets/mascot-light.svg" alt="tui-rex mascot: a pixel-art T-rex holding a cursor block" width="154" align="right">
 </picture>
 
 A Herdr-inspired terminal user interface client for the [Rex](https://www.superlogical.com/rex) terminal multiplexer.
