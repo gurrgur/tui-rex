@@ -3896,12 +3896,7 @@ async fn run_block_stream(
             }
         };
 
-        let mut bg_img_rx: Option<
-            mpsc::UnboundedReceiver<(
-                Vec<crate::rex::terminal::FramePlacement>,
-                Option<(usize, usize)>,
-            )>,
-        > = None;
+        let mut bg_img_rx: Option<mpsc::UnboundedReceiver<BackgroundImageUpdate>> = None;
         let mut _bg_img_cancel: Option<CancelOnDrop> = None;
 
         loop {
@@ -4022,6 +4017,12 @@ async fn run_block_stream(
     }
 }
 
+/// Decoded placements plus the `(done, total)` image progress.
+type BackgroundImageUpdate = (
+    Vec<crate::rex::terminal::FramePlacement>,
+    Option<(usize, usize)>,
+);
+
 struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
 
 impl Drop for CancelOnDrop {
@@ -4035,13 +4036,7 @@ impl Drop for CancelOnDrop {
 fn spawn_background_image_decoder(
     job: crate::rex::wire::BackgroundImageJob,
     source_id: u64,
-) -> (
-    mpsc::UnboundedReceiver<(
-        Vec<crate::rex::terminal::FramePlacement>,
-        Option<(usize, usize)>,
-    )>,
-    CancelOnDrop,
-) {
+) -> (mpsc::UnboundedReceiver<BackgroundImageUpdate>, CancelOnDrop) {
     let (tx, rx) = mpsc::unbounded_channel();
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancel_bg = Arc::clone(&cancel);

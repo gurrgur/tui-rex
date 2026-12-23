@@ -189,6 +189,9 @@ fn decode_snapshot_slice(bytes: &[u8]) -> Result<Terminal> {
         .context("snapshot decoder returned no terminal")
 }
 
+/// Restored terminal, optional background image decode, and the bytes following the snapshot.
+pub type RestoredSnapshot = (Terminal, Option<BackgroundImageJob>, Vec<u8>);
+
 /// Buffers a `GHOSTSNP\x01\x00` snapshot across arbitrary WebSocket frames, locates the `FINISH`
 /// record (tag 6), restores text+scrollback immediately (stripping Kitty image records when
 /// present), and returns an optional [`BackgroundImageJob`] to decode images off-thread.
@@ -200,10 +203,7 @@ pub struct SnapshotBuffer {
 }
 
 impl SnapshotBuffer {
-    pub fn push(
-        &mut self,
-        chunk: &[u8],
-    ) -> Result<Option<(Terminal, Option<BackgroundImageJob>, Vec<u8>)>> {
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Option<RestoredSnapshot>> {
         ensure!(
             self.bytes.len().saturating_add(chunk.len()) <= MAX_SNAPSHOT_BYTES,
             "snapshot exceeds 256 MiB limit"

@@ -1316,7 +1316,7 @@ fn pane_display_label<'a>(
 ) -> &'a str {
     let terminal = creator == Some(TERMINAL_CREATOR);
     // Rex gives shell blocks the label "shell" even when nobody named the pane.
-    let custom = label.filter(|s| !s.trim().is_empty() && !(terminal && *s == "shell"));
+    let custom = label.filter(|s| !(s.trim().is_empty() || terminal && *s == "shell"));
     custom
         .or(app.filter(|s| !s.trim().is_empty()))
         .or(process.filter(|s| !s.trim().is_empty()))
