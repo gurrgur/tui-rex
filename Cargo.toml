@@ -32,6 +32,10 @@ url = "2"
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 
+[profile.release]
+lto = "thin"
+strip = true
+
 [profile.dev]
 debug = 1
 
