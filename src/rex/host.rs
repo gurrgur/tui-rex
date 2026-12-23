@@ -3167,11 +3167,9 @@ async fn tell_pane_colors(
     wanted: Option<&PaneColors>,
     told: &mut HashMap<String, PaneColors>,
 ) {
-    let open = state.terminal_blocks().count();
-    if told.len() > open {
-        let ids: HashSet<&str> = state.terminal_blocks().map(|(_, b)| b).collect();
-        told.retain(|id, _| ids.contains(id.as_str()));
-    }
+    // A closed pane may come back with undo, and must be told again then.
+    let open: HashSet<&str> = state.terminal_blocks().map(|(_, b)| b).collect();
+    told.retain(|id, _| open.contains(id.as_str()));
     for (session_id, block_id) in state.terminal_blocks() {
         if told.get(block_id) == wanted {
             continue;

@@ -47,6 +47,7 @@ static MOUSE_ENABLED: AtomicBool = AtomicBool::new(false);
 /// The terminal's own title was saved, to be put back on exit.
 static TITLE_SAVED: AtomicBool = AtomicBool::new(false);
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PROBED_CELL_PX: OnceLock<Option<(u16, u16)>> = OnceLock::new();
 static STDOUT_GUARD: OnceLock<Mutex<()>> = OnceLock::new();
 
 thread_local! {
@@ -78,9 +79,13 @@ fn lock_stdout() -> StdoutGuard {
     StdoutGuard(Some(guard))
 }
 
-/// Query outer terminal cell pixel size via `TIOCGWINSZ`, returning `None` if pixel dimensions
-/// are unavailable or zero (common under SSH/tmux/screen).
+/// Query outer terminal cell pixel size via `TIOCGWINSZ`. Where that has no pixel dimensions
+/// (common under SSH/tmux/screen), what the terminal reported at startup.
 pub fn query_cell_px() -> Option<(u16, u16)> {
+    window_cell_px().or_else(|| *PROBED_CELL_PX.get()?)
+}
+
+fn window_cell_px() -> Option<(u16, u16)> {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
     if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 && ws.ws_xpixel > 0 && ws.ws_ypixel > 0 {
@@ -159,6 +164,7 @@ impl TerminalGuard {
             } else {
                 TerminalCaps::default()
             };
+            let _ = PROBED_CELL_PX.set(caps.cell_px);
             let _ = disable_raw_mode();
             (keyboard.unwrap_or(false), caps)
         };
@@ -521,7 +527,7 @@ impl RenderThread {
                             });
                             let cells = drawn
                                 .ok()
-                                .filter(|_| kitty_gfx.needs_cells())
+                                .filter(|_| kitty_gfx.needs_cells(&snap))
                                 .map(|frame| frame.buffer.clone());
                             if let Some(lay) = computed.as_ref() {
                                 let _ = kitty_gfx.sync(

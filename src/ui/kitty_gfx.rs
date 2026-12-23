@@ -26,6 +26,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PROBE_BYTES: usize = 4096;
 const CHUNK_BYTES: usize = 4096;
 const MAX_SIXEL_DIM: u32 = 1920;
+/// Assumed when the terminal doesn't report its cell size.
+const SMALL_CELL_PX: (u16, u16) = (7, 14);
 
 /// What a single startup probe learned about the outer terminal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -35,6 +37,8 @@ pub struct TerminalCaps {
     /// Background colour, which decides between the light and dark theme.
     pub background: Option<(u8, u8, u8)>,
     pub foreground: Option<(u8, u8, u8)>,
+    /// Size of a cell in pixels.
+    pub cell_px: Option<(u16, u16)>,
 }
 
 /// Active image output protocol for the outer terminal.
@@ -65,7 +69,7 @@ impl ImageProtocol {
     }
 }
 
-/// Ask the outer terminal for its colours (OSC 10 and 11), Kitty graphics (`a=q`) and Sixel (DA1 attr
+/// Ask the outer terminal for its colours (OSC 10 and 11), cell size (`CSI 16 t`), Kitty graphics (`a=q`) and Sixel (DA1 attr
 /// `4`) support in a single round-trip. Must be called in raw mode before any stdin reader starts.
 pub fn probe_terminal() -> TerminalCaps {
     let mut out = io::stdout();
@@ -73,7 +77,7 @@ pub fn probe_terminal() -> TerminalCaps {
     // Kitty and Sixel (`;4`) support in one round-trip and never hang on unsupported terminals.
     if out
         .write_all(
-            b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c",
+            b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[c",
         )
         .is_err()
         || out.flush().is_err()
@@ -126,6 +130,7 @@ pub fn probe_terminal() -> TerminalCaps {
             caps.sixel = da1_reports_sixel(params);
             caps.foreground = find_color(&buf, 10);
             caps.background = find_color(&buf, 11);
+            caps.cell_px = find_cell_px(&buf);
             break;
         }
         if buf.len() >= MAX_PROBE_BYTES {
@@ -148,6 +153,15 @@ fn find_color(buf: &[u8], osc: u8) -> Option<(u8, u8, u8)> {
         (digits.len() <= 4 && max > 0).then(|| (value * 255 / max) as u8)
     });
     Some((channels.next()??, channels.next()??, channels.next()??))
+}
+
+/// The cell size in a `CSI 16 t` reply: `\x1b[6;<height>;<width>t`.
+fn find_cell_px(buf: &[u8]) -> Option<(u16, u16)> {
+    let text = String::from_utf8_lossy(buf);
+    let (size, _) = text.split_once("\x1b[6;")?.1.split_once('t')?;
+    let (h, w) = size.split_once(';')?;
+    let (w, h) = (w.parse().ok()?, h.parse().ok()?);
+    (w > 0 && h > 0).then_some((w, h))
 }
 
 fn find_da1_params(buf: &[u8]) -> Option<&[u8]> {
@@ -203,6 +217,8 @@ pub struct KittyGraphicsRenderer {
     last_placements: Vec<OuterPlacement>,
     /// Sixel: the cells drawn under `last_placements`.
     last_cells: Vec<(u16, u16, Cell)>,
+    /// Sixel: the cell size `last_placements` were scaled for.
+    last_cell_px: (u16, u16),
 }
 
 impl KittyGraphicsRenderer {
@@ -217,12 +233,15 @@ impl KittyGraphicsRenderer {
             sixel_cache_bytes: 0,
             last_placements: Vec::new(),
             last_cells: Vec::new(),
+            last_cell_px: (0, 0),
         }
     }
 
     /// Whether `sync` needs the drawn cells: Sixel images are pixels in the cells themselves.
-    pub fn needs_cells(&self) -> bool {
+    pub fn needs_cells(&self, snap: &HostSnapshot) -> bool {
         self.protocol == ImageProtocol::Sixel
+            && (!self.last_placements.is_empty()
+                || snap.frames.values().any(|f| !f.placements.is_empty()))
     }
 
     /// Synchronize outer terminal graphics (Kitty or Sixel) with the current rendered frame.
@@ -335,42 +354,46 @@ impl KittyGraphicsRenderer {
                 desired.sort_by_key(|(pl, _)| pl.z);
                 let desired_meta: Vec<_> = desired.iter().map(|(p, _)| p.clone()).collect();
                 let under = cells_under(&desired_meta, cells);
-                if desired_meta == self.last_placements && under == self.last_cells {
+                // Too small beats too large: what spills over isn't cleaned up later, and at the
+                // bottom it scrolls the screen.
+                let cell_px = cell_px
+                    .filter(|&(w, h)| w > 0 && h > 0)
+                    .unwrap_or(SMALL_CELL_PX);
+                if desired_meta == self.last_placements
+                    && under == self.last_cells
+                    && cell_px == self.last_cell_px
+                {
                     // Nothing was drawn over the images, so they are still intact.
                     return Ok(());
                 }
                 // Drawing over a cell is what removes an image from it. ratatui only draws cells
                 // that changed, which leaves the old image in blank ones.
                 let stale = cells_under(&self.last_placements, cells);
+                // The cursor is already where the focused pane wants it.
+                out.write_all(b"\x1b7")?;
                 out.draw(stale.iter().map(|(x, y, cell)| (*x, *y, cell)))?;
-                if !desired.is_empty() {
-                    let (cw, ch) = cell_px
-                        .filter(|&(w, h)| w > 0 && h > 0)
-                        .map(|(w, h)| (u32::from(w), u32::from(h)))
-                        .unwrap_or((8, 16));
-                    out.write_all(b"\x1b7")?;
-                    for (pl, img) in &desired {
-                        let (dst_w, dst_h) = sixel_target_dims(pl.cols, pl.rows, cw, ch);
-                        let cache_key = (
-                            pl.key.clone(),
-                            dst_w,
-                            dst_h,
-                            pl.src_x,
-                            pl.src_y,
-                            pl.src_w,
-                            pl.src_h,
-                        );
-                        if let Some(sixel) =
-                            self.get_or_encode_sixel(cache_key, img, pl, dst_w, dst_h)
-                        {
-                            write!(out, "\x1b[{};{}H", pl.outer_row, pl.outer_col)?;
-                            out.write_all(sixel.as_bytes())?;
-                        }
+                let (cw, ch) = (u32::from(cell_px.0), u32::from(cell_px.1));
+                for (pl, img) in &desired {
+                    let (dst_w, dst_h) = sixel_target_dims(pl.cols, pl.rows, cw, ch);
+                    let cache_key = (
+                        pl.key.clone(),
+                        dst_w,
+                        dst_h,
+                        pl.src_x,
+                        pl.src_y,
+                        pl.src_w,
+                        pl.src_h,
+                    );
+                    if let Some(sixel) = self.get_or_encode_sixel(cache_key, img, pl, dst_w, dst_h)
+                    {
+                        write!(out, "\x1b[{};{}H", pl.outer_row, pl.outer_col)?;
+                        out.write_all(sixel.as_bytes())?;
                     }
-                    out.write_all(b"\x1b8")?;
                 }
+                out.write_all(b"\x1b8")?;
                 self.last_placements = desired_meta;
                 self.last_cells = under;
+                self.last_cell_px = cell_px;
                 Ok(())
             }
         }
@@ -751,6 +774,10 @@ mod tests {
     #[test]
     fn da1_sixel_detection_and_protocol_resolution() {
         assert!(da1_reports_sixel(b"62;1;2;4;22"));
+        assert_eq!(find_cell_px(b"\x1b[6;20;10t\x1b[?62c"), Some((10, 20)));
+        for none in ["\x1b[?62;4c", "\x1b[6;0;0t", "\x1b[6;20t", "\x1b[6;20;10"] {
+            assert_eq!(find_cell_px(none.as_bytes()), None, "{none:?}");
+        }
         for (reply, want) in [
             (
                 "\x1b]11;rgb:1d1d/2020/2121\x1b\\\x1b[?62c",
@@ -844,6 +871,7 @@ mod tests {
     /// character removes them.
     #[derive(Default)]
     struct SixelScreen {
+        cell_px: (u32, u32),
         at: (u16, u16),
         saved: (u16, u16),
         image_cells: BTreeSet<(u16, u16)>,
@@ -851,8 +879,6 @@ mod tests {
     }
 
     impl SixelScreen {
-        const CELL: (u32, u32) = (10, 20);
-
         fn feed(&mut self, out: &str) {
             let mut rest = out;
             while let Some(c) = rest.chars().next() {
@@ -864,7 +890,7 @@ mod tests {
                         let px: u32 = size.next().unwrap().parse().unwrap();
                         px.div_ceil(cell) as u16
                     };
-                    let (w, h) = (cells(Self::CELL.0), cells(Self::CELL.1));
+                    let (w, h) = (cells(self.cell_px.0), cells(self.cell_px.1));
                     for y in 0..h {
                         self.image_cells
                             .extend((0..w).map(|x| (self.at.0 + x, self.at.1 + y)));
@@ -959,59 +985,78 @@ mod tests {
         )
         .unwrap();
         let mut gfx = KittyGraphicsRenderer::new(ImageProtocol::Sixel);
-        let mut screen = SixelScreen::default();
-        // `text` stands on row 6 of the pane, with a wide character, in the image's way.
-        let mut show = |row: Option<i32>, text: &str, overlay: bool| {
-            let cells = term
-                .draw(|f| {
-                    f.buffer_mut().set_string(
-                        content.x + 1,
-                        content.y + 6,
-                        text,
-                        ratatui::style::Style::default(),
-                    )
-                })
-                .unwrap()
-                .buffer
-                .clone();
-            gfx.sync(
-                term.backend_mut(),
-                Some(&cells),
-                &snap_at(row),
-                &layout,
-                Some((10, 20)),
-                overlay,
-                false,
-            )
-            .unwrap();
-            let out = output.0.take();
-            screen.feed(&String::from_utf8(out).unwrap());
-            let visible = row
-                .filter(|_| !overlay)
-                .map_or(0..0, |r| r.max(0)..(r + 4).min(10));
-            let want: BTreeSet<_> = visible
-                .flat_map(|y| (2..8).map(move |x| (content.x + x, content.y + y as u16)))
-                .collect();
-            assert_eq!(
-                screen.image_cells, want,
-                "image at {row:?}, overlay {overlay}"
-            );
-            screen.images_drawn
+        let mut screen = SixelScreen {
+            cell_px: (10, 20),
+            ..Default::default()
         };
+        // `text` stands on row 6 of the pane, with a wide character, in the image's way.
+        let mut reported = Some((10, 20));
+        let mut show =
+            |screen: &mut SixelScreen, reported, row: Option<i32>, text: &str, overlay| {
+                let cells = term
+                    .draw(|f| {
+                        f.buffer_mut().set_string(
+                            content.x + 1,
+                            content.y + 6,
+                            text,
+                            ratatui::style::Style::default(),
+                        );
+                        f.set_cursor_position((9, 8));
+                    })
+                    .unwrap()
+                    .buffer
+                    .clone();
+                gfx.sync(
+                    term.backend_mut(),
+                    Some(&cells),
+                    &snap_at(row),
+                    &layout,
+                    reported,
+                    overlay,
+                    false,
+                )
+                .unwrap();
+                let out = output.0.take();
+                screen.feed(&String::from_utf8(out).unwrap());
+                let visible = row
+                    .filter(|_| !overlay)
+                    .map_or(0..0, |r| r.max(0)..(r + 4).min(10));
+                let want: BTreeSet<_> = visible
+                    .flat_map(|y| (2..8).map(move |x| (content.x + x, content.y + y as u16)))
+                    .collect();
+                assert_eq!(
+                    screen.image_cells, want,
+                    "image at {row:?}, overlay {overlay}"
+                );
+                assert_eq!(screen.at, (9, 8), "the cursor stays where the pane put it");
+                screen.images_drawn
+            };
         // Up through the pane and out at the top, then in from the bottom.
         for row in (-4..=8).rev().chain(-4..=8) {
-            show(Some(row), "日 text", false);
+            show(&mut screen, reported, Some(row), "日 text", false);
         }
-        let before = show(Some(3), "日 text", false);
+        let before = show(&mut screen, reported, Some(3), "日 text", false);
+        let mut drawn = |screen: &mut SixelScreen, reported, text| {
+            show(screen, reported, Some(3), text, false) - before
+        };
         assert_eq!(
-            show(Some(3), "日 text", false),
-            before,
+            drawn(&mut screen, reported, "日 text"),
+            0,
             "unchanged: not sent"
         );
-        assert_eq!(show(Some(3), "日 test", false), before + 1, "text under it");
-        show(Some(3), "日 test", true);
-        show(Some(3), "日 test", false);
-        show(None, "日 test", false);
+        assert_eq!(drawn(&mut screen, reported, "日 test"), 1, "text under it");
+        // The font size changed, but nothing else did.
+        screen.cell_px = (12, 24);
+        reported = Some((12, 24));
+        assert_eq!(drawn(&mut screen, reported, "日 test"), 2, "new cell size");
+        show(&mut screen, reported, Some(3), "日 test", true);
+        show(&mut screen, reported, Some(3), "日 test", false);
+        show(&mut screen, reported, None, "日 test", false);
+        // A small font in a terminal that doesn't say so: nothing spills over.
+        screen.cell_px = (7, 14);
+        for row in (-4..=8).rev() {
+            show(&mut screen, None, Some(row), "日 text", false);
+        }
     }
 
     #[test]
