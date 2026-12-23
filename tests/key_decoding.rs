@@ -170,8 +170,8 @@ fn open_raw_pty() -> (File, File) {
             &mut master,
             &mut slave,
             std::ptr::null_mut(),
-            std::ptr::null(),
-            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         );
         assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
         // Raw before the child starts so no byte goes through the canonical line discipline.
