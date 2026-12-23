@@ -90,6 +90,13 @@ impl HostManager {
         }
     }
 
+    /// Reconnect what is waiting to, and refresh the rest.
+    pub fn retry_all(&self) {
+        for host in self.hosts.values() {
+            host.handle.send(HostCommand::Retry);
+        }
+    }
+
     /// Leave every host and start over with another primary server.
     pub fn replace_primary(&mut self, endpoint: String, host_label: String) {
         let config = HostConfig {

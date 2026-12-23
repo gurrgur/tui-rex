@@ -560,7 +560,9 @@ impl MouseController {
                 .settings_btn
                 .is_some_and(|r| rect_contains(r, col, row))
             {
-                return MouseOutcome::Actions(vec![router.open_settings()]);
+                let mut actions = router.copy_exit_actions();
+                actions.push(router.open_settings());
+                return MouseOutcome::Actions(actions);
             }
             if layout
                 .attention_btn

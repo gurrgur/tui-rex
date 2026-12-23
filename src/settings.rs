@@ -265,8 +265,8 @@ impl Setting {
     }
 }
 
-/// Write one setting to the config file, or remove it (`None`) to go back to the default. Keeps
-/// everything else in the file as it is, comments included.
+/// Write one setting to the config file, or remove its line (`None`) to go back to the default.
+/// Keeps everything else in the file as it is, comments included.
 pub fn save(path: &Path, setting: Setting, value: Option<&Value>) -> Result<()> {
     // Dotfile managers link the config: replace the file, not the link.
     let path = match std::fs::canonicalize(path) {
@@ -279,7 +279,11 @@ pub fn save(path: &Path, setting: Setting, value: Option<&Value>) -> Result<()> 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).context("can't read the config file"),
     };
-    let new = edit(&old, setting, value)?;
+    let mut new = edit(&old, setting, value)?;
+    if old.contains("\r\n") {
+        // toml_edit writes plain newlines.
+        new = new.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
     if new == old {
         return Ok(());
     }
@@ -428,9 +432,16 @@ mod tests {
         let mode = std::fs::metadata(&real).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
 
+        std::fs::write(&real, "# windows\r\n[ui]\r\nicons = \"nerd\"\r\n").unwrap();
+        save(&link, Setting::Icons, Some(&Value::String("ascii".into()))).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&real).unwrap(),
+            "# windows\r\n[ui]\r\nicons = \"ascii\"\r\n"
+        );
+
         std::fs::set_permissions(&real, PermissionsExt::from_mode(0o400)).unwrap();
         let before = std::fs::read_to_string(&real).unwrap();
-        assert!(save(&link, Setting::TabNumbers, None).is_err());
+        assert!(save(&link, Setting::Icons, None).is_err());
         assert_eq!(std::fs::read_to_string(&real).unwrap(), before);
         assert_eq!(
             std::fs::read_dir(real.parent().unwrap()).unwrap().count(),

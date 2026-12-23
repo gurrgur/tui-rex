@@ -68,6 +68,8 @@ pub struct SettingsDialog {
     pub message: Option<Message>,
     /// Address that just failed: submitting it again uses it anyway.
     failed: Option<String>,
+    /// Address being tried, as long as the user hasn't touched the dialog since.
+    waiting: Option<String>,
 }
 
 impl SettingsDialog {
@@ -81,6 +83,7 @@ impl SettingsDialog {
             editing: None,
             message: None,
             failed: None,
+            waiting: None,
         }
     }
 
@@ -139,6 +142,7 @@ impl SettingsDialog {
 
     /// Handle a key other than the ones that close the dialog.
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<SettingsRequest> {
+        self.waiting = None;
         if self.editing.is_some() {
             return self.handle_edit_key(key);
         }
@@ -216,6 +220,7 @@ impl SettingsDialog {
         let force = self.failed.as_deref() == Some(address.as_str());
         self.editing = None;
         self.failed = None;
+        self.waiting = Some(address.clone());
         self.message = Some(Message::Info(format!("Connecting to {address}…")));
         Some(SettingsRequest::Connect { address, force })
     }
@@ -250,6 +255,7 @@ impl SettingsDialog {
         if self.editing.is_some() && setting == self.selected {
             return None;
         }
+        self.waiting = None;
         self.editing = None;
         self.failed = None;
         self.message = None;
@@ -264,6 +270,7 @@ impl SettingsDialog {
     }
 
     pub fn paste(&mut self, text: &str) {
+        self.waiting = None;
         let clean = sanitize_label(text.trim(), 256);
         match &mut self.editing {
             Some((text, cursor)) => {
@@ -276,6 +283,11 @@ impl SettingsDialog {
 
     /// The server didn't answer: back to editing, unless the user moved on.
     pub fn connect_failed(&mut self, address: String, error: &str) {
+        if self.waiting.take().as_ref() != Some(&address) {
+            // Don't take over what they are doing now.
+            self.message = Some(Message::Error(format!("{address}: {error}")));
+            return;
+        }
         self.message = Some(Message::Error(error.to_owned()));
         self.selected = Setting::Server;
         self.follow_selection = true;
@@ -374,6 +386,19 @@ mod tests {
         d.connect_failed("ws://a:1".into(), "refused");
         assert!(d.would_force());
         assert_eq!(press(&mut d, KeyCode::Enter), connect(true));
+
+        // Moving on while it connects: the failure is only reported.
+        d.selected = Setting::Server;
+        d.editing = Some(("ws://a:1".into(), 8));
+        press(&mut d, KeyCode::Enter);
+        type_text(&mut d, "theme");
+        d.connect_failed("ws://a:1".into(), "refused");
+        assert!(d.editing.is_none() && d.query == "theme");
+        assert_eq!(d.selected, Setting::Theme);
+        assert_eq!(d.message, Some(Message::Error("ws://a:1: refused".into())));
+        d.set_query(String::new());
+        d.selected = Setting::Server;
+        d.waiting = Some("ws://a:1".into());
 
         // An edited address is a new attempt.
         d.connect_failed("ws://a:1".into(), "refused");

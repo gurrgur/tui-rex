@@ -156,6 +156,7 @@ fn main() -> Result<()> {
         server_flag: cli.server,
         endpoint,
         attempt: None,
+        unsaved: Vec::new(),
         cfg,
     };
     let mut manager = HostManager::spawn(

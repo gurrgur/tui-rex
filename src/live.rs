@@ -38,6 +38,8 @@ pub struct LiveSettings {
     /// The server in use.
     pub endpoint: String,
     pub attempt: Option<Attempt>,
+    /// Changes that couldn't be saved yet, tried again with the next one.
+    pub unsaved: Vec<(Setting, Option<Value>)>,
 }
 
 /// A connection test before switching servers.
@@ -111,7 +113,12 @@ impl LiveSettings {
                     Ok(cfg) => {
                         self.cfg = cfg;
                         self.apply(guard, mailbox, chrome);
-                        self.save(setting, value.as_ref())
+                        if matches!(setting, Setting::Autostart | Setting::DoneBadges) {
+                            // Hosts otherwise notice at their next event, or never while they
+                            // wait for the user.
+                            manager.retry_all();
+                        }
+                        self.save(setting, value)
                     }
                     Err(err) => Some(format!("{err:#}")),
                 };
@@ -120,6 +127,7 @@ impl LiveSettings {
                 false
             }
             SettingsRequest::Connect { address, force } => {
+                self.attempt = None;
                 let endpoint = match resolve_endpoint(None, &address) {
                     Ok(endpoint) => endpoint,
                     Err(err) => {
@@ -128,7 +136,6 @@ impl LiveSettings {
                     }
                 };
                 if force || endpoint == self.endpoint {
-                    self.attempt = None;
                     return self.use_server(address, endpoint, router, guard, manager);
                 }
                 let result = Box::pin(try_server(
@@ -187,7 +194,7 @@ impl LiveSettings {
         let changed = endpoint != self.endpoint;
         self.endpoint = endpoint;
         self.cfg.connection.default_server.clone_from(&address);
-        let problem = self.save(Setting::Server, Some(&Value::String(address.clone())));
+        let problem = self.save(Setting::Server, Some(Value::String(address.clone())));
         if changed {
             manager.replace_primary(self.endpoint.clone(), self.host_label());
         }
@@ -223,14 +230,20 @@ impl LiveSettings {
     }
 
     /// Returns what went wrong. The change stays in effect until tui-rex exits either way.
-    fn save(&self, setting: Setting, value: Option<&Value>) -> Option<String> {
-        let result = match &self.path {
-            Some(path) => save(path, setting, value),
-            None => Err(anyhow::anyhow!("no home directory")),
-        };
-        result
-            .err()
-            .map(|err| format!("Not saved, only for now: {err:#}"))
+    fn save(&mut self, setting: Setting, value: Option<Value>) -> Option<String> {
+        self.unsaved.retain(|(s, _)| *s != setting);
+        self.unsaved.push((setting, value));
+        let mut problem = None;
+        self.unsaved.retain(|(setting, value)| {
+            let result = match &self.path {
+                Some(path) => save(path, *setting, value.as_ref()),
+                None => Err(anyhow::anyhow!("no home directory")),
+            };
+            let failed = result.is_err();
+            problem = problem.take().or(result.err());
+            failed
+        });
+        problem.map(|err| format!("Not saved, only for now: {err:#}"))
     }
 }
 
