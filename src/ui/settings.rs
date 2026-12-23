@@ -132,13 +132,14 @@ pub fn draw_settings(
             match setting.spec().kind {
                 Kind::Switch => {
                     let on = setting.get(&dialog.context.config).as_bool() == Some(true);
-                    let control = Rect::new(right - 5, y, 5, 1);
-                    let style = if on {
-                        theme().accent_badge()
+                    let control = Rect::new(right - 7, y, 7, 1);
+                    let (knob, color) = if on {
+                        ("━━●", theme().accent)
                     } else {
-                        theme().button()
+                        ("●━━", theme().dim)
                     };
-                    buf.set_string(control.x, y, format!("{label:^5}"), style);
+                    buf.set_string(control.x, y, format!("{label:>3}"), style);
+                    buf.set_string(control.x + 4, y, knob, style.fg(color));
                     slot.controls.push((Part::Value, control));
                 }
                 Kind::Choice(_) | Kind::Number(_) => {
@@ -261,7 +262,8 @@ mod tests {
         for want in [
             "‹ Auto (dark) ›",
             "‹ Auto (Kitty) ›",
-            " off ",
+            "off ●━━",
+            "on ━━●",
             "local",
             "config.toml",
         ] {
