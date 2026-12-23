@@ -39,7 +39,7 @@ use rexrs::api::{
         Area as TerminalArea, BlobRead as TerminalBlobRead, ClipboardRead as TerminalClipboardRead,
         Format as TerminalFormat, Process as TerminalProcess,
         ProgramStatus as TerminalProgramStatus, Pwd as TerminalPwd, Resize as TerminalResize,
-        Size as TerminalSize, Title as TerminalTitle,
+        SetTheme, Size as TerminalSize, Title as TerminalTitle,
     },
 };
 use serde_json::{Value, json};
@@ -48,7 +48,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     thread,
@@ -450,6 +450,17 @@ pub struct HostSettings {
     pub done_badge_ttl_secs: Arc<AtomicU64>,
     pub osc52_clipboard: AtomicBool,
     pub osc52_max_bytes: AtomicUsize,
+    /// What to tell programs in panes about colours; `None` = nothing.
+    pub pane_colors: Mutex<Option<PaneColors>>,
+}
+
+/// Default colours of a pane, as `#rrggbb`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneColors {
+    pub background: String,
+    pub foreground: String,
+    /// `light` or `dark`.
+    pub scheme: &'static str,
 }
 
 impl HostSettings {
@@ -459,6 +470,7 @@ impl HostSettings {
             done_badge_ttl_secs: Arc::default(),
             osc52_clipboard: AtomicBool::default(),
             osc52_max_bytes: AtomicUsize::default(),
+            pane_colors: Mutex::default(),
         };
         out.update(cfg);
         Arc::new(out)
@@ -954,6 +966,7 @@ async fn run_connected_session(
         active_prompt: None,
         preview: None,
     };
+    let mut told_colors: HashMap<String, PaneColors> = HashMap::new();
     let mut preview = PreviewLoader::default();
     preview.set_target(desired_viewports.preview.clone());
     let mut pending_border_resizes: HashMap<BorderKey, PendingBorderResize> = HashMap::new();
@@ -1131,6 +1144,15 @@ async fn run_connected_session(
     let mut focus_history_cursor: Option<u64> = None;
 
     loop {
+        if !*is_passive {
+            let wanted = config
+                .settings
+                .pane_colors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            tell_pane_colors(&mut client, &state, wanted.as_ref(), &mut told_colors).await;
+        }
         let stall_sleep = async {
             match input_queue.next_deadline() {
                 Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
@@ -3131,6 +3153,37 @@ fn stop_all_streams(streams: &mut HashMap<String, ActiveStreamTask>) {
     }
 }
 
+/// Bring every terminal pane that was told something else up to date with `wanted`. Rex applies it
+/// at once, or once this client controls the pane. Doesn't wait for replies.
+async fn tell_pane_colors(
+    client: &mut ControlClient,
+    state: &HostState,
+    wanted: Option<&PaneColors>,
+    told: &mut HashMap<String, PaneColors>,
+) {
+    for (session_id, block_id) in state.terminal_blocks() {
+        if told.get(block_id) == wanted {
+            continue;
+        }
+        // Without arguments it goes back to Rex's own colours.
+        let mut req = SetTheme::new();
+        match wanted {
+            Some(colors) => {
+                req.background = Some(colors.background.clone());
+                req.foreground = Some(colors.foreground.clone());
+                req.scheme = Some(colors.scheme.to_owned());
+                told.insert(block_id.to_owned(), colors.clone());
+            }
+            None => {
+                told.remove(block_id);
+            }
+        }
+        let req = req.on(session_id, block_id);
+        // A send only fails when the connection does, which the caller notices itself.
+        let _ = client.transport().detach(SetTheme::NAME, req).await;
+    }
+}
+
 async fn sync_active_window_resources(
     config: &HostConfig,
     client: &mut ControlClient,
@@ -3700,7 +3753,7 @@ async fn handle_control_event(
                 state.sessions = list.sessions;
             }
             // Queue a lightweight `SessionView` read without attaching to background sessions.
-            if let Some(sid) = ev.payload["session_id"]
+            if let Some(sid) = ev.payload["session"]["session_id"]
                 .as_str()
                 .or(ev.session_id.as_deref())
                 && !state.views.contains_key(sid)

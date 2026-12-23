@@ -159,6 +159,7 @@ fn main() -> Result<()> {
         unsaved: Vec::new(),
         cfg,
     };
+    live.update_hosts(&guard);
     let mut manager = HostManager::spawn(
         HostConfig {
             host_id: "local".to_owned(),

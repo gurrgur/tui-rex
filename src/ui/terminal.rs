@@ -445,7 +445,7 @@ fn draw_dividers(f: &mut RatatuiFrame<'_>, dividers: &[DividerSlot]) {
         return;
     }
     let buf = f.buffer_mut();
-    let style = Style::default().fg(theme().border);
+    let style = Style::default().fg(theme().border).bg(theme().pane_bg);
     // Collect divider bitmasks per cell (1=up, 2=down, 4=left, 8=right) so nested splits draw
     // clean box-drawing tees (`├`, `┤`, `┬`, `┴`) and crosses (`┼`) instead of gaps.
     let mut cells: std::collections::HashMap<(u16, u16), u8> = std::collections::HashMap::new();
@@ -526,7 +526,7 @@ fn draw_scrollbar(
     let track = track.intersection(*buf.area());
     let thumb = frame
         .and_then(|fr| scrollbar_thumb(fr.scrollback_total, fr.scrollback_offset, fr.rows, track));
-    draw_scrollbar_track(buf, track, thumb, expanded, focused, Color::Reset);
+    draw_scrollbar_track(buf, track, thumb, expanded, focused, theme().pane_bg);
 }
 
 pub(crate) fn draw_scrollbar_track(
@@ -820,6 +820,7 @@ fn draw_notice(f: &mut RatatuiFrame<'_>, area: Rect, title: &str, body: &str) {
         return;
     }
     let widget = Paragraph::new(body)
+        .style(Style::default().fg(theme().pane_text).bg(theme().pane_bg))
         .block(
             Block::bordered()
                 .title(title)
@@ -846,9 +847,9 @@ pub(crate) fn draw_terminal_frame(
     let base_bg = if frame.bg_from_program || frame.reverse_colors {
         rgb_to_color(frame.bg, truecolor)
     } else {
-        Color::Reset
+        theme().pane_bg
     };
-    let blank_style = Style::default().fg(Color::Reset).bg(base_bg);
+    let blank_style = Style::default().fg(theme().pane_text).bg(base_bg);
     for y in area.y..area.y + area.height {
         for x in area.x..area.x + area.width {
             if let Some(dst) = buf.cell_mut((x, y)) {
@@ -889,7 +890,7 @@ pub(crate) fn draw_terminal_frame(
             let fg_color = if is_selected {
                 theme().selection_text
             } else if !cell.explicit_fg && !frame.bg_from_program && !frame.reverse_colors {
-                Color::Reset
+                theme().pane_text
             } else {
                 rgb_to_color(cell.fg, truecolor)
             };
@@ -898,7 +899,7 @@ pub(crate) fn draw_terminal_frame(
             } else if cell.explicit_bg || frame.bg_from_program || frame.reverse_colors {
                 rgb_to_color(cell.bg, truecolor)
             } else {
-                Color::Reset
+                theme().pane_bg
             };
 
             let mut style = Style::default().fg(fg_color).bg(bg_color);

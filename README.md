@@ -117,7 +117,9 @@ accent = "#ff8800"         # override any color: "#rrggbb", 0-255 or a name
 
 `auto` uses `dark` or `light` to match the terminal's background, and `terminal` (the terminal's own 16 colors) when the terminal doesn't report it.
 
-Theme colors: `bg`, `text`, `dim`, `border`, `accent`, `active_bg`, `active_text`, `hover_bg`, `row_hover_bg`, `bar_bg`, `bar_text`, `button_bg`, `button_text`, `success`, `warning`, `error`, `badge_text`, `danger_bg`, `danger_text`, `selection_bg`, `selection_text`, `scroll_track`, `scroll_thumb`, `scroll_thumb_focused`, `drop_valid`, `drop_invalid`. They apply to what `tui-rex` draws; programs in panes keep their own colors.
+Theme colors: `bg`, `text`, `dim`, `border`, `accent`, `active_bg`, `active_text`, `hover_bg`, `row_hover_bg`, `bar_bg`, `bar_text`, `button_bg`, `button_text`, `success`, `warning`, `error`, `badge_text`, `danger_bg`, `danger_text`, `pane_bg`, `pane_text`, `selection_bg`, `selection_text`, `scroll_track`, `scroll_thumb`, `scroll_thumb_focused`, `drop_valid`, `drop_invalid`. They apply to what `tui-rex` draws; programs in panes keep their own colors.
+
+Programs that adapt to light and dark, such as Pi, follow the theme too: `tui-rex` tells them the background and text color, at startup and whenever the theme changes. Rex keeps these per pane, so if clients with different themes show the same pane, the one controlling it decides. Set `program_colors = false` to turn this off.
 
 The last viewed server, session and tab are stored in `~/.local/state/tui-rex/state.json` (or `$XDG_STATE_HOME/tui-rex/state.json`).
 

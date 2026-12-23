@@ -56,6 +56,8 @@ pub struct UiConfig {
     pub forward_notifications: bool,
     /// Show the session and what needs attention in the terminal's title.
     pub terminal_title: bool,
+    /// Tell programs in panes whether the theme is light or dark, and its colours.
+    pub program_colors: bool,
 }
 
 impl Default for UiConfig {
@@ -76,6 +78,7 @@ impl Default for UiConfig {
             osc52_max_bytes: 65_536,
             forward_notifications: true,
             terminal_title: true,
+            program_colors: true,
         }
     }
 }

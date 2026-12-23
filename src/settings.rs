@@ -12,6 +12,7 @@ use toml_edit::DocumentMut;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setting {
     Theme,
+    ProgramColors,
     Icons,
     PaneHeaders,
     TabNumbers,
@@ -48,6 +49,7 @@ impl Setting {
     /// Display order; settings of a section are adjacent.
     pub const ALL: &'static [Setting] = &[
         Self::Theme,
+        Self::ProgramColors,
         Self::Icons,
         Self::PaneHeaders,
         Self::TabNumbers,
@@ -82,6 +84,13 @@ impl Setting {
                     ("light", "Light"),
                     ("terminal", "Terminal colors"),
                 ]),
+            ),
+            Self::ProgramColors => spec(
+                "Appearance",
+                "Match programs to theme",
+                "Tells programs in panes, such as pi, if they run on light or dark.",
+                ("ui", "program_colors"),
+                Kind::Switch,
             ),
             Self::Icons => spec(
                 "Appearance",

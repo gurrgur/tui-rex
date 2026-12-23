@@ -8,6 +8,7 @@
 - Switch to another Rex server without restarting, from the settings dialog.
 - Collapsible agents list at the bottom of the sidebar, across all hosts, blocked agents first. Click an agent to go to its pane, or the heading to collapse the list (`view.toggle_agents`).
 - "Go to Pane" shows each pane's folder and what it is doing, and previews the selected pane.
+- Programs in panes are told whether the theme is light or dark, so Pi and others follow it, also while running. Turn it off with "Match programs to theme" in the settings (`program_colors`).
 - Themes: neutral `dark` and `light` palettes, picked from the terminal's background by default. `[theme] name = "terminal"` uses the terminal's own colors, and every color can be overridden.
 - The terminal title shows the session and what needs attention. Turn it off with `terminal_title = false`.
 - The status bar shows the focused pane's folder and scroll position, and counts working agents and panes needing attention. Click the count to jump to the next one.
@@ -22,6 +23,7 @@
 
 ### Fixed
 
+- Sessions created by other clients show their agents and panes without being opened first.
 - Long notices in the status bar are no longer cut off at 48 characters.
 - Under tmux, startup no longer leaves garbage in the pane title.
 

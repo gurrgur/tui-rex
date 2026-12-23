@@ -367,6 +367,18 @@ impl HostState {
         self.reconcile_selection();
     }
 
+    /// `(session, block)` of every known terminal pane, in all sessions.
+    pub fn terminal_blocks(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.views.iter().flat_map(|(sid, view)| {
+            view.windows
+                .iter()
+                .flat_map(|w| &w.layers)
+                .flat_map(|l| &l.blocks)
+                .filter(|b| b.creator_name.as_deref() == Some(TERMINAL_CREATOR))
+                .filter_map(move |b| Some((sid.as_str(), b.block_id.as_deref()?)))
+        })
+    }
+
     /// Return `(session_id, block_id)` pairs needing full hydration in the active session first,
     /// or across all sessions when `all_sessions` is true (e.g., when Goto picker opens).
     pub fn unhydrated_full_blocks(&self, all_sessions: bool) -> Vec<(String, String)> {

@@ -11,7 +11,7 @@ use tui_rex::{
         activity::{BlockedKind, ProgramState, TerminalProgress},
         host::{
             ConnectionStatus, HostCommand, HostConfig, HostHandle, HostSettings, HostSnapshot,
-            YankScope,
+            PaneColors, YankScope,
         },
         transport::{ControlClient, connect_control, default_local_endpoint, default_socket_path},
     },
@@ -895,6 +895,75 @@ async fn run_reconnect_flow(sock: &std::path::Path, session_id: &str) -> Result<
     proxy.abort();
     let _ = std::fs::remove_file(&proxy_path);
     result
+}
+
+/// A session another client creates shows its panes (and so its agents) without being opened, and
+/// they are told the theme's colours.
+#[tokio::test]
+#[ignore = "creates sessions on the local Rex server"]
+async fn live_rex_sessions_created_elsewhere_are_loaded_and_told_colors() {
+    if !default_socket_path().exists() {
+        return;
+    }
+    let endpoint = default_local_endpoint().expect("valid REX_SERVER");
+    let Ok(mut admin) = connect_control(&endpoint, "tui-rex-elsewhere-admin", None).await else {
+        return;
+    };
+    let settings = HostSettings::new(&Config::default());
+    *settings.pane_colors.lock().unwrap() = Some(PaneColors {
+        background: "#ffffff".into(),
+        foreground: "#000000".into(),
+        scheme: "light",
+    });
+    let mut host = HostHandle::spawn(HostConfig {
+        host_id: "local".to_owned(),
+        host_label: "local".to_owned(),
+        endpoint: endpoint.clone(),
+        autostart: false,
+        discover_hosts: false,
+        passive: false,
+        preferred_session: None,
+        session_requested: false,
+        preferred_window: None,
+        shortcut_specs: vec![],
+        startup_notice: None,
+        settings,
+        client_label: "tui-rex-elsewhere-test".to_owned(),
+    });
+    let connected = wait_for(&host, "connection", |s| {
+        s.status == ConnectionStatus::Connected && s.target.is_some()
+    })
+    .await;
+
+    let mut create = Create::new();
+    create.label = Some("tui-rex-elsewhere-test".to_owned());
+    create.initial_windows = vec![CreateInitialWindow::new().layout(Layout::shell())];
+    let session_id = admin.call(create).await.expect("create session").session_id;
+    let result = async {
+        connected?;
+        let snap = wait_for(&host, "its pane", |s| {
+            s.goto_entries.iter().any(|e| e.session_id == session_id)
+        })
+        .await?;
+        let entry = snap
+            .goto_entries
+            .iter()
+            .find(|e| e.session_id == session_id);
+        let block_id = entry.unwrap().block_id.clone();
+        // Opening it brings the pane's state, including its default colours.
+        host.send(HostCommand::SelectSession(session_id.clone()));
+        wait_for(&host, "a white background", |s| {
+            s.frames
+                .get(&block_id)
+                .is_some_and(|f| f.bg == 0xffffff && !f.bg_from_program)
+        })
+        .await
+        .map(|_| ())
+    }
+    .await;
+    host.shutdown();
+    attach_and_destroy(admin, &session_id).await.unwrap();
+    result.unwrap();
 }
 
 /// "Go to Pane" previews panes in tabs that aren't open, which have no live stream.

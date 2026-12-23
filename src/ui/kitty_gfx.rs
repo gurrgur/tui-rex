@@ -30,6 +30,7 @@ pub struct TerminalCaps {
     pub sixel: bool,
     /// Background colour, which decides between the light and dark theme.
     pub background: Option<(u8, u8, u8)>,
+    pub foreground: Option<(u8, u8, u8)>,
 }
 
 /// Active image output protocol for the outer terminal.
@@ -60,14 +61,16 @@ impl ImageProtocol {
     }
 }
 
-/// Ask the outer terminal for its background (OSC 11), Kitty graphics (`a=q`) and Sixel (DA1 attr
+/// Ask the outer terminal for its colours (OSC 10 and 11), Kitty graphics (`a=q`) and Sixel (DA1 attr
 /// `4`) support in a single round-trip. Must be called in raw mode before any stdin reader starts.
 pub fn probe_terminal() -> TerminalCaps {
     let mut out = io::stdout();
     // Query Kitty graphics with an arbitrary ID (31337) and follow with DA1 so we learn both
     // Kitty and Sixel (`;4`) support in one round-trip and never hang on unsupported terminals.
     if out
-        .write_all(b"\x1b]11;?\x1b\\\x1b_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c")
+        .write_all(
+            b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\\x1b_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c",
+        )
         .is_err()
         || out.flush().is_err()
     {
@@ -117,7 +120,8 @@ pub fn probe_terminal() -> TerminalCaps {
         // key read (especially over SSH) and inspect Ps2.. for Sixel (`4`).
         if let Some(params) = find_da1_params(&buf) {
             caps.sixel = da1_reports_sixel(params);
-            caps.background = find_background(&buf);
+            caps.foreground = find_color(&buf, 10);
+            caps.background = find_color(&buf, 11);
             break;
         }
         if buf.len() >= MAX_PROBE_BYTES {
@@ -127,10 +131,10 @@ pub fn probe_terminal() -> TerminalCaps {
     caps
 }
 
-/// The colour in an OSC 11 reply: `\x1b]11;rgb:RRRR/GGGG/BBBB`, with 1 to 4 digits per channel.
-fn find_background(buf: &[u8]) -> Option<(u8, u8, u8)> {
+/// The colour in an OSC 10 or 11 reply: `\x1b]11;rgb:RRRR/GGGG/BBBB`, with 1 to 4 digits per channel.
+fn find_color(buf: &[u8], osc: u8) -> Option<(u8, u8, u8)> {
     let text = String::from_utf8_lossy(buf);
-    let (_, reply) = text.split_once("\x1b]11;rgb")?;
+    let (_, reply) = text.split_once(&format!("\x1b]{osc};rgb"))?;
     // `rgb:` or `rgba:`
     let (_, reply) = reply.split_once(':')?;
     let reply = reply.split(['\x1b', '\x07']).next()?;
@@ -732,7 +736,7 @@ mod tests {
             ("\x1b]11;rgb:\x07", None),
             ("\x1b[?62;4c", None),
         ] {
-            assert_eq!(find_background(reply.as_bytes()), want, "{reply:?}");
+            assert_eq!(find_color(reply.as_bytes(), 11), want, "{reply:?}");
         }
         assert!(
             !da1_reports_sixel(b"4;1;2"),

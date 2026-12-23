@@ -20,7 +20,7 @@ use tui_rex::{
         kitty_gfx::ImageProtocol,
         layout::{ChromeLayoutConfig, PaneHeaderMode},
         terminal::display_path,
-        theme::{Theme, set_theme},
+        theme::{Theme, pane_colors, set_theme},
         thread::{RenderMailbox, RenderSettings, TerminalGuard},
     },
 };
@@ -113,7 +113,13 @@ impl LiveSettings {
                     Ok(cfg) => {
                         self.cfg = cfg;
                         self.apply(guard, mailbox, chrome);
-                        if matches!(setting, Setting::Autostart | Setting::DoneBadges) {
+                        if matches!(
+                            setting,
+                            Setting::Theme
+                                | Setting::ProgramColors
+                                | Setting::Autostart
+                                | Setting::DoneBadges
+                        ) {
                             // Hosts otherwise notice at their next event, or never while they
                             // wait for the user.
                             manager.retry_all();
@@ -208,6 +214,23 @@ impl LiveSettings {
         changed
     }
 
+    /// Hand the hosts their settings. They notice at their next event; see `retry_all`.
+    pub fn update_hosts(&self, guard: &TerminalGuard) {
+        self.host.update(&self.cfg);
+        let caps = guard.caps();
+        let colors = self
+            .cfg
+            .ui
+            .program_colors
+            .then(|| pane_colors(&self.cfg.theme, caps.background, caps.foreground))
+            .flatten();
+        *self
+            .host
+            .pane_colors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = colors;
+    }
+
     fn apply(
         &self,
         guard: &mut TerminalGuard,
@@ -220,7 +243,7 @@ impl LiveSettings {
         {
             set_theme(theme);
         }
-        self.host.update(&self.cfg);
+        self.update_hosts(guard);
         chrome.pane_headers = PaneHeaderMode::parse(&self.cfg.ui.pane_headers);
         chrome.pane_scrollbars = self.cfg.ui.pane_scrollbars;
         mailbox.set_chrome(*chrome);

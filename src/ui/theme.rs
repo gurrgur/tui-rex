@@ -1,7 +1,7 @@
 //! Chrome colours. Every colour tui-rex itself draws is a role here; pane contents keep the
 //! colours their programs chose.
 
-use crate::{config::ThemeConfig, ui::terminal::rgb_to_color};
+use crate::{config::ThemeConfig, rex::host::PaneColors, ui::terminal::rgb_to_color};
 use anyhow::{Result, bail};
 use ratatui::{
     layout::Rect,
@@ -78,6 +78,10 @@ roles! {
     /// Destructive buttons and failure labels.
     danger_bg,
     danger_text,
+    /// Default colours of pane contents. The terminal's own, unless its background contradicts the
+    /// chosen theme.
+    pane_bg,
+    pane_text,
     selection_bg,
     selection_text,
     scroll_track,
@@ -111,6 +115,8 @@ static TERMINAL: Theme = Theme {
     badge_text: Color::Black,
     danger_bg: Color::Indexed(88),
     danger_text: Color::White,
+    pane_bg: Color::Reset,
+    pane_text: Color::Reset,
     selection_bg: Color::LightBlue,
     selection_text: Color::Black,
     scroll_track: Color::Indexed(238),
@@ -142,6 +148,8 @@ const DARK: Theme = Theme {
     badge_text: rgb(0x1d1d20),
     danger_bg: rgb(0xc01c28),
     danger_text: rgb(0xffffff),
+    pane_bg: rgb(0x1d1d20),
+    pane_text: rgb(0xe6e6e8),
     selection_bg: rgb(0x2b4f7d),
     selection_text: rgb(0xffffff),
     scroll_track: rgb(0x3a3a3f),
@@ -171,6 +179,8 @@ const LIGHT: Theme = Theme {
     badge_text: rgb(0xffffff),
     danger_bg: rgb(0xc01c28),
     danger_text: rgb(0xffffff),
+    pane_bg: rgb(0xffffff),
+    pane_text: rgb(0x2e2e33),
     selection_bg: rgb(0xb9d5f7),
     selection_text: rgb(0x1a1a1e),
     scroll_track: rgb(0xdcdce0),
@@ -203,6 +213,10 @@ impl Theme {
             "light" => LIGHT,
             other => bail!("invalid theme.name `{other}` (expected auto|dark|light|terminal)"),
         };
+        if Self::matching(background) == name {
+            theme.pane_bg = Color::Reset;
+            theme.pane_text = Color::Reset;
+        }
         for (role, value) in &cfg.colors {
             let Some(slot) = theme.role_mut(role) else {
                 continue;
@@ -297,6 +311,34 @@ pub fn dialog_block<'a>(title: impl Into<ratatui::widgets::block::Title<'a>>) ->
         .border_style(Style::new().fg(theme().border))
 }
 
+/// Colours programs in panes are told they run on, so they can match a light or dark theme.
+/// `None` when the terminal's colours aren't known.
+pub fn pane_colors(
+    cfg: &ThemeConfig,
+    background: Option<(u8, u8, u8)>,
+    foreground: Option<(u8, u8, u8)>,
+) -> Option<PaneColors> {
+    let theme = Theme::from_config(cfg, true, background).ok()?;
+    let or_terminal = |color, terminal| match color {
+        Color::Rgb(r, g, b) => Some((r, g, b)),
+        _ => terminal,
+    };
+    let bg = or_terminal(theme.pane_bg, background)?;
+    let scheme = Theme::matching(Some(bg));
+    let fallback = if scheme == "light" {
+        (0, 0, 0)
+    } else {
+        (255, 255, 255)
+    };
+    let fg = or_terminal(theme.pane_text, foreground).unwrap_or(fallback);
+    let hex = |(r, g, b)| format!("#{r:02x}{g:02x}{b:02x}");
+    Some(PaneColors {
+        background: hex(bg),
+        foreground: hex(fg),
+        scheme,
+    })
+}
+
 /// Blank `area` for a dialog: whatever is below must not show through.
 pub fn clear_dialog(f: &mut ratatui::Frame<'_>, area: Rect) {
     f.render_widget(Clear, area);
@@ -328,11 +370,46 @@ mod tests {
 
     #[test]
     fn auto_follows_the_terminal_background() {
-        let auto = |bg| Theme::from_config(&cfg("auto", &[]), true, bg).unwrap();
-        assert_eq!(auto(Some((0xff, 0xff, 0xff))), LIGHT);
-        assert_eq!(auto(Some((0xfd, 0xf6, 0xe3))), LIGHT);
-        assert_eq!(auto(Some((0x00, 0x2b, 0x36))), DARK);
-        assert_eq!(auto(None), TERMINAL);
+        let bg = |name, bg| Theme::from_config(&cfg(name, &[]), true, bg).unwrap().bg;
+        assert_eq!(bg("auto", Some((0xff, 0xff, 0xff))), LIGHT.bg);
+        assert_eq!(bg("auto", Some((0xfd, 0xf6, 0xe3))), LIGHT.bg);
+        assert_eq!(bg("auto", Some((0x00, 0x2b, 0x36))), DARK.bg);
+        assert_eq!(bg("auto", None), TERMINAL.bg);
+    }
+
+    /// Programs are told what the user sees behind them.
+    #[test]
+    fn panes_keep_the_terminal_colours_unless_the_theme_contradicts_them() {
+        let navy = Some((0x00, 0x2b, 0x36));
+        let grey = Some((0x83, 0x94, 0x96));
+        let look = |name, bg, fg| {
+            let theme = Theme::from_config(&cfg(name, &[]), true, bg).unwrap();
+            let told = pane_colors(&cfg(name, &[]), bg, fg)
+                .map(|c| (c.background, c.foreground, c.scheme));
+            (theme.pane_bg, told)
+        };
+        let told = |bg: &str, fg: &str, scheme| Some((bg.to_owned(), fg.to_owned(), scheme));
+        for same in ["auto", "dark", "terminal"] {
+            assert_eq!(
+                look(same, navy, grey),
+                (Color::Reset, told("#002b36", "#839496", "dark")),
+                "{same}"
+            );
+        }
+        assert_eq!(
+            look("light", navy, grey),
+            (LIGHT.pane_bg, told("#ffffff", "#2e2e33", "light"))
+        );
+        // The terminal reports nothing: only an explicit theme says what to use.
+        assert_eq!(look("auto", None, None), (Color::Reset, None));
+        assert_eq!(
+            look("dark", None, None),
+            (DARK.pane_bg, told("#1d1d20", "#e6e6e8", "dark"))
+        );
+        assert_eq!(
+            look("auto", Some((255, 255, 255)), None).1,
+            told("#ffffff", "#000000", "light")
+        );
     }
 
     #[test]
@@ -366,6 +443,7 @@ mod tests {
         for (name, t) in [("dark", DARK), ("light", LIGHT)] {
             for (what, fg, bg, min) in [
                 ("text", t.text, t.bg, 4.5),
+                ("pane", t.pane_text, t.pane_bg, 4.5),
                 ("dim", t.dim, t.bg, 4.5),
                 ("accent", t.accent, t.bg, 4.5),
                 ("warning", t.warning, t.bg, 4.5),
