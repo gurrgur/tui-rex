@@ -21,6 +21,7 @@ use tui_rex::{
     ui::{
         icons::IconSet,
         layout::{ChromeLayoutConfig, PaneHeaderMode, find_neighbor_block},
+        theme::{Theme, set_theme},
         thread::{
             RenderMailbox, RenderThread, TerminalGuard, query_cell_px, restore_outer_terminal,
         },
@@ -141,6 +142,7 @@ fn main() -> Result<()> {
         );
     }
     set_chord_labels(keymap.labels());
+    set_theme(Theme::from_config(&cfg.theme, truecolor)?);
     let shortcut_specs = keymap.chord_specs();
     let mut manager = HostManager::spawn(
         HostConfig {

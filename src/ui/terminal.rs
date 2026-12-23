@@ -17,6 +17,7 @@ use crate::{
         overlays::draw_overlay,
         sidebar::{draw_sidebar, state_badge},
         tabs::draw_tab_bar,
+        theme::theme,
     },
 };
 use ratatui::{
@@ -36,14 +37,6 @@ pub struct OuterCursor {
     pub blinking: bool,
     pub shape: CursorShape,
 }
-
-/// The one "active" look shared by the active session row, active tab and focused pane header:
-/// bold white on a deep steel blue. xterm-256 colour 24 (#005f87) is fixed across themes (unlike
-/// the theme's `Blue`, which is often bright) and keeps white text at ~6.9:1 contrast.
-pub const ACTIVE_STYLE: Style = Style::new()
-    .fg(Color::Indexed(231))
-    .bg(Color::Indexed(24))
-    .add_modifier(Modifier::BOLD);
 
 /// Grace period before showing the "Restoring terminal snapshot..." placeholder so fast tab
 /// switches render content directly without a 1-frame flash.
@@ -321,7 +314,7 @@ pub fn draw_workspace(
     if layout.status_bar_rect.height > 0 {
         draw_status_bar(f, &mut layout, snap, mode, cfg);
     }
-    draw_pointer(f, &cfg.pointer, cfg.truecolor, &layout.palette_btns);
+    draw_pointer(f, &cfg.pointer, &layout.palette_btns);
 
     // Overlays draw last and own the outer cursor (e.g., Prompt input bar).
     let overlay_cursor = draw_overlay(
@@ -359,10 +352,10 @@ fn draw_floating_layer(
         .any(|p| focused_block_id == Some(p.block_id.as_str()));
     let border_style = if layer_focused {
         Style::default()
-            .fg(Color::Cyan)
+            .fg(theme().accent)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(theme().dim)
     };
     let title = format!(
         " {} ",
@@ -428,7 +421,7 @@ fn draw_dividers(f: &mut RatatuiFrame<'_>, dividers: &[DividerSlot]) {
         return;
     }
     let buf = f.buffer_mut();
-    let style = Style::default().fg(Color::DarkGray);
+    let style = Style::default().fg(theme().dim);
     // Collect divider bitmasks per cell (1=up, 2=down, 4=left, 8=right) so nested splits draw
     // clean box-drawing tees (`├`, `┤`, `┬`, `┴`) and crosses (`┼`) instead of gaps.
     let mut cells: std::collections::HashMap<(u16, u16), u8> = std::collections::HashMap::new();
@@ -509,7 +502,7 @@ fn draw_scrollbar(
     let track = track.intersection(*buf.area());
     let thumb = frame
         .and_then(|fr| scrollbar_thumb(fr.scrollback_total, fr.scrollback_offset, fr.rows, track));
-    draw_scrollbar_track(buf, track, thumb, expanded, focused);
+    draw_scrollbar_track(buf, track, thumb, expanded, focused, Color::Reset);
 }
 
 pub(crate) fn draw_scrollbar_track(
@@ -518,17 +511,20 @@ pub(crate) fn draw_scrollbar_track(
     thumb: Option<(u16, u16)>,
     expanded: bool,
     focused: bool,
+    bg: Color,
 ) {
-    let (track_color, thumb_color, thumb_glyph) = if focused {
-        (Color::Indexed(240), Color::Indexed(248), "▐")
+    let track_color = theme().scroll_track;
+    let (thumb_color, thumb_glyph) = if focused {
+        (theme().scroll_thumb_focused, "▐")
     } else {
-        (Color::Indexed(237), Color::Indexed(243), "▕")
+        (theme().scroll_thumb, "▕")
     };
     for y in track.y..track.y + track.height {
         let Some(cell) = buf.cell_mut((track.x, y)) else {
             continue;
         };
         cell.reset();
+        cell.set_bg(bg);
         match thumb {
             Some((top, len)) if (top..top + len).contains(&y) => {
                 cell.set_symbol(if expanded { "█" } else { thumb_glyph })
@@ -548,12 +544,7 @@ pub(crate) fn draw_scrollbar_track(
 }
 
 /// Hover highlight and drag preview, drawn over the workspace (below overlays).
-fn draw_pointer(
-    f: &mut RatatuiFrame<'_>,
-    pointer: &PointerUi,
-    truecolor: bool,
-    palette_btns: &[Rect],
-) {
+fn draw_pointer(f: &mut RatatuiFrame<'_>, pointer: &PointerUi, palette_btns: &[Rect]) {
     let buf = f.buffer_mut();
     let area = *buf.area();
     let clip = |r: Rect| r.intersection(area);
@@ -564,7 +555,7 @@ fn draw_pointer(
             if let Some(cell) = buf.cell_mut(p) {
                 let st = cell.style();
                 cell.set_style(if blue {
-                    ACTIVE_STYLE
+                    theme().active()
                 } else {
                     st.add_modifier(Modifier::REVERSED)
                 });
@@ -578,7 +569,11 @@ fn draw_pointer(
         ..
     }) = &pointer.drop
     {
-        let color = if *valid { Color::Cyan } else { Color::Red };
+        let color = if *valid {
+            theme().accent
+        } else {
+            theme().error
+        };
         let r = clip(*rect);
         for p in r.positions() {
             if let Some(cell) = buf.cell_mut(p) {
@@ -586,10 +581,11 @@ fn draw_pointer(
                     cell.set_symbol(if r.width == 1 { "┃" } else { "━" })
                         .set_style(Style::default().fg(color).add_modifier(Modifier::BOLD));
                 } else {
-                    cell.set_bg(rgb_to_color(
-                        if *valid { 0x00465a } else { 0x5a1414 },
-                        truecolor,
-                    ));
+                    cell.set_bg(if *valid {
+                        theme().drop_valid
+                    } else {
+                        theme().drop_invalid
+                    });
                 }
             }
         }
@@ -683,19 +679,19 @@ fn draw_pane_header(
     let buf = f.buffer_mut();
     let state = info.map_or(ProgramState::Idle, |i| i.state);
     let style = if focused {
-        ACTIVE_STYLE
+        theme().active()
     } else {
         match state {
             ProgramState::Blocked => Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
+                .fg(theme().badge_text)
+                .bg(theme().warning)
                 .add_modifier(Modifier::BOLD),
             ProgramState::Error => Style::default()
-                .fg(Color::White)
-                .bg(Color::Red)
+                .fg(theme().alert_text)
+                .bg(theme().error)
                 .add_modifier(Modifier::BOLD),
             ProgramState::Working | ProgramState::Done | ProgramState::Idle => {
-                Style::default().fg(Color::Gray).bg(Color::DarkGray)
+                Style::default().fg(theme().bar_text).bg(theme().button_bg)
             }
         }
     };
@@ -839,14 +835,14 @@ fn draw_terminal_frame(
             let is_selected =
                 sel_range.is_some_and(|(sx, ex)| (rel_x as u16) >= sx && (rel_x as u16) <= ex);
             let fg_color = if is_selected {
-                Color::Black
+                theme().selection_text
             } else if !cell.explicit_fg && !frame.bg_from_program && !frame.reverse_colors {
                 Color::Reset
             } else {
                 rgb_to_color(cell.fg, truecolor)
             };
             let bg_color = if is_selected {
-                Color::LightBlue
+                theme().selection_bg
             } else if cell.explicit_bg || frame.bg_from_program || frame.reverse_colors {
                 rgb_to_color(cell.bg, truecolor)
             } else {
@@ -915,8 +911,8 @@ fn draw_terminal_frame(
                 area.y,
                 &label,
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
+                    .fg(theme().badge_text)
+                    .bg(theme().accent)
                     .add_modifier(Modifier::BOLD),
             );
         }
@@ -974,7 +970,7 @@ fn draw_status_bar(
             btn.x,
             btn.y,
             &btn_text,
-            Style::default().fg(Color::Black).bg(Color::Gray),
+            Style::default().fg(theme().bar_bg).bg(theme().bar_text),
         );
         layout.palette_btns.push(btn);
         Rect::new(full.x, full.y, full.width - btn_w, 1)
@@ -1000,21 +996,25 @@ fn draw_status_bar(
         spans.push(Span::styled(
             format!(" {} ", sanitize_label(&drop.label, 60)),
             Style::default()
-                .fg(Color::Black)
-                .bg(if drop.valid { Color::Cyan } else { Color::Red })
+                .fg(theme().badge_text)
+                .bg(if drop.valid {
+                    theme().accent
+                } else {
+                    theme().error
+                })
                 .add_modifier(Modifier::BOLD),
         ));
     } else if let Some((_, hint)) = &cfg.pointer.hover {
         spans.push(Span::styled(
             format!(" {} ", sanitize_label(hint, 60)),
-            Style::default().fg(Color::Black).bg(Color::Cyan),
+            Style::default().fg(theme().badge_text).bg(theme().accent),
         ));
     } else if let Some(notice) = snap.notice.as_deref() {
         spans.push(Span::styled(
             format!(" {} ", sanitize_label(notice, 48)),
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
+                .fg(theme().badge_text)
+                .bg(theme().warning)
                 .add_modifier(Modifier::BOLD),
         ));
     } else if *mode == UiMode::Terminal
@@ -1027,7 +1027,7 @@ fn draw_status_bar(
     {
         spans.push(Span::styled(
             format!(" {} ", sanitize_label(message, 60)),
-            Style::default().fg(Color::Gray),
+            Style::default().fg(theme().bar_text),
         ));
     } else if !snap.shadowed_bindings.is_empty() && *mode == UiMode::Terminal {
         spans.push(Span::styled(
@@ -1035,7 +1035,7 @@ fn draw_status_bar(
                 " ! tui-rex shortcuts shadow {} rex binding(s): see Commands ",
                 snap.shadowed_bindings.len()
             ),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(theme().warning),
         ));
     }
 
@@ -1086,7 +1086,7 @@ fn draw_status_bar(
         _ => String::new(),
     };
     if spans.is_empty() && !hint.is_empty() {
-        spans.push(Span::styled(hint, Style::default().fg(Color::Gray)));
+        spans.push(Span::styled(hint, Style::default().fg(theme().bar_text)));
     }
 
     // Only show location when the session list isn't visible. Cap it when feedback needs room.
@@ -1109,12 +1109,15 @@ fn draw_status_bar(
         if !location.is_empty() {
             spans.insert(
                 0,
-                Span::styled(format!(" {location} "), Style::default().fg(Color::Gray)),
+                Span::styled(
+                    format!(" {location} "),
+                    Style::default().fg(theme().bar_text),
+                ),
             );
         }
     }
 
-    let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Black));
+    let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(theme().bar_bg));
     f.render_widget(bar, area);
 }
 

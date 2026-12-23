@@ -5,4 +5,5 @@ pub mod overlays;
 pub mod sidebar;
 pub mod tabs;
 pub mod terminal;
+pub mod theme;
 pub mod thread;

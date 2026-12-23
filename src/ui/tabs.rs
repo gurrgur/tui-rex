@@ -9,6 +9,7 @@ use crate::{
         layout::{ComputedLayout, HEADER_BUTTON_W, HeaderButton, MinimizedLayerChipSlot, TabSlot},
         sidebar::{is_dot, state_badge},
         terminal::sanitize_label,
+        theme::theme,
     },
 };
 use ratatui::{
@@ -25,8 +26,8 @@ pub fn status_chips(snap: &HostSnapshot, mode: &UiMode) -> Vec<(String, Style)> 
         chips.push((
             format!(" {chip} "),
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
+                .fg(theme().badge_text)
+                .bg(theme().warning)
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -34,8 +35,8 @@ pub fn status_chips(snap: &HostSnapshot, mode: &UiMode) -> Vec<(String, Style)> 
         chips.push((
             " PROMPT ".to_owned(),
             Style::default()
-                .fg(Color::White)
-                .bg(Color::Magenta)
+                .fg(theme().alert_text)
+                .bg(theme().prompt)
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -43,8 +44,8 @@ pub fn status_chips(snap: &HostSnapshot, mode: &UiMode) -> Vec<(String, Style)> 
         chips.push((
             " ZOOM ".to_owned(),
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(theme().badge_text)
+                .bg(theme().accent)
                 .add_modifier(Modifier::BOLD),
         ));
     }
@@ -52,34 +53,34 @@ pub fn status_chips(snap: &HostSnapshot, mode: &UiMode) -> Vec<(String, Style)> 
         chips.push((
             " INPUT STALLED ".to_owned(),
             Style::default()
-                .fg(Color::White)
-                .bg(Color::Red)
+                .fg(theme().alert_text)
+                .bg(theme().error)
                 .add_modifier(Modifier::BOLD),
         ));
     }
     match &snap.status {
         ConnectionStatus::Stale => chips.push((
             " STALE ".to_owned(),
-            Style::default().fg(Color::Black).bg(Color::Yellow),
+            Style::default().fg(theme().badge_text).bg(theme().warning),
         )),
         ConnectionStatus::Reconnecting(_) => chips.push((
             " RECONNECTING ".to_owned(),
-            Style::default().fg(Color::Black).bg(Color::Yellow),
+            Style::default().fg(theme().badge_text).bg(theme().warning),
         )),
         ConnectionStatus::AccessDenied(_) => chips.push((
             " DENIED ".to_owned(),
             Style::default()
-                .fg(Color::White)
-                .bg(Color::Magenta)
+                .fg(theme().alert_text)
+                .bg(theme().prompt)
                 .add_modifier(Modifier::BOLD),
         )),
         ConnectionStatus::NoServer(_) => chips.push((
             " OFFLINE ".to_owned(),
-            Style::default().fg(Color::White).bg(Color::Red),
+            Style::default().fg(theme().alert_text).bg(theme().error),
         )),
         ConnectionStatus::Connecting => chips.push((
             " CONNECTING ".to_owned(),
-            Style::default().fg(Color::Black).bg(Color::Gray),
+            Style::default().fg(theme().bar_bg).bg(theme().bar_text),
         )),
         ConnectionStatus::Connected => {}
     }
@@ -100,7 +101,7 @@ pub fn draw_tab_bar(
         return;
     }
     let buf = f.buffer_mut();
-    let bar_bg = Style::default().fg(Color::Gray).bg(Color::Black);
+    let bar_bg = Style::default().fg(theme().bar_text).bg(theme().bar_bg);
     for x in area.x..area.x + area.width {
         if let Some(cell) = buf.cell_mut((x, area.y)) {
             cell.reset();
@@ -124,8 +125,8 @@ pub fn draw_tab_bar(
             area.y,
             &text,
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::LightCyan)
+                .fg(theme().badge_text)
+                .bg(theme().accent)
                 .add_modifier(Modifier::BOLD),
         );
         layout.minimized_layer_chips.push(MinimizedLayerChipSlot {
@@ -202,7 +203,9 @@ pub fn draw_tab_bar(
             btn_rect.x,
             btn_rect.y,
             " + ",
-            Style::default().fg(Color::White).bg(Color::DarkGray),
+            Style::default()
+                .fg(theme().button_text)
+                .bg(theme().button_bg),
         );
         layout.new_tab_btn = Some(btn_rect);
     }
@@ -221,22 +224,24 @@ fn color_dot(buf: &mut ratatui::buffer::Buffer, dot: Option<(u16, Color)>, end: 
 
 fn tab_style(active: bool, state: ProgramState, unseen_bell: bool) -> Style {
     if active {
-        return crate::ui::terminal::ACTIVE_STYLE;
+        return theme().active();
     }
     match state {
         ProgramState::Blocked => Style::default()
-            .fg(Color::Black)
-            .bg(Color::Yellow)
+            .fg(theme().badge_text)
+            .bg(theme().warning)
             .add_modifier(Modifier::BOLD),
         ProgramState::Error => Style::default()
-            .fg(Color::White)
-            .bg(Color::Red)
+            .fg(theme().alert_text)
+            .bg(theme().error)
             .add_modifier(Modifier::BOLD),
         ProgramState::Done | ProgramState::Working => {
-            Style::default().fg(Color::Gray).bg(Color::DarkGray)
+            Style::default().fg(theme().bar_text).bg(theme().button_bg)
         }
-        ProgramState::Idle if unseen_bell => Style::default().fg(Color::Yellow).bg(Color::DarkGray),
-        ProgramState::Idle => Style::default().fg(Color::Gray).bg(Color::DarkGray),
+        ProgramState::Idle if unseen_bell => {
+            Style::default().fg(theme().warning).bg(theme().button_bg)
+        }
+        ProgramState::Idle => Style::default().fg(theme().bar_text).bg(theme().button_bg),
     }
 }
 

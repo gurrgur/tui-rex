@@ -1,4 +1,7 @@
-use crate::input::keymap::{KeyBinding, Keymap};
+use crate::{
+    input::keymap::{KeyBinding, Keymap},
+    ui::theme::Theme,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,6 +14,7 @@ use std::{
 pub struct Config {
     pub connection: ConnectionConfig,
     pub ui: UiConfig,
+    pub theme: ThemeConfig,
     pub keys: KeysConfig,
 }
 
@@ -73,6 +77,25 @@ impl Default for UiConfig {
     }
 }
 
+/// `[theme]`: a base theme plus `role = "color"` overrides. Parsed by `Theme::from_config`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ThemeConfig {
+    /// `terminal` (the terminal's own colors), `dark` or `light`.
+    pub name: String,
+    #[serde(flatten)]
+    pub colors: BTreeMap<String, String>,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            name: "terminal".to_owned(),
+            colors: BTreeMap::new(),
+        }
+    }
+}
+
 /// `[keys]`: command id -> chord list. Parsed by `Keymap::from_config`.
 pub type KeysConfig = BTreeMap<String, KeyBinding>;
 
@@ -108,6 +131,7 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.keymap()?;
+        Theme::from_config(&self.theme, true)?;
         if self.ui.sidebar_width < 14 || self.ui.sidebar_width > 50 {
             bail!(
                 "invalid ui.sidebar_width `{}` (expected 14..=50)",
@@ -182,7 +206,8 @@ fn unknown_settings(text: &str) -> Vec<String> {
             continue;
         }
         for key in value.as_table().into_iter().flatten().map(|(k, _)| k) {
-            if !known.contains_key(key) {
+            let role = section == "theme" && Theme::ROLES.contains(&key.as_str());
+            if !known.contains_key(key) && !role {
                 warnings.push(format!("unknown setting `{section}.{key}`"));
             }
         }
@@ -213,12 +238,13 @@ mod tests {
 
     #[test]
     fn unknown_settings_are_reported() {
-        let text = "stray = 1\n[ui]\nsidebar_widht = 30\nicons = \"ascii\"\n[nope]\na = 1\n[keys]\n\"tab.new\" = []\n";
+        let text = "stray = 1\n[ui]\nsidebar_widht = 30\nicons = \"ascii\"\n[nope]\na = 1\n[theme]\naccent = \"cyan\"\nacent = \"cyan\"\n[keys]\n\"tab.new\" = []\n";
         assert_eq!(
             unknown_settings(text),
             [
                 "unknown section `nope`",
                 "unknown setting `stray`",
+                "unknown setting `theme.acent`",
                 "unknown setting `ui.sidebar_widht`",
             ]
         );

@@ -7,6 +7,7 @@ use crate::{
     ui::{
         layout::{ComputedLayout, SidebarHostSlot, SidebarRowSlot},
         terminal::sanitize_label,
+        theme::theme,
     },
 };
 use ratatui::{
@@ -19,13 +20,13 @@ use ratatui::{
 /// one cell everywhere except terminals set to treat ambiguous characters as wide.
 pub fn state_badge(state: ProgramState, unseen_bell: bool) -> (&'static str, Color) {
     match state {
-        ProgramState::Blocked => ("!", Color::Yellow),
-        ProgramState::Error => ("x", Color::Red),
+        ProgramState::Blocked => ("!", theme().warning),
+        ProgramState::Error => ("x", theme().error),
         // Coloured dots: an agent is working (green) / all agents are done (yellow).
-        ProgramState::Working => ("●", Color::Green),
-        ProgramState::Done => ("●", Color::Yellow),
-        ProgramState::Idle if unseen_bell => ("~", Color::Yellow),
-        ProgramState::Idle => ("·", Color::DarkGray),
+        ProgramState::Working => ("●", theme().success),
+        ProgramState::Done => ("●", theme().warning),
+        ProgramState::Idle if unseen_bell => ("~", theme().warning),
+        ProgramState::Idle => ("·", theme().dim),
     }
 }
 
@@ -42,7 +43,7 @@ pub fn draw_sidebar(f: &mut RatatuiFrame<'_>, snap: &HostSnapshot, layout: &mut 
     };
     let buf = f.buffer_mut();
 
-    let bg_style = Style::default().fg(Color::Reset).bg(Color::Reset);
+    let bg_style = theme().base();
     for y in area.y..area.y + area.height {
         for x in area.x..area.x + area.width {
             if let Some(cell) = buf.cell_mut((x, y)) {
@@ -58,10 +59,12 @@ pub fn draw_sidebar(f: &mut RatatuiFrame<'_>, snap: &HostSnapshot, layout: &mut 
         area.y,
         &header_text,
         Style::default()
-            .fg(Color::Cyan)
+            .fg(theme().accent)
             .add_modifier(Modifier::BOLD),
     );
-    let btn_style = Style::default().fg(Color::White).bg(Color::DarkGray);
+    let btn_style = Style::default()
+        .fg(theme().button_text)
+        .bg(theme().button_bg);
     let multi_host = snap.host_groups.len() > 1;
     // `+` on the title creates a session on the active host (per-host `+` when multi-host).
     if !multi_host && area.width >= 12 {
@@ -92,10 +95,10 @@ pub fn draw_sidebar(f: &mut RatatuiFrame<'_>, snap: &HostSnapshot, layout: &mut 
             };
             let hdr_style = {
                 let hdr_color = match &group.status {
-                    ConnectionStatus::AccessDenied(_) => Color::Magenta,
-                    ConnectionStatus::NoServer(_) => Color::Red,
-                    _ if group.active => Color::Cyan,
-                    _ => Color::Gray,
+                    ConnectionStatus::AccessDenied(_) => theme().prompt,
+                    ConnectionStatus::NoServer(_) => theme().error,
+                    _ if group.active => theme().accent,
+                    _ => theme().text,
                 };
                 Style::default().fg(hdr_color).add_modifier(Modifier::BOLD)
             };
@@ -137,7 +140,7 @@ pub fn draw_sidebar(f: &mut RatatuiFrame<'_>, snap: &HostSnapshot, layout: &mut 
     }
 
     if let Some(border_x) = layout.sidebar_border_x {
-        let border_style = Style::default().fg(Color::DarkGray);
+        let border_style = theme().base().fg(theme().dim);
         for y in area.y..area.y + area.height {
             if let Some(cell) = buf.cell_mut((border_x, y)) {
                 cell.reset();
@@ -167,9 +170,9 @@ fn draw_session_row(
     let (glyph, glyph_color) = state_badge(s.state, s.unseen_bell);
     let highlighted = s.active;
     let base_style = if highlighted {
-        crate::ui::terminal::ACTIVE_STYLE
+        theme().active()
     } else {
-        Style::default().fg(Color::White).bg(Color::Reset)
+        Style::default().fg(theme().text).bg(theme().bg)
     };
     for x in row_rect.x..row_rect.x + row_rect.width {
         if let Some(cell) = buf.cell_mut((x, row_y)) {

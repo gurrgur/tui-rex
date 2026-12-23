@@ -16,13 +16,14 @@ use crate::{
         },
         sidebar::state_badge,
         terminal::{OuterCursor, draw_scrollbar_track, sanitize_label},
+        theme::{clear_dialog, theme},
     },
 };
 use ratatui::{
     Frame as RatatuiFrame,
     layout::{Alignment, Rect},
-    style::{Color, Modifier, Style},
-    widgets::{Block, Borders, Clear, Paragraph, Wrap},
+    style::{Modifier, Style},
+    widgets::{Block, Borders, Paragraph, Wrap},
 };
 
 /// Draw any active modal overlay (palette, menu, prompt, confirm) centered over `total`.
@@ -181,22 +182,26 @@ fn draw_dialog_buttons(
     let accept = Rect::new(cancel.right() + 1, y, width, 1);
     let buf = f.buffer_mut();
     for x in area.x + 1..area.right() - 1 {
-        buf[(x, y)].reset();
+        buf[(x, y)].set_symbol(" ").set_style(theme().base());
     }
     buf.set_string(
         cancel.x,
         y,
         " [Cancel] ",
-        Style::default().fg(Color::White).bg(Color::DarkGray),
+        Style::default()
+            .fg(theme().button_text)
+            .bg(theme().button_bg),
     );
     buf.set_string(
         accept.x,
         y,
         format!(" [{label}] "),
         if destructive {
-            Style::default().fg(Color::White).bg(Color::Indexed(88))
+            Style::default()
+                .fg(theme().alert_text)
+                .bg(theme().danger_bg)
         } else {
-            crate::ui::terminal::ACTIVE_STYLE
+            theme().active()
         },
     );
     Some((accept, cancel))
@@ -245,12 +250,12 @@ fn draw_palette_overlay(
     let w = (total.width * 4 / 5).clamp(52, 92);
     let h = (total.height * 4 / 5).clamp(12, 28);
     let area = centered_rect(total, w, h);
-    f.render_widget(Clear, area);
+    clear_dialog(f, area);
 
     let block = Block::default()
         .borders(Borders::ALL)
         .title(palette::title(query, dest))
-        .border_style(Style::default().fg(Color::Cyan));
+        .border_style(Style::default().fg(theme().accent));
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.width < 10 || inner.height < 5 {
@@ -270,7 +275,7 @@ fn draw_palette_overlay(
         inner.x,
         inner.y,
         &shown_query,
-        Style::default().fg(Color::White),
+        Style::default().fg(theme().text),
     );
     let hint = if goto_view {
         format!("[{}] Tab filter · > commands", filter.label())
@@ -281,7 +286,7 @@ fn draw_palette_overlay(
     };
     let hint = sanitize_label(&hint, hint_room);
     let hint_x = inner.x + inner.width.saturating_sub(hint.chars().count() as u16);
-    buf.set_string(hint_x, inner.y, &hint, Style::default().fg(Color::DarkGray));
+    buf.set_string(hint_x, inner.y, &hint, Style::default().fg(theme().dim));
 
     // Reserve the top row for the input and the bottom 2 rows for divider + footer.
     let list_y = inner.y + 1;
@@ -314,12 +319,7 @@ fn draw_palette_overlay(
         } else {
             "No matches."
         };
-        buf.set_string(
-            inner.x + 1,
-            list_y,
-            empty,
-            Style::default().fg(Color::DarkGray),
-        );
+        buf.set_string(inner.x + 1, list_y, empty, Style::default().fg(theme().dim));
     } else if list_h > 0 {
         let max_scroll = rows.len().saturating_sub(list_h);
         let scroll_top = if follow_selection {
@@ -347,7 +347,7 @@ fn draw_palette_overlay(
                     y,
                     format!("▾ {}", sanitize_label(label, list_iw.saturating_sub(2))),
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(theme().accent)
                         .add_modifier(Modifier::BOLD),
                 );
                 continue;
@@ -361,11 +361,11 @@ fn draw_palette_overlay(
             });
             let row_style = if is_sel {
                 Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
+                    .fg(theme().badge_text)
+                    .bg(theme().accent)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::White)
+                Style::default().fg(theme().text)
             };
             for x in row_rect.x..row_rect.x + row_rect.width {
                 if let Some(cell) = buf.cell_mut((x, y)) {
@@ -375,7 +375,7 @@ fn draw_palette_overlay(
             let dim = if is_sel {
                 row_style
             } else {
-                Style::default().fg(Color::DarkGray)
+                Style::default().fg(theme().dim)
             };
             match entry {
                 PaletteEntry::Command {
@@ -466,7 +466,14 @@ fn draw_palette_overlay(
         if has_scrollbar {
             let track = Rect::new(inner.x + list_w, list_y, 1, list_h as u16);
             let thumb = list_scrollbar_thumb(rows.len(), scroll_top, list_h, track);
-            draw_scrollbar_track(buf, track, thumb, hovered_scrollbar == Some(track), true);
+            draw_scrollbar_track(
+                buf,
+                track,
+                thumb,
+                hovered_scrollbar == Some(track),
+                true,
+                theme().bg,
+            );
             layout.palette_scrollbar = Some(PaletteScrollbarSlot {
                 track,
                 total_rows: rows.len(),
@@ -478,7 +485,7 @@ fn draw_palette_overlay(
     for x in inner.x..inner.x + inner.width {
         if let Some(cell) = buf.cell_mut((x, footer_div_y)) {
             cell.set_symbol("─")
-                .set_style(Style::default().fg(Color::DarkGray));
+                .set_style(Style::default().fg(theme().dim));
         }
     }
     let footer_text = match entries.get(sel) {
@@ -511,7 +518,7 @@ fn draw_palette_overlay(
         inner.x,
         footer_y,
         sanitize_label(&footer_text, iw),
-        Style::default().fg(Color::Gray),
+        Style::default().fg(theme().text),
     );
 
     let cursor_x =
@@ -532,13 +539,13 @@ fn draw_prompt_overlay(
     cursor_byte: usize,
 ) -> Option<OuterCursor> {
     let area = prompt_area(total);
-    f.render_widget(Clear, area);
+    clear_dialog(f, area);
 
     let block = Block::default()
         .borders(Borders::ALL)
         .title(format!(" {title} "))
         .title_alignment(Alignment::Center)
-        .border_style(Style::default().fg(Color::Yellow));
+        .border_style(Style::default().fg(theme().warning));
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -572,7 +579,7 @@ fn draw_prompt_overlay(
     let scroll_x = cursor_col.saturating_sub(inner_w.saturating_sub(1));
 
     let buf = f.buffer_mut();
-    let input_style = Style::default().fg(Color::White);
+    let input_style = Style::default().fg(theme().text);
     let mut col_pos: usize = 0;
     for (g, w, _) in graphemes {
         if w == 0 {
@@ -605,12 +612,7 @@ fn draw_prompt_overlay(
 
     if inner.height >= 2 {
         let hint = sanitize_label("Enter: confirm · Esc: cancel", inner_w);
-        buf.set_string(
-            inner.x,
-            inner.y + 1,
-            hint,
-            Style::default().fg(Color::DarkGray),
-        );
+        buf.set_string(inner.x, inner.y + 1, hint, Style::default().fg(theme().dim));
     }
 
     let cx = inner.x
@@ -627,12 +629,12 @@ fn draw_prompt_overlay(
 
 fn draw_confirm_overlay(f: &mut RatatuiFrame<'_>, total: Rect, message: &str) {
     let area = confirm_area(total);
-    f.render_widget(Clear, area);
+    clear_dialog(f, area);
     let block = Block::default()
         .borders(Borders::ALL)
         .title(" Confirm ")
         .title_alignment(Alignment::Center)
-        .border_style(Style::default().fg(Color::Red));
+        .border_style(Style::default().fg(theme().error));
     let mut inner = block.inner(area);
     f.render_widget(block, area);
     if area.width >= 24 && area.height >= 5 {
@@ -692,11 +694,11 @@ fn draw_context_menu(
         h,
     );
 
-    f.render_widget(Clear, area);
+    clear_dialog(f, area);
     let block = Block::default()
         .borders(Borders::ALL)
         .title(format!(" {} ", sanitize_label(title, 20)))
-        .border_style(Style::default().fg(Color::Yellow));
+        .border_style(Style::default().fg(theme().warning));
     let inner = block.inner(area);
     f.render_widget(block, area);
     layout.context_menu_rect = Some(area);
@@ -718,11 +720,11 @@ fn draw_context_menu(
         let is_sel = idx == selected;
         let style = if is_sel {
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Yellow)
+                .fg(theme().badge_text)
+                .bg(theme().warning)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::White).bg(Color::Black)
+            Style::default().fg(theme().text).bg(theme().bg)
         };
         for x in row_rect.x..row_rect.x + row_rect.width {
             if let Some(cell) = buf.cell_mut((x, y)) {
@@ -738,11 +740,7 @@ fn draw_context_menu(
         let text = sanitize_label(&format!(" {}", item.label), iw.saturating_sub(cw));
         buf.set_string(inner.x, y, text, style);
         if cw > 0 && cw < iw {
-            let dim = if is_sel {
-                style
-            } else {
-                style.fg(Color::DarkGray)
-            };
+            let dim = if is_sel { style } else { style.fg(theme().dim) };
             buf.set_string(inner.x + (iw - cw) as u16, y, chord, dim);
         }
     }
@@ -771,12 +769,12 @@ fn draw_rex_prompt_overlay(
     match &prompt.kind {
         RexPromptKind::Input => {
             let area = rex_prompt_area(total, prompt);
-            f.render_widget(Clear, area);
+            clear_dialog(f, area);
             let block = Block::default()
                 .borders(Borders::ALL)
                 .title(title)
                 .title_alignment(Alignment::Center)
-                .border_style(Style::default().fg(Color::Magenta));
+                .border_style(Style::default().fg(theme().prompt));
             let inner = block.inner(area);
             f.render_widget(block, area);
             if inner.width == 0 || inner.height == 0 {
@@ -792,14 +790,14 @@ fn draw_rex_prompt_overlay(
                     inner.x,
                     inner.y,
                     sanitize_label(ph, iw),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme().dim),
                 );
             } else {
                 buf.set_string(
                     inner.x,
                     inner.y,
                     sanitize_label(input, iw),
-                    Style::default().fg(Color::White),
+                    Style::default().fg(theme().text),
                 );
             }
             if let Some(rej) = prompt.rejection.as_deref()
@@ -809,7 +807,7 @@ fn draw_rex_prompt_overlay(
                     inner.x,
                     inner.y + 1,
                     sanitize_label(rej, iw),
-                    Style::default().fg(Color::Red),
+                    Style::default().fg(theme().error),
                 );
             }
             let hint_y = inner.y + inner.height.saturating_sub(1);
@@ -819,7 +817,7 @@ fn draw_rex_prompt_overlay(
                     inner.x,
                     hint_y,
                     sanitize_label(&format!("Enter: {confirm_lbl} · Esc: cancel"), iw),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme().dim),
                 );
             }
             let clamped = cursor.min(input.len());
@@ -837,12 +835,12 @@ fn draw_rex_prompt_overlay(
             items,
         } => {
             let area = rex_prompt_area(total, prompt);
-            f.render_widget(Clear, area);
+            clear_dialog(f, area);
             let block = Block::default()
                 .borders(Borders::ALL)
                 .title(title)
                 .title_alignment(Alignment::Center)
-                .border_style(Style::default().fg(Color::Magenta));
+                .border_style(Style::default().fg(theme().prompt));
             let inner = block.inner(area);
             f.render_widget(block, area);
             if inner.width < 8 || inner.height < 4 {
@@ -864,9 +862,9 @@ fn draw_rex_prompt_overlay(
                 inner.y,
                 sanitize_label(&filter_bar, iw),
                 Style::default().fg(if filter.is_empty() {
-                    Color::DarkGray
+                    theme().dim
                 } else {
-                    Color::Yellow
+                    theme().warning
                 }),
             );
 
@@ -890,7 +888,7 @@ fn draw_rex_prompt_overlay(
                     inner.x,
                     list_y,
                     sanitize_label(&msg, iw),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(theme().dim),
                 );
             } else {
                 for (row_off, (_, item)) in matches.iter().skip(scroll).take(list_h).enumerate() {
@@ -898,11 +896,11 @@ fn draw_rex_prompt_overlay(
                     let is_sel = scroll + row_off == sel;
                     let style = if is_sel {
                         Style::default()
-                            .fg(Color::Black)
-                            .bg(Color::Magenta)
+                            .fg(theme().alert_text)
+                            .bg(theme().prompt)
                             .add_modifier(Modifier::BOLD)
                     } else {
-                        Style::default().fg(Color::White)
+                        Style::default().fg(theme().text)
                     };
                     for x in inner.x..inner.x + inner.width {
                         if let Some(cell) = buf.cell_mut((x, y)) {
@@ -944,9 +942,9 @@ fn draw_rex_prompt_overlay(
                 footer_y,
                 sanitize_label(&footer, iw),
                 Style::default().fg(if prompt.rejection.is_some() {
-                    Color::Red
+                    theme().error
                 } else {
-                    Color::DarkGray
+                    theme().dim
                 }),
             );
             None
