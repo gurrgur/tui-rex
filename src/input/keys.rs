@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long a confirmation ignores accept keys after opening (REDESIGN.md §4).
+/// How long a confirmation ignores accept keys after opening.
 const CONFIRM_ARM_DELAY: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,7 +99,7 @@ pub enum UiMode {
         /// First visible row (synced from the last rendered frame).
         scroll: usize,
     },
-    /// Command palette: `>` commands, goto panes, or a destination picker (REDESIGN.md §4).
+    /// Command palette: `>` commands, goto panes, or a destination picker.
     Palette {
         query: String,
         filter: GotoFilter,
@@ -628,7 +628,7 @@ impl InputRouter {
         InputAction::ModeChanged
     }
 
-    /// Execute a registry command on `target` (REDESIGN.md §2). Commands whose target vanished
+    /// Execute a registry command on `target`. Commands whose target vanished
     /// do nothing.
     pub fn run_command(
         &mut self,

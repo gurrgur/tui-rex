@@ -32,11 +32,11 @@ pub struct ChromeLayoutConfig {
     pub sidebar_width: u16,
     pub sidebar_auto_collapse_cols: u16,
     pub pane_headers: PaneHeaderMode,
-    /// Reserve a scrollbar lane at each pane's right edge (REDESIGN-free herdr parity).
+    /// Reserve a scrollbar lane at each pane's right edge.
     pub pane_scrollbars: bool,
 }
 
-/// Window buttons in a pane header (REDESIGN.md §5.1), left to right.
+/// Window buttons in a pane header, left to right.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeaderButton {
     SplitRight,

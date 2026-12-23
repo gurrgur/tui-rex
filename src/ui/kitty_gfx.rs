@@ -57,7 +57,6 @@ impl ImageProtocol {
 
 /// Probe whether the outer terminal supports Kitty graphics (`a=q`) and/or Sixel (DA1 attr `4`)
 /// in a single round-trip. Must be called in raw mode before any stdin reader starts.
-#[cfg(unix)]
 pub fn probe_graphics_caps() -> GraphicsCaps {
     let mut out = io::stdout();
     // Query Kitty graphics with an arbitrary ID (31337) and follow with DA1 so we learn both
@@ -143,11 +142,6 @@ fn find_da1_params(buf: &[u8]) -> Option<&[u8]> {
 fn da1_reports_sixel(params: &[u8]) -> bool {
     // Ps1 is the conformance class; Sixel (4) only appears in extension attributes Ps2..
     params.split(|&b| b == b';').skip(1).any(|p| p == b"4")
-}
-
-#[cfg(not(unix))]
-pub fn probe_graphics_caps() -> GraphicsCaps {
-    GraphicsCaps::default()
 }
 
 type ImageKey = (String, u64, u32, u64);

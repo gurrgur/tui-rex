@@ -1,4 +1,4 @@
-//! Drop-target resolution for mouse drags (REDESIGN.md §5.3–§5.6). Pure: given what is dragged
+//! Drop-target resolution for mouse drags. Pure: given what is dragged
 //! and where the pointer is, say what releasing there would do and how to preview it.
 
 use crate::{

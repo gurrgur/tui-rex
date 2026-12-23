@@ -234,21 +234,15 @@ async fn run_input_loop(
     let mut router = InputRouter::new(close_confirm, guard.kitty_enhanced()).with_keymap(keymap);
     let mut mouse = MouseController::default();
 
-    #[cfg(unix)]
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    #[cfg(unix)]
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    #[cfg(unix)]
     let mut sigtstp =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(libc::SIGTSTP))?;
-    #[cfg(unix)]
     let mut sigcont =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(libc::SIGCONT))?;
 
     loop {
-        #[cfg(unix)]
         tokio::select! {
             snap_opt = manager.next_snapshot() => {
                 let Some(snap) = snap_opt else {
@@ -290,35 +284,6 @@ async fn run_input_loop(
                 let _ = guard.resume_after_sigcont();
                 mailbox.resume();
             }
-        }
-
-        #[cfg(not(unix))]
-        tokio::select! {
-            snap_opt = manager.next_snapshot() => {
-                let Some(snap) = snap_opt else {
-                    break;
-                };
-                apply_snapshot(&snap, &mut router, &mut mouse, manager, &mailbox);
-                current_snap = snap;
-            }
-            vp_opt = vp_rx.recv() => {
-                if let Some((rects, cell_px)) = vp_opt {
-                    manager.set_pane_viewports(rects, cell_px);
-                }
-            }
-            () = drag_tick(mouse.deadline()) => {
-                mouse.tick(std::time::Instant::now());
-                flush_pointer(&mut mouse, &mailbox);
-            }
-            ev = events.next() => {
-                let Some(Ok(ev)) = ev else {
-                    break;
-                };
-                if handle_crossterm_event(ev, &mut router, &mut mouse, chrome, manager, &mailbox, &mut current_snap) {
-                    break;
-                }
-            }
-            _ = tokio::signal::ctrl_c() => break,
         }
     }
     Ok(())
@@ -517,16 +482,13 @@ async fn drag_tick(deadline: Option<std::time::Instant>) {
 }
 
 fn hostname_label() -> String {
-    #[cfg(unix)]
-    {
-        let mut buf = [0u8; 256];
-        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
-            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            if let Ok(s) = std::str::from_utf8(&buf[..len])
-                && !s.trim().is_empty()
-            {
-                return s.trim().to_owned();
-            }
+    let mut buf = [0u8; 256];
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0 {
+        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        if let Ok(s) = std::str::from_utf8(&buf[..len])
+            && !s.trim().is_empty()
+        {
+            return s.trim().to_owned();
         }
     }
     std::env::var("HOSTNAME")

@@ -1,4 +1,4 @@
-//! Step 0 of REDESIGN.md §3.4: feed recorded terminal byte sequences through crossterm's real
+//! Feed recorded terminal byte sequences through crossterm's real
 //! parser (via a child process reading from a pty) and pin down how tui-rex's chord matcher sees
 //! them. Covers kitty CSI-u with/without alternate keys, tmux `extended-keys-format csi-u`, and
 //! legacy xterm encodings.

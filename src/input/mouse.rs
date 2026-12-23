@@ -21,7 +21,7 @@ const WHEEL_SCROLL_LINES: isize = 3;
 #[derive(Clone, Debug)]
 enum ActiveDrag {
     /// Press on a draggable tab / session / pane title, not yet moved past the threshold;
-    /// releasing here is a click (REDESIGN.md §5.3).
+    /// releasing here is a click.
     Pending {
         source: DragSource,
         origin: (u16, u16),
@@ -1390,7 +1390,7 @@ fn mouse_wire_payload(
 }
 
 /// Menu rows for the enabled `cmds` on `target`, titled for the target's current state.
-/// The pane menu (right-click and the header's menu button), REDESIGN.md §5.2.
+/// The pane menu (right-click and the header's menu button).
 fn pane_menu_items(
     layout: &ComputedLayout,
     snap: &HostSnapshot,
@@ -1476,7 +1476,7 @@ fn header_button_command(b: HeaderButton) -> Command {
     }
 }
 
-/// The button under the pointer and its status-bar hint (REDESIGN.md §5.1, §6).
+/// The button under the pointer and its status-bar hint.
 fn hover_target(
     layout: &ComputedLayout,
     snap: &HostSnapshot,

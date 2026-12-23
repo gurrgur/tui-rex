@@ -1,5 +1,6 @@
-//! Step 0 of REDESIGN.md: pin down the rex server behaviour the mouse redesign relies on.
-//! Each assertion documents one server semantic; a failure means REDESIGN.md §5 needs revisiting.
+//! Pin down the rex server behaviour that mouse drags and tab moves rely on.
+//! Each assertion documents one server semantic; a failure means those
+//! interactions need revisiting.
 //!
 //! Always targets the local unix socket (never `REX_SERVER`), and skips when it is absent or
 //! refuses connections. Every created session is destroyed even when an assertion fails.
@@ -187,6 +188,7 @@ fn api_code<T>(res: rexrs::Result<T>) -> String {
 /// §5.4: an unfocused pane moved into another window of the same session leaves the active
 /// window alone (drag peeking relies on this); emptying a window closes it.
 #[tokio::test]
+#[ignore = "creates sessions on the local Rex server"]
 async fn move_unfocused_block_across_windows() {
     live("tui-rex-cap-move", |mut c, created| async move {
         let sid = two_pane_session(&mut c, &created, "tui-rex-cap-move").await;
@@ -233,6 +235,7 @@ async fn move_unfocused_block_across_windows() {
 /// §5.4: moving the focused pane activates the destination window and keeps it focused, even
 /// when the source window survives.
 #[tokio::test]
+#[ignore = "creates sessions on the local Rex server"]
 async fn move_focused_block_activates_destination() {
     live("tui-rex-cap-move-focused", |mut c, created| async move {
         let sid = two_pane_session(&mut c, &created, "tui-rex-cap-move-focused").await;
@@ -277,6 +280,7 @@ async fn move_focused_block_activates_destination() {
 
 /// §5.4: cross-session pane moves are not possible (blocked on `session.transfer_block`).
 #[tokio::test]
+#[ignore = "creates sessions on the local Rex server"]
 async fn move_block_rejects_cross_session_anchor() {
     live("tui-rex-cap-xsession", |mut c, created| async move {
         let a = two_pane_session(&mut c, &created, "tui-rex-cap-xs-a").await;
@@ -293,6 +297,7 @@ async fn move_block_rejects_cross_session_anchor() {
 
 /// §5.4: the active window is shared session state, so drag peeking must stay client-local.
 #[tokio::test]
+#[ignore = "creates sessions on the local Rex server"]
 async fn focus_window_is_shared_between_clients() {
     live("tui-rex-cap-focus", |mut c, created| async move {
         let mut other = connect("tui-rex-cap-focus-b")
@@ -317,6 +322,7 @@ async fn focus_window_is_shared_between_clients() {
 
 /// §5.6: transferring a session's last window leaves the source session alive and empty.
 #[tokio::test]
+#[ignore = "creates sessions on the local Rex server"]
 async fn transfer_last_window_keeps_source_session() {
     live("tui-rex-cap-transfer", |mut c, created| async move {
         let a = two_pane_session(&mut c, &created, "tui-rex-cap-tr-a").await;
@@ -346,6 +352,7 @@ async fn transfer_last_window_keeps_source_session() {
 /// §5.6: `session.move` inserts immediately before `before_session_id`, the order is global,
 /// the mover must be attached (`conflict` otherwise), and self-targets are `bad_request`.
 #[tokio::test]
+#[ignore = "creates sessions on the local Rex server"]
 async fn session_move_semantics() {
     live("tui-rex-cap-order", |mut c, created| async move {
         let a = two_pane_session(&mut c, &created, "tui-rex-cap-ord-a").await;
@@ -386,6 +393,7 @@ async fn session_move_semantics() {
 }
 
 #[tokio::test]
+#[ignore = "creates sessions on the local Rex server"]
 async fn shell_cwd_option_sets_new_window_and_split_working_directory() {
     use rexrs::api::{BlockMethod, session::NewSplit, terminal};
     live("tui-rex-cap-cwd", |mut c, created| async move {

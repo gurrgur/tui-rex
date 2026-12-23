@@ -78,23 +78,16 @@ fn lock_stdout() -> StdoutGuard {
 /// Query outer terminal cell pixel size via `TIOCGWINSZ`, returning `None` if pixel dimensions
 /// are unavailable or zero (common under SSH/tmux/screen).
 pub fn query_cell_px() -> Option<(u16, u16)> {
-    #[cfg(unix)]
-    {
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
-        if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 && ws.ws_xpixel > 0 && ws.ws_ypixel > 0 {
-            let cw = ws.ws_xpixel / ws.ws_col;
-            let ch = ws.ws_ypixel / ws.ws_row;
-            if cw > 0 && ch > 0 {
-                return Some((cw, ch));
-            }
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
+    if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 && ws.ws_xpixel > 0 && ws.ws_ypixel > 0 {
+        let cw = ws.ws_xpixel / ws.ws_col;
+        let ch = ws.ws_ypixel / ws.ws_row;
+        if cw > 0 && ch > 0 {
+            return Some((cw, ch));
         }
-        None
     }
-    #[cfg(not(unix))]
-    {
-        None
-    }
+    None
 }
 
 /// Global idempotent restore usable from the panic hook, `SIGTSTP`, and normal teardown.

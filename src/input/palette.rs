@@ -1,4 +1,4 @@
-//! Command palette (REDESIGN.md §4): one overlay with three views.
+//! Command palette: one overlay with three views.
 //! - commands (`>` prefix): every enabled registry command with its chord
 //! - goto (no prefix): every pane across hosts and sessions
 //! - destinations: where "Move Pane to…" / "Move Tab to Session…" can send their target

@@ -1,4 +1,4 @@
-//! Prefix-free keymap (REDESIGN.md §3): chords bound to registry commands, built from the
+//! Prefix-free keymap: chords bound to registry commands, built from the
 //! registry defaults plus `[keys]` overrides.
 
 use crate::{commands::Command, input::keys::restore_shift};
@@ -118,7 +118,7 @@ impl Chord {
     }
 
     /// Without the kitty protocol a `ctrl+shift+<char>` press is the same byte as `ctrl+<char>`,
-    /// so binding it would steal the plain ctrl chord from the pane (REDESIGN.md §3.4).
+    /// so binding it would steal the plain ctrl chord from the pane.
     pub fn needs_kitty(&self) -> bool {
         self.mods
             .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)

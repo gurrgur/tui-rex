@@ -76,7 +76,7 @@ impl Default for UiConfig {
     }
 }
 
-/// `[keys]`: command id -> chord list (REDESIGN.md §3.5). Parsed by `Keymap::from_config`.
+/// `[keys]`: command id -> chord list. Parsed by `Keymap::from_config`.
 pub type KeysConfig = BTreeMap<String, KeyBinding>;
 
 impl Config {

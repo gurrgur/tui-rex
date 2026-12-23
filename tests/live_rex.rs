@@ -29,6 +29,7 @@ async fn attach_and_destroy(mut admin: ControlClient, session_id: &str) -> Resul
 /// command via pipelined `client.key`, verifies rendered `Frame` output + resize APC round-trip,
 /// and destroys the temporary session.
 #[tokio::test]
+#[ignore = "creates sessions on the local Rex server"]
 async fn live_rex_vertical_slice_roundtrip() {
     let sock = default_socket_path();
     if !sock.exists() {
@@ -176,6 +177,7 @@ async fn run_roundtrip(endpoint: &str, session_id: &str) -> Result<(), String> {
 /// Live Milestone 2 test: verifies split creation streams BOTH panes concurrently, zoom toggles
 /// `zoomed_block_id`, new tab + close + undo restore cleanly.
 #[tokio::test]
+#[ignore = "creates sessions on the local Rex server"]
 async fn live_rex_multipane_split_zoom_and_tabs() {
     let sock = default_socket_path();
     if !sock.exists() {
@@ -371,6 +373,7 @@ async fn run_m2_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
 /// progress on local Rex, switches to another tab, verifies live rollup to `WindowTab`,
 /// `SessionItem`, and `goto_entries`, then verifies attention jump and a Pi working report.
 #[tokio::test]
+#[ignore = "creates sessions on the local Rex server"]
 async fn live_rex_osc7501_activity_rollup_and_attention_jump() {
     let sock = default_socket_path();
     if !sock.exists() {
@@ -563,6 +566,7 @@ async fn run_m3_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
 /// a pane into a floating layer (`floating_layers`), `SetLayerState(minimized)` toggles
 /// minimization, `ResizeLayer` updates bounds, and `FocusHistoryReverse` runs cleanly.
 #[tokio::test]
+#[ignore = "creates sessions on the local Rex server"]
 async fn live_rex_m4_yank_floating_layers_and_focus_history() {
     let sock = default_socket_path();
     if !sock.exists() {
@@ -780,6 +784,7 @@ async fn run_m4_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
 /// A dropped connection must come back on the tab being viewed, not on the startup preference.
 /// Rex is reached through a Unix socket proxy so the test can cut the connection.
 #[tokio::test]
+#[ignore = "creates sessions on the local Rex server"]
 async fn live_rex_reconnect_keeps_the_viewed_tab() {
     let sock = default_socket_path();
     if !sock.exists() {

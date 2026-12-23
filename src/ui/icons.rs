@@ -1,4 +1,4 @@
-//! Pane-header button glyphs (REDESIGN.md §5.1). Every glyph was checked to fit, centred, inside
+//! Pane-header button glyphs. Every glyph was checked to fit, centred, inside
 //! one cell of both JetBrainsMono Nerd Font and Nerd Font Mono: the non-Mono variant draws many
 //! icons (e.g. the codicon split icons) wider than a cell and left-anchored, so they look
 //! off-centre. The split buttons therefore use JetBrains Mono's own box glyphs in every set.

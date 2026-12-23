@@ -1,4 +1,4 @@
-//! Command registry (REDESIGN.md §2): the single list of user actions shared by the keymap,
+//! Command registry: the single list of user actions shared by the keymap,
 //! the command palette and context menus. Execution lives in `InputRouter::run_command`.
 
 use crate::{rex::host::HostSnapshot, ui::layout::NavDirection};

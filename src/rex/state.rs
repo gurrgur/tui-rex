@@ -229,7 +229,7 @@ pub struct HostState {
     pub activity: ActivityStore,
     pub seq_floors: SeqFloors,
     pub pending_self_focus: Option<String>,
-    /// Blocks-per-window limit learned from a `conflict` (REDESIGN.md §5.4); reset on reconnect.
+    /// Blocks-per-window limit learned from a `conflict`; reset on reconnect.
     pub block_limit: Option<usize>,
 }
 

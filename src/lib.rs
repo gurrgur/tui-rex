@@ -1,3 +1,6 @@
+#[cfg(not(unix))]
+compile_error!("tui-rex supports Linux and macOS only");
+
 pub mod clipboard;
 pub mod commands;
 pub mod config;

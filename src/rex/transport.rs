@@ -127,7 +127,7 @@ pub fn default_socket_path() -> PathBuf {
             .unwrap_or_else(|| PathBuf::from("/"));
         home.join("Library/Application Support/rex/server.sock")
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     {
         let uid = unsafe { libc::geteuid() };
         resolve_unix_socket_path(
@@ -137,13 +137,9 @@ pub fn default_socket_path() -> PathBuf {
             uid,
         )
     }
-    #[cfg(not(unix))]
-    {
-        PathBuf::from("/rex/server.sock")
-    }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(not(target_os = "macos"))]
 fn resolve_unix_socket_path(
     xdg_runtime_dir: Option<PathBuf>,
     xdg_state_home: Option<PathBuf>,
@@ -516,7 +512,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix, not(target_os = "macos")))]
+#[cfg(all(test, not(target_os = "macos")))]
 mod socket_path_tests {
     use super::*;
 

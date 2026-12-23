@@ -1042,7 +1042,7 @@ async fn run_connected_session(
 
     // Fetch server keymap, server.status (for local host_id deduplication), hosts.list (when
     // multi-host discovery is enabled), and queue background `SessionView` fetches (NEVER `Attach`
-    // background sessions, keeping tui-rex out of their ownership handoff queue per DESIGN §3).
+    // background sessions, keeping tui-rex out of their ownership handoff queue).
     refresh_shadowed_bindings(&mut client, &config.shortcut_specs, &mut shadowed_bindings).await;
     if let Ok(st) = call_timed(&mut client, ServerStatus::new()).await {
         channels.server_host_id = st.host_id.clone();
@@ -4560,7 +4560,7 @@ async fn refresh_shadowed_bindings(
 }
 
 /// The API doesn't expose the blocks-per-window limit; a `conflict` while adding a block beside
-/// `anchor` teaches it (REDESIGN.md §5.4) so drags can grey out full tabs. A guess: a window of
+/// `anchor` teaches it so drags can grey out full tabs. A guess: a window of
 /// one block hitting `conflict` is something else, and any window seen above the limit
 /// disproves it (`effective_block_limit`).
 fn learn_block_limit(state: &mut HostState, err: &anyhow::Error, anchor: &str) {
