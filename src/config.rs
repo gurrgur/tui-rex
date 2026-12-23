@@ -50,7 +50,6 @@ pub struct UiConfig {
     pub tab_numbers: bool,
     pub close_confirm: String,
     pub done_badge_ttl_secs: u64,
-    pub push_theme_to_server: bool,
     pub osc52_clipboard: bool,
     pub osc52_max_bytes: usize,
     pub forward_notifications: bool,
@@ -70,7 +69,6 @@ impl Default for UiConfig {
             tab_numbers: true,
             close_confirm: "if_running".to_owned(),
             done_badge_ttl_secs: 3600,
-            push_theme_to_server: false,
             osc52_clipboard: true,
             osc52_max_bytes: 65_536,
             forward_notifications: true,
@@ -94,12 +92,13 @@ impl Config {
             .map(|h| PathBuf::from(h).join(".config/tui-rex/config.toml"))
     }
 
-    pub fn load(explicit: Option<&Path>) -> Result<Self> {
+    /// Load and validate the config, plus a warning for each setting tui-rex doesn't know.
+    pub fn load(explicit: Option<&Path>) -> Result<(Self, Vec<String>)> {
         let path = match explicit {
             Some(p) => p.to_path_buf(),
             None => match Self::default_path() {
                 Some(p) if p.exists() => p,
-                _ => return Ok(Self::default()),
+                _ => return Ok(Default::default()),
             },
         };
         let text = std::fs::read_to_string(&path)
@@ -107,7 +106,7 @@ impl Config {
         let cfg: Self = toml::from_str(&text)
             .with_context(|| format!("failed to parse config {}", path.display()))?;
         cfg.validate()?;
-        Ok(cfg)
+        Ok((cfg, unknown_settings(&text)))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -167,6 +166,32 @@ impl Config {
     }
 }
 
+/// Settings in `text` that `Config` ignores, such as typos. `[keys]` is checked by `Keymap`.
+fn unknown_settings(text: &str) -> Vec<String> {
+    let (Ok(user), Ok(known)) = (
+        text.parse::<toml::Table>(),
+        toml::Table::try_from(Config::default()),
+    ) else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    for (section, value) in &user {
+        let Some(known) = known.get(section).and_then(|v| v.as_table()) else {
+            warnings.push(format!("unknown config section `{section}`"));
+            continue;
+        };
+        if section == "keys" {
+            continue;
+        }
+        for key in value.as_table().into_iter().flatten().map(|(k, _)| k) {
+            if !known.contains_key(key) {
+                warnings.push(format!("unknown setting `{section}.{key}`"));
+            }
+        }
+    }
+    warnings
+}
+
 /// Detect whether the outer terminal likely supports 24-bit truecolor.
 pub fn detect_truecolor() -> bool {
     if let Ok(ct) = std::env::var("COLORTERM") {
@@ -187,6 +212,21 @@ pub fn detect_truecolor() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_settings_are_reported() {
+        let text = "stray = 1\n[ui]\nsidebar_widht = 30\nicons = \"ascii\"\n[nope]\na = 1\n[keys]\n\"tab.new\" = []\n";
+        assert_eq!(
+            unknown_settings(text),
+            [
+                "unknown config section `nope`",
+                "unknown config section `stray`",
+                "unknown setting `ui.sidebar_widht`",
+            ]
+        );
+        let defaults = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(unknown_settings(&defaults).is_empty());
+    }
 
     #[test]
     fn default_config_is_valid_and_serializes() {

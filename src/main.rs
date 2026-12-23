@@ -55,13 +55,14 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let cfg = Config::load(cli.config.as_deref())?;
+    let (cfg, mut warnings) = Config::load(cli.config.as_deref())?;
+    let (mut keymap, keymap_warnings) = cfg.keymap()?;
+    warnings.extend(keymap_warnings);
     if cli.check {
-        cfg.validate()?;
-        for w in cfg.keymap()?.1 {
+        for w in &warnings {
             println!("warning: {w}");
         }
-        println!("config ok");
+        println!("config ok ({} warnings)", warnings.len());
         return Ok(());
     }
     if cli.print_config {
@@ -71,7 +72,6 @@ fn main() -> Result<()> {
 
     let mut persisted = UiStateStore::load_default();
     let endpoint = resolve_endpoint(cli.server.as_deref(), &cfg.connection.default_server)?;
-    let (mut keymap, mut warnings) = cfg.keymap()?;
     let truecolor = detect_truecolor();
     let host_name = hostname_label();
     let client_label = format!("tui-rex@{host_name}");
