@@ -6,7 +6,7 @@
 
 - Collapsible agents list at the bottom of the sidebar, across all hosts, blocked agents first. Click an agent to go to its pane, or the heading to collapse the list (`view.toggle_agents`).
 - "Go to Pane" shows each pane's folder and what it is doing, and previews the selected pane.
-- Themes: `[theme] name = "terminal"`, `"dark"` or `"light"`, with overrides for every color.
+- Themes: neutral `dark` and `light` palettes, picked from the terminal's background by default. `[theme] name = "terminal"` uses the terminal's own colors, and every color can be overridden.
 - The terminal title shows the session and what needs attention. Turn it off with `terminal_title = false`.
 - The status bar shows the focused pane's folder and scroll position, and counts working agents and panes needing attention. Click the count to jump to the next one.
 
@@ -15,7 +15,8 @@
 - Pane buttons appear only on the focused pane and the one under the pointer. Other headers use the space for the agent's message.
 - The tab close button is three cells wide, like the pane buttons.
 - `icons` defaults to `"unicode"`, which needs no Nerd Font. Set `icons = "nerd"` for the previous look.
-- Session names use the terminal's text color, so they are readable on light backgrounds.
+- Selected rows, the active tab and the focused pane's header are grey instead of blue. Blocked and failed panes color their text, not the whole header.
+- Session names are readable on light backgrounds.
 
 ### Fixed
 

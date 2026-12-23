@@ -16,15 +16,19 @@ use std::{
 
 const MAX_CACHED_IMAGES: usize = 64;
 const MAX_SIXEL_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// Every terminal answers DA1, so only slow links wait this long.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_PROBE_BYTES: usize = 4096;
 const CHUNK_BYTES: usize = 4096;
 const MAX_SIXEL_DIM: u32 = 1920;
 
-/// Outer terminal graphics capabilities detected in a single startup probe.
+/// What a single startup probe learned about the outer terminal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GraphicsCaps {
+pub struct TerminalCaps {
     pub kitty: bool,
     pub sixel: bool,
+    /// Background colour, which decides between the light and dark theme.
+    pub background: Option<(u8, u8, u8)>,
 }
 
 /// Active image output protocol for the outer terminal.
@@ -37,7 +41,7 @@ pub enum ImageProtocol {
 }
 
 impl ImageProtocol {
-    pub fn resolve(setting: &str, caps: GraphicsCaps) -> Self {
+    pub fn resolve(setting: &str, caps: TerminalCaps) -> Self {
         match setting {
             "kitty" => Self::Kitty,
             "sixel" => Self::Sixel,
@@ -55,24 +59,24 @@ impl ImageProtocol {
     }
 }
 
-/// Probe whether the outer terminal supports Kitty graphics (`a=q`) and/or Sixel (DA1 attr `4`)
-/// in a single round-trip. Must be called in raw mode before any stdin reader starts.
-pub fn probe_graphics_caps() -> GraphicsCaps {
+/// Ask the outer terminal for its background (OSC 11), Kitty graphics (`a=q`) and Sixel (DA1 attr
+/// `4`) support in a single round-trip. Must be called in raw mode before any stdin reader starts.
+pub fn probe_terminal() -> TerminalCaps {
     let mut out = io::stdout();
     // Query Kitty graphics with an arbitrary ID (31337) and follow with DA1 so we learn both
     // Kitty and Sixel (`;4`) support in one round-trip and never hang on unsupported terminals.
     if out
-        .write_all(b"\x1b_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c")
+        .write_all(b"\x1b]11;?\x1b\\\x1b_Gi=31337,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c")
         .is_err()
         || out.flush().is_err()
     {
-        return GraphicsCaps::default();
+        return TerminalCaps::default();
     }
 
-    let deadline = Instant::now() + Duration::from_millis(150);
+    let deadline = Instant::now() + PROBE_TIMEOUT;
     let mut buf = Vec::with_capacity(128);
     let mut tmp = [0u8; 64];
-    let mut caps = GraphicsCaps::default();
+    let mut caps = TerminalCaps::default();
     loop {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
@@ -83,7 +87,7 @@ pub fn probe_graphics_caps() -> GraphicsCaps {
             events: libc::POLLIN,
             revents: 0,
         };
-        let timeout_ms = rem.as_millis().min(150) as libc::c_int;
+        let timeout_ms = rem.as_millis().max(1) as libc::c_int;
         let ready = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
         if ready < 0 {
             if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
@@ -112,6 +116,7 @@ pub fn probe_graphics_caps() -> GraphicsCaps {
         // key read (especially over SSH) and inspect Ps2.. for Sixel (`4`).
         if let Some(params) = find_da1_params(&buf) {
             caps.sixel = da1_reports_sixel(params);
+            caps.background = find_background(&buf);
             break;
         }
         if buf.len() >= MAX_PROBE_BYTES {
@@ -119,6 +124,21 @@ pub fn probe_graphics_caps() -> GraphicsCaps {
         }
     }
     caps
+}
+
+/// The colour in an OSC 11 reply: `\x1b]11;rgb:RRRR/GGGG/BBBB`, with 1 to 4 digits per channel.
+fn find_background(buf: &[u8]) -> Option<(u8, u8, u8)> {
+    let text = String::from_utf8_lossy(buf);
+    let (_, reply) = text.split_once("\x1b]11;rgb")?;
+    // `rgb:` or `rgba:`
+    let (_, reply) = reply.split_once(':')?;
+    let reply = reply.split(['\x1b', '\x07']).next()?;
+    let mut channels = reply.split('/').map(|digits| {
+        let max = 16u32.checked_pow(digits.len() as u32)?.checked_sub(1)?;
+        let value = u32::from_str_radix(digits, 16).ok()?;
+        (digits.len() <= 4 && max > 0).then(|| (value * 255 / max) as u8)
+    });
+    Some((channels.next()??, channels.next()??, channels.next()??))
 }
 
 fn find_da1_params(buf: &[u8]) -> Option<&[u8]> {
@@ -700,6 +720,19 @@ mod tests {
     #[test]
     fn da1_sixel_detection_and_protocol_resolution() {
         assert!(da1_reports_sixel(b"62;1;2;4;22"));
+        for (reply, want) in [
+            (
+                "\x1b]11;rgb:1d1d/2020/2121\x1b\\\x1b[?62c",
+                Some((0x1d, 0x20, 0x21)),
+            ),
+            ("\x1b]11;rgb:ff/ff/ff\x07", Some((255, 255, 255))),
+            ("\x1b]11;rgba:0000/8000/ffff/ffff\x07", Some((0, 127, 255))),
+            ("\x1b]11;rgb:zz/00/00\x07", None),
+            ("\x1b]11;rgb:\x07", None),
+            ("\x1b[?62;4c", None),
+        ] {
+            assert_eq!(find_background(reply.as_bytes()), want, "{reply:?}");
+        }
         assert!(
             !da1_reports_sixel(b"4;1;2"),
             "Ps1 conformance class is not Sixel attr"
@@ -716,15 +749,17 @@ mod tests {
         assert_eq!(sixel_target_dims(10, 1, 8, 16), (80, 12));
         assert_eq!(sixel_target_dims(300, 100, 10, 10), (1920, 636));
 
-        let both = GraphicsCaps {
+        let both = TerminalCaps {
             kitty: true,
             sixel: true,
+            ..Default::default()
         };
-        let sixel_only = GraphicsCaps {
+        let sixel_only = TerminalCaps {
             kitty: false,
             sixel: true,
+            ..Default::default()
         };
-        let none = GraphicsCaps::default();
+        let none = TerminalCaps::default();
         assert_eq!(ImageProtocol::resolve("auto", both), ImageProtocol::Kitty);
         assert_eq!(
             ImageProtocol::resolve("auto", sixel_only),

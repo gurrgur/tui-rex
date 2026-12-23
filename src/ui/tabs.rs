@@ -7,7 +7,7 @@ use crate::{
     ui::{
         icons::IconSet,
         layout::{ComputedLayout, HEADER_BUTTON_W, HeaderButton, MinimizedLayerChipSlot, TabSlot},
-        sidebar::{is_dot, state_badge},
+        sidebar::state_badge,
         terminal::sanitize_label,
         theme::theme,
     },
@@ -15,7 +15,7 @@ use crate::{
 use ratatui::{
     Frame as RatatuiFrame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Color, Style},
 };
 
 /// Status indicators shown at the right of the status bar (mode, prompt, zoom, input stall,
@@ -23,65 +23,29 @@ use ratatui::{
 pub fn status_chips(snap: &HostSnapshot, mode: &UiMode) -> Vec<(String, Style)> {
     let mut chips: Vec<(String, Style)> = Vec::new();
     if let Some(chip) = mode.chip_label() {
-        chips.push((
-            format!(" {chip} "),
-            Style::default()
-                .fg(theme().badge_text)
-                .bg(theme().warning)
-                .add_modifier(Modifier::BOLD),
-        ));
+        chips.push((format!(" {chip} "), theme().accent_badge()));
     }
     if snap.active_prompt.is_some() {
-        chips.push((
-            " PROMPT ".to_owned(),
-            Style::default()
-                .fg(theme().alert_text)
-                .bg(theme().prompt)
-                .add_modifier(Modifier::BOLD),
-        ));
+        chips.push((" PROMPT ".to_owned(), theme().accent_badge()));
     }
     if snap.zoomed_block_id.is_some() || snap.floating_zoomed_block_id.is_some() {
-        chips.push((
-            " ZOOM ".to_owned(),
-            Style::default()
-                .fg(theme().badge_text)
-                .bg(theme().accent)
-                .add_modifier(Modifier::BOLD),
-        ));
+        chips.push((" ZOOM ".to_owned(), theme().accent_badge()));
     }
     if snap.input_stalled {
-        chips.push((
-            " INPUT STALLED ".to_owned(),
-            Style::default()
-                .fg(theme().alert_text)
-                .bg(theme().error)
-                .add_modifier(Modifier::BOLD),
-        ));
+        chips.push((" INPUT STALLED ".to_owned(), theme().danger_badge()));
     }
     match &snap.status {
-        ConnectionStatus::Stale => chips.push((
-            " STALE ".to_owned(),
-            Style::default().fg(theme().badge_text).bg(theme().warning),
-        )),
-        ConnectionStatus::Reconnecting(_) => chips.push((
-            " RECONNECTING ".to_owned(),
-            Style::default().fg(theme().badge_text).bg(theme().warning),
-        )),
-        ConnectionStatus::AccessDenied(_) => chips.push((
-            " DENIED ".to_owned(),
-            Style::default()
-                .fg(theme().alert_text)
-                .bg(theme().prompt)
-                .add_modifier(Modifier::BOLD),
-        )),
-        ConnectionStatus::NoServer(_) => chips.push((
-            " OFFLINE ".to_owned(),
-            Style::default().fg(theme().alert_text).bg(theme().error),
-        )),
-        ConnectionStatus::Connecting => chips.push((
-            " CONNECTING ".to_owned(),
-            Style::default().fg(theme().bar_bg).bg(theme().bar_text),
-        )),
+        ConnectionStatus::Stale => chips.push((" STALE ".to_owned(), theme().warning_badge())),
+        ConnectionStatus::Reconnecting(_) => {
+            chips.push((" RECONNECTING ".to_owned(), theme().warning_badge()))
+        }
+        ConnectionStatus::AccessDenied(_) => {
+            chips.push((" DENIED ".to_owned(), theme().danger_badge()))
+        }
+        ConnectionStatus::NoServer(_) => {
+            chips.push((" OFFLINE ".to_owned(), theme().danger_badge()))
+        }
+        ConnectionStatus::Connecting => chips.push((" CONNECTING ".to_owned(), theme().button())),
         ConnectionStatus::Connected => {}
     }
 
@@ -101,7 +65,7 @@ pub fn draw_tab_bar(
         return;
     }
     let buf = f.buffer_mut();
-    let bar_bg = Style::default().fg(theme().bar_text).bg(theme().bar_bg);
+    let bar_bg = theme().bar();
     for x in area.x..area.x + area.width {
         if let Some(cell) = buf.cell_mut((x, area.y)) {
             cell.reset();
@@ -120,15 +84,7 @@ pub fn draw_tab_bar(
         }
         right_edge -= w;
         let rect = Rect::new(right_edge, area.y, w, 1);
-        buf.set_string(
-            right_edge,
-            area.y,
-            &text,
-            Style::default()
-                .fg(theme().badge_text)
-                .bg(theme().accent)
-                .add_modifier(Modifier::BOLD),
-        );
+        buf.set_string(right_edge, area.y, &text, theme().button());
         layout.minimized_layer_chips.push(MinimizedLayerChipSlot {
             layer_id: layer.layer_id.clone(),
             rect,
@@ -160,8 +116,8 @@ pub fn draw_tab_bar(
         let pill = format!("{base}{close_glyph} ");
         let pill_w = base_w + 2;
         let style = tab_style(win.active, win.state, win.unseen_bell);
-        // Cell of the state dot inside the pill (coloured after the pill is drawn).
-        let dot = (is_dot(win.state)).then(|| {
+        // Cell of the state glyph inside the pill (coloured after the pill is drawn).
+        let glyph = (!state_suffix.is_empty()).then(|| {
             let (_, color) = state_badge(win.state, win.unseen_bell);
             (
                 x + display_width(&format!(" {prefix}{clean_name} ")) as u16,
@@ -177,7 +133,7 @@ pub fn draw_tab_bar(
             // Truncated pill: the close tile is the first thing to go.
             let truncated = sanitize_label(&base, usize::from(avail));
             buf.set_string(x, area.y, &truncated, style);
-            color_dot(buf, dot, x + avail, area.y);
+            color_glyph(buf, glyph, x + avail, area.y);
             layout.tabs.push(TabSlot {
                 window_id: win.window_id.clone(),
                 rect: Rect::new(x, area.y, avail, 1),
@@ -187,7 +143,7 @@ pub fn draw_tab_bar(
             break;
         }
         buf.set_string(x, area.y, &pill, style);
-        color_dot(buf, dot, x + pill_w, area.y);
+        color_glyph(buf, glyph, x + pill_w, area.y);
         layout.tabs.push(TabSlot {
             window_id: win.window_id.clone(),
             rect: Rect::new(x, area.y, pill_w, 1),
@@ -199,49 +155,31 @@ pub fn draw_tab_bar(
 
     if x + 3 <= right_edge {
         let btn_rect = Rect::new(x, area.y, 3, 1);
-        buf.set_string(
-            btn_rect.x,
-            btn_rect.y,
-            " + ",
-            Style::default()
-                .fg(theme().button_text)
-                .bg(theme().button_bg),
-        );
+        buf.set_string(btn_rect.x, btn_rect.y, " + ", theme().bar());
         layout.new_tab_btn = Some(btn_rect);
     }
 }
 
-/// Recolour the state dot at `dot.0` (if it was drawn left of `end`), keeping the pill's bg.
-fn color_dot(buf: &mut ratatui::buffer::Buffer, dot: Option<(u16, Color)>, end: u16, y: u16) {
-    if let Some((dx, color)) = dot
-        && dx < end
-        && let Some(cell) = buf.cell_mut((dx, y))
-        && cell.symbol() == "●"
+/// Recolour the state glyph at `glyph.0` (if it was drawn left of `end`), keeping the pill's bg.
+fn color_glyph(buf: &mut ratatui::buffer::Buffer, glyph: Option<(u16, Color)>, end: u16, y: u16) {
+    if let Some((x, color)) = glyph
+        && x < end
+        && let Some(cell) = buf.cell_mut((x, y))
     {
         cell.set_fg(color);
     }
 }
 
+/// Neutral, whatever the state: colour goes to the text of tabs that need attention only.
 fn tab_style(active: bool, state: ProgramState, unseen_bell: bool) -> Style {
     if active {
         return theme().active();
     }
     match state {
-        ProgramState::Blocked => Style::default()
-            .fg(theme().badge_text)
-            .bg(theme().warning)
-            .add_modifier(Modifier::BOLD),
-        ProgramState::Error => Style::default()
-            .fg(theme().alert_text)
-            .bg(theme().error)
-            .add_modifier(Modifier::BOLD),
-        ProgramState::Done | ProgramState::Working => {
-            Style::default().fg(theme().bar_text).bg(theme().button_bg)
-        }
-        ProgramState::Idle if unseen_bell => {
-            Style::default().fg(theme().warning).bg(theme().button_bg)
-        }
-        ProgramState::Idle => Style::default().fg(theme().bar_text).bg(theme().button_bg),
+        ProgramState::Blocked => theme().bar().fg(theme().warning),
+        ProgramState::Error => theme().bar().fg(theme().error),
+        ProgramState::Idle if unseen_bell => theme().bar().fg(theme().warning),
+        _ => theme().bar(),
     }
 }
 

@@ -330,7 +330,7 @@ pub fn draw_workspace(
     if layout.status_bar_rect.height > 0 {
         draw_status_bar(f, &mut layout, snap, mode, cfg);
     }
-    draw_pointer(f, &cfg.pointer, &layout);
+    draw_pointer(f, &cfg.pointer);
 
     // Overlays draw last and own the outer cursor (e.g., Prompt input bar).
     let overlay_cursor = draw_overlay(
@@ -372,7 +372,7 @@ fn draw_floating_layer(
             .fg(theme().accent)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(theme().dim)
+        Style::default().fg(theme().border)
     };
     let title = format!(
         " {} ",
@@ -438,7 +438,7 @@ fn draw_dividers(f: &mut RatatuiFrame<'_>, dividers: &[DividerSlot]) {
         return;
     }
     let buf = f.buffer_mut();
-    let style = Style::default().fg(theme().dim);
+    let style = Style::default().fg(theme().border);
     // Collect divider bitmasks per cell (1=up, 2=down, 4=left, 8=right) so nested splits draw
     // clean box-drawing tees (`├`, `┤`, `┬`, `┴`) and crosses (`┼`) instead of gaps.
     let mut cells: std::collections::HashMap<(u16, u16), u8> = std::collections::HashMap::new();
@@ -561,27 +561,14 @@ pub(crate) fn draw_scrollbar_track(
 }
 
 /// Hover highlight and drag preview, drawn over the workspace (below overlays).
-fn draw_pointer(f: &mut RatatuiFrame<'_>, pointer: &PointerUi, layout: &ComputedLayout) {
+fn draw_pointer(f: &mut RatatuiFrame<'_>, pointer: &PointerUi) {
     let buf = f.buffer_mut();
     let area = *buf.area();
     let clip = |r: Rect| r.intersection(area);
     if let Some((r, _)) = &pointer.hover {
-        // Commands lights up in the active blue, sidebar rows get a quiet background, other
-        // buttons invert.
-        let blue = layout.palette_btns.contains(r);
-        let row = layout.agents_header == Some(*r)
-            || layout.sidebar_more.contains(r)
-            || layout.sidebar_agents.iter().any(|a| a.rect == *r);
         for p in clip(*r).positions() {
             if let Some(cell) = buf.cell_mut(p) {
-                let st = cell.style();
-                cell.set_style(if blue {
-                    theme().active()
-                } else if row {
-                    st.fg(theme().button_text).bg(theme().button_bg)
-                } else {
-                    st.add_modifier(Modifier::REVERSED)
-                });
+                cell.set_style(theme().hover());
             }
         }
     }
@@ -717,17 +704,9 @@ fn draw_pane_header(
         theme().active()
     } else {
         match state {
-            ProgramState::Blocked => Style::default()
-                .fg(theme().badge_text)
-                .bg(theme().warning)
-                .add_modifier(Modifier::BOLD),
-            ProgramState::Error => Style::default()
-                .fg(theme().alert_text)
-                .bg(theme().error)
-                .add_modifier(Modifier::BOLD),
-            ProgramState::Working | ProgramState::Done | ProgramState::Idle => {
-                Style::default().fg(theme().bar_text).bg(theme().button_bg)
-            }
+            ProgramState::Blocked => theme().bar().fg(theme().warning),
+            ProgramState::Error => theme().bar().fg(theme().error),
+            ProgramState::Working | ProgramState::Done | ProgramState::Idle => theme().bar(),
         }
     };
     for x in area.x..area.x + area.width {
@@ -941,15 +920,7 @@ pub(crate) fn draw_terminal_frame(
         let w = label.chars().count() as u16;
         if w <= area.width {
             let x = area.x + area.width - w;
-            buf.set_string(
-                x,
-                area.y,
-                &label,
-                Style::default()
-                    .fg(theme().badge_text)
-                    .bg(theme().accent)
-                    .add_modifier(Modifier::BOLD),
-            );
+            buf.set_string(x, area.y, &label, theme().accent_badge());
         }
     }
 
@@ -1038,19 +1009,15 @@ fn draw_status_bar(
     cfg: &UiRenderConfig,
 ) {
     let full = layout.status_bar_rect;
-    let bar = Style::default().fg(theme().bar_text).bg(theme().bar_bg);
+    let bar = theme().bar();
     f.render_widget(Block::default().style(bar), full);
     // Right edge: clickable palette button.
     let btn_text = format!(" {} Commands ", cfg.icons.palette());
     let btn_w = sanitize_label(&btn_text, 64).chars().count() as u16;
     let area = if full.width > btn_w + 20 {
         let btn = Rect::new(full.x + full.width - btn_w, full.y, btn_w, 1);
-        f.buffer_mut().set_string(
-            btn.x,
-            btn.y,
-            &btn_text,
-            Style::default().fg(theme().bar_bg).bg(theme().bar_text),
-        );
+        f.buffer_mut()
+            .set_string(btn.x, btn.y, &btn_text, theme().button());
         layout.palette_btns.push(btn);
         Rect::new(full.x, full.y, full.width - btn_w, 1)
     } else {
@@ -1077,7 +1044,7 @@ fn draw_status_bar(
             let style = if counts.blocked > 0 {
                 theme().warning_badge()
             } else if counts.failed > 0 {
-                theme().error_badge()
+                theme().danger_badge()
             } else {
                 theme().button()
             };
@@ -1102,27 +1069,21 @@ fn draw_status_bar(
     if let Some(drop) = &cfg.pointer.drop {
         spans.push(Span::styled(
             format!(" {} ", sanitize_label(&drop.label, 60)),
-            Style::default()
-                .fg(theme().badge_text)
-                .bg(if drop.valid {
-                    theme().accent
-                } else {
-                    theme().error
-                })
-                .add_modifier(Modifier::BOLD),
+            if drop.valid {
+                theme().accent_badge()
+            } else {
+                theme().danger_badge()
+            },
         ));
     } else if let Some((_, hint)) = &cfg.pointer.hover {
         spans.push(Span::styled(
             format!(" {} ", sanitize_label(hint, 120)),
-            Style::default().fg(theme().badge_text).bg(theme().accent),
+            theme().bar(),
         ));
     } else if let Some(notice) = snap.notice.as_deref() {
         spans.push(Span::styled(
             format!(" {} ", sanitize_label(notice, 120)),
-            Style::default()
-                .fg(theme().badge_text)
-                .bg(theme().warning)
-                .add_modifier(Modifier::BOLD),
+            theme().active(),
         ));
     } else if *mode == UiMode::Terminal
         && let Some(context) = focused_pane_context(snap, usize::from(area.width))
@@ -1555,9 +1516,9 @@ mod pointer_tests {
         }
     }
 
-    /// Status chips live in the bottom status bar; hovering Commands paints it the active blue.
+    /// Status chips live in the bottom status bar; hovering Commands highlights it.
     #[test]
-    fn status_chips_render_in_status_bar_and_commands_hover_is_blue() {
+    fn status_chips_render_in_status_bar_and_commands_button_reacts_to_hover() {
         let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
         snap.status = ConnectionStatus::Stale;
         let cfg = |pointer| UiRenderConfig {
@@ -1599,7 +1560,7 @@ mod pointer_tests {
         .unwrap();
         assert_eq!(
             term.backend().buffer()[(btn.x + 1, btn.y)].bg,
-            Color::Indexed(24)
+            theme().hover_bg
         );
     }
 

@@ -135,7 +135,13 @@ fn main() -> Result<()> {
         endpoint.clone()
     };
 
-    let mut guard = TerminalGuard::enter(cfg.ui.mouse_capture, cfg.ui.image_protocol == "auto")?;
+    let probe = cfg.ui.image_protocol == "auto" || cfg.theme.name == "auto";
+    let mut guard = TerminalGuard::enter(cfg.ui.mouse_capture, probe)?;
+    set_theme(Theme::from_config(
+        &cfg.theme,
+        truecolor,
+        guard.caps().background,
+    )?);
     if !guard.kitty_enhanced() && keymap.retain_legacy_safe() > 0 {
         warnings.push(
             "ctrl+shift letter shortcuts off (no kitty keyboard protocol); alt+shift+p for commands"
@@ -143,7 +149,6 @@ fn main() -> Result<()> {
         );
     }
     set_chord_labels(keymap.labels());
-    set_theme(Theme::from_config(&cfg.theme, truecolor)?);
     let shortcut_specs = keymap.chord_specs();
     let mut manager = HostManager::spawn(
         HostConfig {
@@ -166,10 +171,8 @@ fn main() -> Result<()> {
         persisted.last_host_id.clone(),
     );
 
-    let image_protocol = tui_rex::ui::kitty_gfx::ImageProtocol::resolve(
-        &cfg.ui.image_protocol,
-        guard.graphics_caps(),
-    );
+    let image_protocol =
+        tui_rex::ui::kitty_gfx::ImageProtocol::resolve(&cfg.ui.image_protocol, guard.caps());
     guard.set_kitty_graphics_active(image_protocol == tui_rex::ui::kitty_gfx::ImageProtocol::Kitty);
 
     let (vp_tx, vp_rx) = mpsc::unbounded_channel::<ViewportUpdate>();

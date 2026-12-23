@@ -84,7 +84,7 @@ impl Default for UiConfig {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ThemeConfig {
-    /// `terminal` (the terminal's own colors), `dark` or `light`.
+    /// `auto` (dark or light, like the terminal), `dark`, `light`, or `terminal` (its own colors).
     pub name: String,
     #[serde(flatten)]
     pub colors: BTreeMap<String, String>,
@@ -93,7 +93,7 @@ pub struct ThemeConfig {
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
-            name: "terminal".to_owned(),
+            name: "auto".to_owned(),
             colors: BTreeMap::new(),
         }
     }
@@ -134,7 +134,7 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         self.keymap()?;
-        Theme::from_config(&self.theme, true)?;
+        Theme::from_config(&self.theme, true, None)?;
         if self.ui.sidebar_width < 14 || self.ui.sidebar_width > 50 {
             bail!(
                 "invalid ui.sidebar_width `{}` (expected 14..=50)",

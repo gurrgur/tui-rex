@@ -64,17 +64,8 @@ pub fn draw_sidebar(
     }
 
     let header_text = sanitize_label(" Sessions", usize::from(area.width));
-    buf.set_string(
-        area.x,
-        area.y,
-        &header_text,
-        Style::default()
-            .fg(theme().accent)
-            .add_modifier(Modifier::BOLD),
-    );
-    let btn_style = Style::default()
-        .fg(theme().button_text)
-        .bg(theme().button_bg);
+    buf.set_string(area.x, area.y, &header_text, theme().heading());
+    let btn_style = theme().base();
     let multi_host = snap.host_groups.len() > 1;
     // `+` on the title creates a session on the active host (per-host `+` when multi-host).
     if !multi_host && area.width >= 12 {
@@ -124,10 +115,10 @@ pub fn draw_sidebar(
             };
             let hdr_style = {
                 let hdr_color = match &group.status {
-                    ConnectionStatus::AccessDenied(_) => theme().prompt,
+                    ConnectionStatus::AccessDenied(_) => theme().warning,
                     ConnectionStatus::NoServer(_) => theme().error,
-                    _ if group.active => theme().accent,
-                    _ => theme().text,
+                    _ if group.active => theme().text,
+                    _ => theme().dim,
                 };
                 Style::default().fg(hdr_color).add_modifier(Modifier::BOLD)
             };
@@ -180,7 +171,7 @@ pub fn draw_sidebar(
     }
 
     if let Some(border_x) = layout.sidebar_border_x {
-        let border_style = theme().base().fg(theme().dim);
+        let border_style = theme().base().fg(theme().border);
         for y in area.y..area.y + area.height {
             if let Some(cell) = buf.cell_mut((border_x, y)) {
                 cell.reset();
@@ -230,7 +221,7 @@ fn draw_agents(
         area.x,
         area.y,
         sanitize_label(&format!(" {arrow} Agents"), width),
-        bold.fg(theme().accent),
+        bold,
     );
     // Collapsing must not hide that someone is waiting.
     let blocked = agents
@@ -259,13 +250,9 @@ fn draw_agents(
     for e in &agents[..shown] {
         let (glyph, color) = state_badge(e.state, e.unseen_bell);
         buf.set_string(area.x + 1, y, glyph, bold.fg(color));
-        // The pane name stands out; the focused pane's in the accent colour.
+        // The pane name stands out, more so for the focused pane.
         let name = sanitize_label(&e.block_label, width.saturating_sub(3));
-        let name_style = if e.is_active {
-            bold.fg(theme().accent)
-        } else {
-            theme().base()
-        };
+        let name_style = if e.is_active { bold } else { theme().base() };
         buf.set_string(area.x + 3, y, &name, name_style);
         let used = 3 + display_width(&name);
         let description = describe(e);
@@ -313,7 +300,7 @@ fn draw_session_row(
     let base_style = if highlighted {
         theme().active()
     } else {
-        Style::default().fg(theme().text).bg(theme().bg)
+        theme().base()
     };
     for x in row_rect.x..row_rect.x + row_rect.width {
         if let Some(cell) = buf.cell_mut((x, row_y)) {
@@ -344,16 +331,8 @@ fn draw_session_row(
 
     let glyph_x = area.x + if indented { 2 } else { 1 };
     let label_x = glyph_x + 2;
-    // Dots keep their colour on the active row too; other glyphs take the row style.
-    let glyph_style = if highlighted && !is_dot(s.state) {
-        base_style
-    } else if highlighted {
-        base_style.fg(glyph_color)
-    } else {
-        Style::default()
-            .fg(glyph_color)
-            .add_modifier(Modifier::BOLD)
-    };
+    // Status keeps its colour on the active row too.
+    let glyph_style = base_style.fg(glyph_color).add_modifier(Modifier::BOLD);
     buf.set_string(glyph_x, row_y, glyph, glyph_style);
 
     let reserved = if badge_cols > 0 { badge_cols + 2 } else { 0 };
@@ -364,11 +343,7 @@ fn draw_session_row(
 
     if badge_cols > 0 {
         let bx = area.x + area.width - (badge_cols as u16) - 1;
-        let badge_style = if highlighted {
-            base_style
-        } else {
-            Style::default().fg(glyph_color)
-        };
+        let badge_style = base_style.fg(glyph_color);
         buf.set_string(bx, row_y, &badge_text, badge_style);
     }
 }

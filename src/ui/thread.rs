@@ -4,7 +4,7 @@ use crate::{
     ui::{
         agents::terminal_title,
         icons::IconSet,
-        kitty_gfx::{GraphicsCaps, ImageProtocol, KittyGraphicsRenderer, probe_graphics_caps},
+        kitty_gfx::{ImageProtocol, KittyGraphicsRenderer, TerminalCaps, probe_terminal},
         layout::{ChromeLayoutConfig, ComputedLayout, PointerUi},
         terminal::{
             OuterCursor, RESTORE_NOTICE_DELAY, UiRenderConfig, draw_workspace, sanitize_label,
@@ -129,28 +129,28 @@ pub fn restore_outer_terminal() {
 pub struct TerminalGuard {
     kitty_supported: bool,
     kitty_enhanced: bool,
-    graphics_caps: GraphicsCaps,
+    caps: TerminalCaps,
     kitty_cleanup: bool,
     mouse_capture: bool,
 }
 
 impl TerminalGuard {
-    pub fn enter(mouse_capture: bool, probe_graphics: bool) -> Result<Self> {
+    pub fn enter(mouse_capture: bool, probe: bool) -> Result<Self> {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             restore_outer_terminal();
             prev(info);
         }));
 
-        let (kitty_supported, graphics_caps) = {
+        let (kitty_supported, caps) = {
             enable_raw_mode()?;
             // Before the graphics probe, which tmux takes for a title.
             save_title();
             let kb = supports_keyboard_enhancement().unwrap_or(false);
-            let caps = if probe_graphics {
-                probe_graphics_caps()
+            let caps = if probe {
+                probe_terminal()
             } else {
-                GraphicsCaps::default()
+                TerminalCaps::default()
             };
             let _ = disable_raw_mode();
             (kb, caps)
@@ -160,7 +160,7 @@ impl TerminalGuard {
         Ok(Self {
             kitty_supported,
             kitty_enhanced,
-            graphics_caps,
+            caps,
             kitty_cleanup: false,
             mouse_capture,
         })
@@ -170,8 +170,8 @@ impl TerminalGuard {
         self.kitty_enhanced
     }
 
-    pub fn graphics_caps(&self) -> GraphicsCaps {
-        self.graphics_caps
+    pub fn caps(&self) -> TerminalCaps {
+        self.caps
     }
 
     /// Enable Kitty graphics cleanup on `SIGTSTP`/panic/exit when Kitty protocol is active.

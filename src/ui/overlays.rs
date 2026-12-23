@@ -21,14 +21,14 @@ use crate::{
             OuterCursor, display_path, draw_scrollbar_track, draw_terminal_frame, ellipsize,
             sanitize_label,
         },
-        theme::{clear_dialog, theme},
+        theme::{clear_dialog, dialog_block, theme},
     },
 };
 use ratatui::{
     Frame as RatatuiFrame,
     layout::{Alignment, Rect},
     style::{Modifier, Style},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Paragraph, Wrap},
 };
 
 /// Draw any active modal overlay (palette, menu, prompt, confirm) centered over `total`.
@@ -191,24 +191,15 @@ fn draw_dialog_buttons(
     for x in area.x + 1..area.right() - 1 {
         buf[(x, y)].set_symbol(" ").set_style(theme().base());
     }
-    buf.set_string(
-        cancel.x,
-        y,
-        " [Cancel] ",
-        Style::default()
-            .fg(theme().button_text)
-            .bg(theme().button_bg),
-    );
+    buf.set_string(cancel.x, y, " [Cancel] ", theme().button());
     buf.set_string(
         accept.x,
         y,
         format!(" [{label}] "),
         if destructive {
-            Style::default()
-                .fg(theme().alert_text)
-                .bg(theme().danger_bg)
+            theme().danger_badge()
         } else {
-            theme().active()
+            theme().accent_badge()
         },
     );
     Some((accept, cancel))
@@ -263,10 +254,7 @@ fn draw_palette_overlay(
     let area = centered_rect(total, w, h);
     clear_dialog(f, area);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(palette::title(query, dest))
-        .border_style(Style::default().fg(theme().accent));
+    let block = dialog_block(palette::title(query, dest));
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.width < 10 || inner.height < 5 {
@@ -284,7 +272,7 @@ fn draw_palette_overlay(
             (Rect::new(list.x, list.bottom(), list.width, 1), "─")
         };
         for p in gap.positions() {
-            f.buffer_mut()[p].set_symbol(symbol).set_fg(theme().dim);
+            f.buffer_mut()[p].set_symbol(symbol).set_fg(theme().border);
         }
         inner = list;
         draw_preview(f, preview, entries.get(sel), snap, truecolor, layout);
@@ -371,7 +359,7 @@ fn draw_palette_overlay(
                     y,
                     format!("▼ {}", sanitize_label(label, list_iw.saturating_sub(2))),
                     Style::default()
-                        .fg(theme().accent)
+                        .fg(theme().dim)
                         .add_modifier(Modifier::BOLD),
                 );
                 continue;
@@ -384,10 +372,7 @@ fn draw_palette_overlay(
                 rect: row_rect,
             });
             let row_style = if is_sel {
-                Style::default()
-                    .fg(theme().badge_text)
-                    .bg(theme().accent)
-                    .add_modifier(Modifier::BOLD)
+                theme().active()
             } else {
                 Style::default().fg(theme().text)
             };
@@ -443,13 +428,7 @@ fn draw_palette_overlay(
                 }
                 PaletteEntry::Goto(entry) => {
                     let (glyph, glyph_color) = state_badge(entry.state, entry.unseen_bell);
-                    let glyph_style = if is_sel {
-                        row_style
-                    } else {
-                        Style::default()
-                            .fg(glyph_color)
-                            .add_modifier(Modifier::BOLD)
-                    };
+                    let glyph_style = row_style.fg(glyph_color).add_modifier(Modifier::BOLD);
                     buf.set_string(inner.x + 2, y, glyph, glyph_style);
                     let program = entry
                         .app_name
@@ -513,7 +492,7 @@ fn draw_palette_overlay(
     for x in inner.x..inner.x + inner.width {
         if let Some(cell) = buf.cell_mut((x, footer_div_y)) {
             cell.set_symbol("─")
-                .set_style(Style::default().fg(theme().dim));
+                .set_style(Style::default().fg(theme().border));
         }
     }
     let footer_text = match entries.get(sel) {
@@ -631,11 +610,7 @@ fn draw_prompt_overlay(
     let area = prompt_area(total);
     clear_dialog(f, area);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(format!(" {title} "))
-        .title_alignment(Alignment::Center)
-        .border_style(Style::default().fg(theme().warning));
+    let block = dialog_block(format!(" {title} ")).title_alignment(Alignment::Center);
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -720,11 +695,7 @@ fn draw_prompt_overlay(
 fn draw_confirm_overlay(f: &mut RatatuiFrame<'_>, total: Rect, message: &str) {
     let area = confirm_area(total);
     clear_dialog(f, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" Confirm ")
-        .title_alignment(Alignment::Center)
-        .border_style(Style::default().fg(theme().error));
+    let block = dialog_block(" Confirm ").title_alignment(Alignment::Center);
     let mut inner = block.inner(area);
     f.render_widget(block, area);
     if area.width >= 24 && area.height >= 5 {
@@ -785,10 +756,7 @@ fn draw_context_menu(
     );
 
     clear_dialog(f, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(format!(" {} ", sanitize_label(title, 20)))
-        .border_style(Style::default().fg(theme().warning));
+    let block = dialog_block(format!(" {} ", sanitize_label(title, 20)));
     let inner = block.inner(area);
     f.render_widget(block, area);
     layout.context_menu_rect = Some(area);
@@ -809,12 +777,9 @@ fn draw_context_menu(
 
         let is_sel = idx == selected;
         let style = if is_sel {
-            Style::default()
-                .fg(theme().badge_text)
-                .bg(theme().warning)
-                .add_modifier(Modifier::BOLD)
+            theme().active()
         } else {
-            Style::default().fg(theme().text).bg(theme().bg)
+            theme().base()
         };
         for x in row_rect.x..row_rect.x + row_rect.width {
             if let Some(cell) = buf.cell_mut((x, y)) {
@@ -860,11 +825,7 @@ fn draw_rex_prompt_overlay(
         RexPromptKind::Input => {
             let area = rex_prompt_area(total, prompt);
             clear_dialog(f, area);
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .title(title)
-                .title_alignment(Alignment::Center)
-                .border_style(Style::default().fg(theme().prompt));
+            let block = dialog_block(title).title_alignment(Alignment::Center);
             let inner = block.inner(area);
             f.render_widget(block, area);
             if inner.width == 0 || inner.height == 0 {
@@ -926,11 +887,7 @@ fn draw_rex_prompt_overlay(
         } => {
             let area = rex_prompt_area(total, prompt);
             clear_dialog(f, area);
-            let block = Block::default()
-                .borders(Borders::ALL)
-                .title(title)
-                .title_alignment(Alignment::Center)
-                .border_style(Style::default().fg(theme().prompt));
+            let block = dialog_block(title).title_alignment(Alignment::Center);
             let inner = block.inner(area);
             f.render_widget(block, area);
             if inner.width < 8 || inner.height < 4 {
@@ -954,7 +911,7 @@ fn draw_rex_prompt_overlay(
                 Style::default().fg(if filter.is_empty() {
                     theme().dim
                 } else {
-                    theme().warning
+                    theme().text
                 }),
             );
 
@@ -985,10 +942,7 @@ fn draw_rex_prompt_overlay(
                     let y = list_y + row_off as u16;
                     let is_sel = scroll + row_off == sel;
                     let style = if is_sel {
-                        Style::default()
-                            .fg(theme().alert_text)
-                            .bg(theme().prompt)
-                            .add_modifier(Modifier::BOLD)
+                        theme().active()
                     } else {
                         Style::default().fg(theme().text)
                     };

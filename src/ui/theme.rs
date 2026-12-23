@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
-    widgets::Clear,
+    widgets::{Block, Clear},
 };
 use std::sync::OnceLock;
 
@@ -52,30 +52,30 @@ roles! {
     bg,
     /// Text on `bg`.
     text,
-    /// Hints, borders and dividers.
+    /// Hints and secondary text on `bg`.
     dim,
-    /// Headings, dialog borders and highlighted rows.
+    /// Lines between panes and around dialogs.
+    border,
+    /// Focus ring of floating layers, the default dialog button, mode labels.
     accent,
-    /// Active session, tab and pane header.
+    /// The selected row, active tab and focused pane header.
     active_bg,
     active_text,
-    /// Tab bar and status bar.
+    /// Whatever clickable thing is under the pointer (with `active_text`).
+    hover_bg,
+    /// Tab bar, status bar and the headers of unfocused panes.
     bar_bg,
     bar_text,
-    /// Buttons, inactive tabs and inactive pane headers.
     button_bg,
     button_text,
     success,
     warning,
     error,
-    /// Prompts from Rex itself.
-    prompt,
     /// Text on `accent` and `warning`.
     badge_text,
-    /// Text on `error`, `prompt` and `danger_bg`.
-    alert_text,
-    /// The confirm button of a destructive dialog.
+    /// Destructive buttons and failure labels.
     danger_bg,
+    danger_text,
     selection_bg,
     selection_text,
     scroll_track,
@@ -87,16 +87,16 @@ roles! {
     drop_invalid,
 }
 
-/// The terminal's own colours, so it follows the terminal's light or dark palette.
+/// The terminal's own colours, for terminals whose background is unknown or unusual.
 const TERMINAL: Theme = Theme {
     bg: Color::Reset,
     text: Color::Reset,
     dim: Color::DarkGray,
+    border: Color::DarkGray,
     accent: Color::Cyan,
-    // xterm-256 colour 24 is fixed across terminal palettes (unlike `Blue`, which is often
-    // bright) and keeps white text at ~6.9:1 contrast.
-    active_bg: Color::Indexed(24),
-    active_text: Color::Indexed(231),
+    active_bg: Color::DarkGray,
+    active_text: Color::White,
+    hover_bg: Color::Indexed(244),
     bar_bg: Color::Black,
     bar_text: Color::Gray,
     button_bg: Color::DarkGray,
@@ -104,71 +104,74 @@ const TERMINAL: Theme = Theme {
     success: Color::Green,
     warning: Color::Yellow,
     error: Color::Red,
-    prompt: Color::Magenta,
     badge_text: Color::Black,
-    alert_text: Color::White,
     danger_bg: Color::Indexed(88),
+    danger_text: Color::White,
     selection_bg: Color::LightBlue,
     selection_text: Color::Black,
     scroll_track: Color::Indexed(238),
     scroll_thumb: Color::Indexed(243),
     scroll_thumb_focused: Color::Indexed(248),
-    drop_valid: rgb(0x00465a),
-    drop_invalid: rgb(0x5a1414),
+    drop_valid: rgb(0x263f5e),
+    drop_invalid: rgb(0x5c2428),
 };
 
+// `dark` and `light` follow libadwaita: neutral grey surfaces, selection as a grey step, and
+// colour only for status, focus rings and default buttons.
 const DARK: Theme = Theme {
-    bg: rgb(0x16181d),
-    text: rgb(0xd7dae0),
-    dim: rgb(0x6b7280),
-    accent: rgb(0x56b6c2),
-    active_bg: rgb(0x005f87),
+    bg: rgb(0x28282c),
+    text: rgb(0xe6e6e8),
+    dim: rgb(0x98989e),
+    border: rgb(0x4a4a50),
+    accent: rgb(0x78aeed),
+    active_bg: rgb(0x45454b),
     active_text: rgb(0xffffff),
-    bar_bg: rgb(0x1e2127),
-    bar_text: rgb(0xb4bac5),
-    button_bg: rgb(0x3a3f4b),
-    button_text: rgb(0xe6e8ec),
-    success: rgb(0x98c379),
-    warning: rgb(0xe5c07b),
-    error: rgb(0xc9484f),
-    prompt: rgb(0x9a57b8),
-    badge_text: rgb(0x16181d),
-    alert_text: rgb(0xffffff),
-    danger_bg: rgb(0x870000),
-    selection_bg: rgb(0x7aa2f7),
-    selection_text: rgb(0x16181d),
-    scroll_track: rgb(0x3a3f4b),
-    scroll_thumb: rgb(0x6b7280),
-    scroll_thumb_focused: rgb(0xa9b0bd),
-    drop_valid: rgb(0x00465a),
-    drop_invalid: rgb(0x5a1414),
+    hover_bg: rgb(0x5a5a61),
+    bar_bg: rgb(0x2e2e32),
+    bar_text: rgb(0xc0c0c5),
+    button_bg: rgb(0x3d3d42),
+    button_text: rgb(0xffffff),
+    success: rgb(0x78e9ab),
+    warning: rgb(0xffc252),
+    error: rgb(0xff938c),
+    badge_text: rgb(0x1d1d20),
+    danger_bg: rgb(0xc01c28),
+    danger_text: rgb(0xffffff),
+    selection_bg: rgb(0x2b4f7d),
+    selection_text: rgb(0xffffff),
+    scroll_track: rgb(0x3a3a3f),
+    scroll_thumb: rgb(0x6a6a70),
+    scroll_thumb_focused: rgb(0x98989e),
+    drop_valid: rgb(0x263f5e),
+    drop_invalid: rgb(0x5c2428),
 };
 
 const LIGHT: Theme = Theme {
-    bg: rgb(0xfafafa),
-    text: rgb(0x24292f),
-    dim: rgb(0x6e7781),
-    accent: rgb(0x0b7285),
-    active_bg: rgb(0xc4e0f5),
-    active_text: rgb(0x0b3350),
-    bar_bg: rgb(0xe4e7eb),
-    bar_text: rgb(0x3d444d),
-    button_bg: rgb(0xd0d5db),
-    button_text: rgb(0x24292f),
-    success: rgb(0x1a7f37),
-    warning: rgb(0x8a5a00),
-    error: rgb(0xcf222e),
-    prompt: rgb(0x8250df),
+    bg: rgb(0xf3f3f5),
+    text: rgb(0x2e2e33),
+    dim: rgb(0x6c6c72),
+    border: rgb(0xc8c8cd),
+    accent: rgb(0x0461be),
+    active_bg: rgb(0xd6d6da),
+    active_text: rgb(0x1a1a1e),
+    hover_bg: rgb(0xc4c4c9),
+    bar_bg: rgb(0xebebed),
+    bar_text: rgb(0x505056),
+    button_bg: rgb(0xdedee2),
+    button_text: rgb(0x2e2e33),
+    success: rgb(0x007c3d),
+    warning: rgb(0x905400),
+    error: rgb(0xc30000),
     badge_text: rgb(0xffffff),
-    alert_text: rgb(0xffffff),
-    danger_bg: rgb(0xa40e26),
-    selection_bg: rgb(0x9cc9ff),
-    selection_text: rgb(0x24292f),
-    scroll_track: rgb(0xd8dde3),
-    scroll_thumb: rgb(0xaab2bd),
-    scroll_thumb_focused: rgb(0x7a828e),
-    drop_valid: rgb(0xb6e3ec),
-    drop_invalid: rgb(0xf5c2c0),
+    danger_bg: rgb(0xc01c28),
+    danger_text: rgb(0xffffff),
+    selection_bg: rgb(0xb9d5f7),
+    selection_text: rgb(0x1a1a1e),
+    scroll_track: rgb(0xdcdce0),
+    scroll_thumb: rgb(0xb4b4ba),
+    scroll_thumb_focused: rgb(0x8c8c93),
+    drop_valid: rgb(0xcfe1f9),
+    drop_invalid: rgb(0xf7cfd1),
 };
 
 const fn rgb(v: u32) -> Color {
@@ -177,12 +180,25 @@ const fn rgb(v: u32) -> Color {
 
 impl Theme {
     /// Build the configured theme. Unknown roles are skipped here; `Config` warns about them.
-    pub fn from_config(cfg: &ThemeConfig, truecolor: bool) -> Result<Self> {
+    ///
+    /// `background` is the terminal's, if it told us; `auto` picks the matching theme.
+    pub fn from_config(
+        cfg: &ThemeConfig,
+        truecolor: bool,
+        background: Option<(u8, u8, u8)>,
+    ) -> Result<Self> {
         let mut theme = match cfg.name.as_str() {
+            "auto" => match background {
+                Some((r, g, b)) => {
+                    let luma = 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b);
+                    if luma > 127_500 { LIGHT } else { DARK }
+                }
+                None => TERMINAL,
+            },
             "terminal" => TERMINAL,
             "dark" => DARK,
             "light" => LIGHT,
-            other => bail!("invalid theme.name `{other}` (expected terminal|dark|light)"),
+            other => bail!("invalid theme.name `{other}` (expected auto|dark|light|terminal)"),
         };
         for (role, value) in &cfg.colors {
             let Some(slot) = theme.role_mut(role) else {
@@ -217,29 +233,46 @@ impl Theme {
         Style::new().fg(self.button_text).bg(self.button_bg)
     }
 
-    /// Bold label on a `warning` background.
+    /// Text on the tab bar, status bar and unfocused pane headers.
+    pub fn bar(&self) -> Style {
+        Style::new().fg(self.bar_text).bg(self.bar_bg)
+    }
+
+    pub fn hover(&self) -> Style {
+        Style::new().fg(self.active_text).bg(self.hover_bg)
+    }
+
+    /// Bold section heading.
+    pub fn heading(&self) -> Style {
+        self.base().add_modifier(Modifier::BOLD)
+    }
+
+    /// Bold label that wants attention.
     pub fn warning_badge(&self) -> Style {
-        Style::new()
-            .fg(self.badge_text)
-            .bg(self.warning)
-            .add_modifier(Modifier::BOLD)
+        badge(self.badge_text, self.warning)
     }
 
-    /// Bold label on an `error` background.
-    pub fn error_badge(&self) -> Style {
-        Style::new()
-            .fg(self.alert_text)
-            .bg(self.error)
-            .add_modifier(Modifier::BOLD)
+    /// Bold label for a failure or a destructive action.
+    pub fn danger_badge(&self) -> Style {
+        badge(self.danger_text, self.danger_bg)
     }
 
-    /// Bold label on an `accent` background.
+    /// Bold label for a mode, or the default button of a dialog.
     pub fn accent_badge(&self) -> Style {
-        Style::new()
-            .fg(self.badge_text)
-            .bg(self.accent)
-            .add_modifier(Modifier::BOLD)
+        badge(self.badge_text, self.accent)
     }
+}
+
+fn badge(fg: Color, bg: Color) -> Style {
+    Style::new().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
+}
+
+/// Frame of a dialog or menu.
+pub fn dialog_block<'a>(title: impl Into<ratatui::widgets::block::Title<'a>>) -> Block<'a> {
+    Block::bordered()
+        .title(title)
+        .title_style(theme().heading())
+        .border_style(Style::new().fg(theme().border))
 }
 
 /// Blank `area` for a dialog: whatever is below must not show through.
@@ -264,17 +297,26 @@ mod tests {
 
     #[test]
     fn overrides_apply_and_bad_values_are_rejected() {
-        let t = Theme::from_config(&cfg("dark", &[("accent", "#ff8800")]), true).unwrap();
+        let t = Theme::from_config(&cfg("dark", &[("accent", "#ff8800")]), true, None).unwrap();
         assert_eq!(t.accent, Color::Rgb(0xff, 0x88, 0));
         assert_eq!(t.text, DARK.text);
-        assert!(Theme::from_config(&cfg("dark", &[("accent", "orangeish")]), true).is_err());
-        assert!(Theme::from_config(&cfg("solarized", &[]), true).is_err());
+        assert!(Theme::from_config(&cfg("dark", &[("accent", "orangeish")]), true, None).is_err());
+        assert!(Theme::from_config(&cfg("solarized", &[]), true, None).is_err());
+    }
+
+    #[test]
+    fn auto_follows_the_terminal_background() {
+        let auto = |bg| Theme::from_config(&cfg("auto", &[]), true, bg).unwrap();
+        assert_eq!(auto(Some((0xff, 0xff, 0xff))), LIGHT);
+        assert_eq!(auto(Some((0xfd, 0xf6, 0xe3))), LIGHT);
+        assert_eq!(auto(Some((0x00, 0x2b, 0x36))), DARK);
+        assert_eq!(auto(None), TERMINAL);
     }
 
     #[test]
     fn no_rgb_without_truecolor() {
         for name in ["terminal", "dark", "light"] {
-            let t = Theme::from_config(&cfg(name, &[]), false).unwrap();
+            let t = Theme::from_config(&cfg(name, &[]), false, None).unwrap();
             t.map(|c| {
                 assert!(!matches!(c, Color::Rgb(..)), "{name}: {c:?}");
                 c
@@ -302,7 +344,7 @@ mod tests {
         for (name, t) in [("dark", DARK), ("light", LIGHT)] {
             for (what, fg, bg, min) in [
                 ("text", t.text, t.bg, 4.5),
-                ("dim", t.dim, t.bg, 3.0),
+                ("dim", t.dim, t.bg, 4.5),
                 ("accent", t.accent, t.bg, 4.5),
                 ("warning", t.warning, t.bg, 4.5),
                 ("success", t.success, t.bg, 4.5),
@@ -310,13 +352,14 @@ mod tests {
                 ("working on active", t.success, t.active_bg, 3.0),
                 ("done on active", t.warning, t.active_bg, 3.0),
                 ("bar", t.bar_text, t.bar_bg, 4.5),
-                ("tab", t.bar_text, t.button_bg, 4.5),
+                ("bar warning", t.warning, t.bar_bg, 4.5),
+                ("bar error", t.error, t.bar_bg, 4.5),
+                ("hover", t.active_text, t.hover_bg, 4.5),
                 ("button", t.button_text, t.button_bg, 4.5),
                 ("accent badge", t.badge_text, t.accent, 4.5),
                 ("warning badge", t.badge_text, t.warning, 4.5),
-                ("error badge", t.alert_text, t.error, 4.5),
-                ("prompt badge", t.alert_text, t.prompt, 4.5),
-                ("danger", t.alert_text, t.danger_bg, 4.5),
+                ("error", t.error, t.bg, 4.5),
+                ("danger", t.danger_text, t.danger_bg, 4.5),
                 ("selection", t.selection_text, t.selection_bg, 4.5),
             ] {
                 let (a, b) = (lum(fg), lum(bg));

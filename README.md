@@ -11,7 +11,7 @@ A Herdr-inspired terminal user interface client for the [Rex](https://www.superl
 - **Agents at a glance:** a collapsible sidebar list of every agent on every host with its state and latest message, blocked ones first. Tabs, sessions, the status bar and the terminal title show what needs attention, and one key or click jumps there.
 - **Full mouse & keyboard workflow:** clickable tabs/panes/headers, drag-and-drop pane splitting and tab/session reordering, scrollbars on panes and the command palette, and a unified `Ctrl+Shift` keymap with no prefix key.
 - **Command palette & Go To picker:** fuzzy search across commands (`Ctrl+Shift+P`) and panes across hosts/sessions (`Ctrl+Shift+G`), with a preview of the selected pane.
-- **Themes:** your terminal's own colors, or fixed `dark` and `light` palettes, with overrides for every color.
+- **Themes:** neutral dark and light palettes, chosen from your terminal's background, with overrides for every color.
 - **Vim-style copy mode:** scrollback navigation, search (`/` / `?`), char/line/block visual selection, OSC 52 and native clipboard yanking.
 - **Multi-host & floating layers:** attach to local Unix sockets or remote WebSocket Rex servers, manage tiled splits and floating layers, and restore your last viewed session/window on restart.
 
@@ -98,12 +98,12 @@ The activity badges come from programs that report their status to Rex with OSC 
 
 ```toml
 [ui]
-icons = "nerd"             # "unicode", "ascii" or "nerd" (needs a Nerd Font)
+icons = "unicode"          # "unicode", "ascii" or "nerd" (needs a Nerd Font)
 image_protocol = "auto"    # "auto", "kitty", "sixel" or "none"
 close_confirm = "always"   # "always", "if_running" or "never"
 
 [theme]
-name = "dark"              # "terminal", "dark" or "light"
+name = "auto"              # "auto", "dark", "light" or "terminal"
 accent = "#ff8800"         # override any color: "#rrggbb", 0-255 or a name
 
 [keys]                     # command IDs: tui-rex --list-commands
@@ -111,7 +111,9 @@ accent = "#ff8800"         # override any color: "#rrggbb", 0-255 or a name
 "host.detach" = []         # unbind
 ```
 
-Theme colors: `bg`, `text`, `dim`, `accent`, `active_bg`, `active_text`, `bar_bg`, `bar_text`, `button_bg`, `button_text`, `success`, `warning`, `error`, `prompt`, `badge_text`, `alert_text`, `danger_bg`, `selection_bg`, `selection_text`, `scroll_track`, `scroll_thumb`, `scroll_thumb_focused`, `drop_valid`, `drop_invalid`. They apply to what `tui-rex` draws; programs in panes keep their own colors.
+`auto` uses `dark` or `light` to match the terminal's background, and `terminal` (the terminal's own 16 colors) when the terminal doesn't report it.
+
+Theme colors: `bg`, `text`, `dim`, `border`, `accent`, `active_bg`, `active_text`, `hover_bg`, `bar_bg`, `bar_text`, `button_bg`, `button_text`, `success`, `warning`, `error`, `badge_text`, `danger_bg`, `danger_text`, `selection_bg`, `selection_text`, `scroll_track`, `scroll_thumb`, `scroll_thumb_focused`, `drop_valid`, `drop_invalid`. They apply to what `tui-rex` draws; programs in panes keep their own colors.
 
 The last viewed server, session and tab are stored in `~/.local/state/tui-rex/state.json` (or `$XDG_STATE_HOME/tui-rex/state.json`).
 
