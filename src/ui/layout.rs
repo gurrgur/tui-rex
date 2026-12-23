@@ -81,6 +81,12 @@ impl PaneSlot {
             self.content_rect.width += sb.width;
         }
     }
+
+    /// Give the buttons' space to the title.
+    pub fn hide_buttons(&mut self) {
+        self.buttons.clear();
+        self.title_rect = self.header_rect;
+    }
 }
 
 /// Mouse feedback the render thread draws (hover highlight + hint, drag preview, tab peek).
@@ -90,6 +96,8 @@ pub struct PointerUi {
     pub hover: Option<(Rect, String)>,
     /// Scrollbar lane under the pointer.
     pub hovered_scrollbar: Option<Rect>,
+    /// Pane under the pointer: its header shows buttons even when it isn't focused.
+    pub hovered_pane: Option<String>,
     pub drop: Option<DropPreview>,
     /// Window drawn instead of the active one while a pane drag dwells on its tab (client-local).
     pub peek_window: Option<String>,

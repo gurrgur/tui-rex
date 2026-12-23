@@ -165,6 +165,13 @@ impl MouseController {
         }
     }
 
+    fn set_hovered_pane(&mut self, block_id: Option<&str>) {
+        if self.pointer.hovered_pane.as_deref() != block_id {
+            self.pointer.hovered_pane = block_id.map(str::to_owned);
+            self.pointer_dirty = true;
+        }
+    }
+
     fn set_scrollbar_hover(&mut self, track: Option<Rect>) {
         if self.pointer.hovered_scrollbar != track {
             self.pointer.hovered_scrollbar = track;
@@ -265,6 +272,8 @@ impl MouseController {
         ) {
             if matches!(event.kind, MouseEventKind::Moved) {
                 self.set_hover(hover_target(layout, snap, col, row));
+                let pane = layout.pane_at(col, row).map(|p| p.block_id.as_str());
+                self.set_hovered_pane(pane);
             }
             let track = layout
                 .pane_at(col, row)
@@ -972,10 +981,9 @@ impl MouseController {
                 *peek = None;
             }
             let pointer = PointerUi {
-                hover: None,
-                hovered_scrollbar: None,
                 drop: target.map(|t| t.preview),
                 peek_window: peek.clone(),
+                ..Default::default()
             };
             self.set_pointer(pointer);
             return MouseOutcome::None;

@@ -64,7 +64,7 @@ impl Default for UiConfig {
             sidebar_width: 24,
             sidebar_auto_collapse_cols: 90,
             pane_headers: "always".to_owned(),
-            icons: "nerd".to_owned(),
+            icons: "unicode".to_owned(),
             image_protocol: "auto".to_owned(),
             pane_scrollbars: true,
             tab_numbers: true,

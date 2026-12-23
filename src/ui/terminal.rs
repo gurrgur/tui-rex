@@ -160,6 +160,12 @@ pub fn draw_workspace(
         if no_scrollback(p) {
             p.reclaim_scrollbar();
         }
+        // Buttons only where they are likely to be used; other headers keep the space for status.
+        if fallback_block != Some(p.block_id.as_str())
+            && cfg.pointer.hovered_pane.as_deref() != Some(p.block_id.as_str())
+        {
+            p.hide_buttons();
+        }
     }
 
     draw_sidebar(f, snap, &mut layout);
@@ -662,6 +668,18 @@ fn pane_title(label: &str, info: Option<&PaneInfo>, width: usize) -> String {
     if let Some(progress) = progress {
         title.push_str(&progress);
     }
+    // What the agent is doing gets whatever room is left, if it is enough to be useful.
+    if let Some(msg) = info
+        .filter(|_| state != ProgramState::Idle)
+        .and_then(|p| p.status_msg.as_deref())
+    {
+        let room = width.saturating_sub(display_width(&title) + 3);
+        let msg = sanitize_label(msg.trim(), room);
+        if room >= 8 && !msg.is_empty() {
+            title.push_str(" · ");
+            title.push_str(&msg);
+        }
+    }
     title
 }
 
@@ -1140,7 +1158,7 @@ mod tests {
             is_terminal: true,
             description: None,
             stream_error: None,
-            state: ProgramState::Working,
+            state: ProgramState::Idle,
             blocked_kind: None,
             app_name: None,
             status_msg: Some("Verbose agent message".into()),
@@ -1158,10 +1176,15 @@ mod tests {
             " Claude Code · tui-rex/src"
         );
         assert_eq!(pane_title(&info.label, Some(&info), 14), " Claude Code");
-        info.state = ProgramState::Done;
+        info.state = ProgramState::Working;
         assert_eq!(
-            pane_title(&info.label, Some(&info), 48),
-            " Claude Code · tui-rex/src"
+            pane_title(&info.label, Some(&info), 60),
+            " Claude Code · tui-rex/src · Verbose agent message"
+        );
+        assert_eq!(
+            pane_title(&info.label, Some(&info), 34),
+            " Claude Code · tui-rex/src",
+            "no message fragment too short to read"
         );
         info.state = ProgramState::Blocked;
         info.blocked_kind = Some(crate::rex::activity::BlockedKind::Permission);
@@ -1330,6 +1353,71 @@ mod pointer_tests {
             block_id: Some(b.into()),
             ..Default::default()
         }))
+    }
+
+    #[test]
+    fn header_buttons_show_on_focused_and_hovered_panes_only() {
+        let leaf = |id: &str| {
+            Some(Box::new(rexrs::api::session::ViewLayoutNode {
+                block_id: Some(id.into()),
+                ..Default::default()
+            }))
+        };
+        let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
+        snap.status = ConnectionStatus::Connected;
+        snap.layout_root = Some(rexrs::api::session::ViewLayoutNode {
+            split: Some(rexrs::api::session::Split {
+                split_id: None,
+                direction: SplitDirection::Horizontal,
+                ratio: 0.5,
+                before: leaf("b1"),
+                after: leaf("b2"),
+            }),
+            ..Default::default()
+        });
+        snap.target = Some(crate::rex::state::ActiveTarget {
+            session_id: "s".into(),
+            session_label: "s".into(),
+            window_id: "w".into(),
+            window_label: "w".into(),
+            block_id: "b1".into(),
+            block_label: "b1".into(),
+            creator_name: String::new(),
+            owner: None,
+            is_terminal: true,
+        });
+        let buttons = |hovered: Option<&str>| {
+            let cfg = UiRenderConfig {
+                chrome: ChromeLayoutConfig {
+                    sidebar_visible: false,
+                    sidebar_width: 20,
+                    sidebar_auto_collapse_cols: 0,
+                    pane_headers: PaneHeaderMode::Always,
+                    pane_scrollbars: true,
+                },
+                tab_numbers: true,
+                truecolor: true,
+                icons: IconSet::Unicode,
+                pointer: PointerUi {
+                    hovered_pane: hovered.map(str::to_owned),
+                    ..Default::default()
+                },
+            };
+            let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
+            let mut lay = ComputedLayout::default();
+            term.draw(|f| lay = draw_workspace(f, &snap, &UiMode::Terminal, &cfg).0)
+                .unwrap();
+            lay.panes
+                .iter()
+                .map(|p| {
+                    // Hit areas follow what is drawn: without buttons the title fills the header.
+                    assert_eq!(p.buttons.is_empty(), p.title_rect == p.header_rect);
+                    p.buttons.len()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(buttons(None), [4, 0]);
+        assert_eq!(buttons(Some("b2")), [4, 4]);
     }
 
     #[test]
@@ -1622,6 +1710,7 @@ mod pointer_tests {
             }),
             peek_window: Some("w2".into()),
             hovered_scrollbar: None,
+            hovered_pane: None,
         };
         for (w, h) in [(100, 30), (40, 10), (12, 4), (1, 1)] {
             let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
