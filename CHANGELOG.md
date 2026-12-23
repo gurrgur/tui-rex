@@ -18,6 +18,7 @@
 - Pane buttons appear only on the focused pane and the one under the pointer. Other headers use the space for the agent's message.
 - The tab close button is three cells wide, like the pane buttons.
 - `icons` defaults to `"unicode"`, which needs no Nerd Font. Set `icons = "nerd"` for the previous look.
+- Tab numbers are off by default. Turn them on with "Tab numbers" in the settings (`tab_numbers`).
 - Selected rows, the active tab and the focused pane's header are grey instead of blue. When a blocked or failed pane is not focused, its header has colored text instead of a solid color.
 - Session names are readable on light backgrounds.
 

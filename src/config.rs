@@ -71,7 +71,7 @@ impl Default for UiConfig {
             icons: "unicode".to_owned(),
             image_protocol: "auto".to_owned(),
             pane_scrollbars: true,
-            tab_numbers: true,
+            tab_numbers: false,
             close_confirm: "if_running".to_owned(),
             done_badge_ttl_secs: 3600,
             osc52_clipboard: true,

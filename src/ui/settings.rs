@@ -256,7 +256,8 @@ mod tests {
     #[test]
     fn shows_every_setting_with_its_value_when_there_is_room() {
         let mut d = dialog();
-        d.context.config.ui.tab_numbers = false;
+        d.context.config.ui.tab_numbers = true;
+        d.context.config.ui.terminal_title = false;
         let (rows, layout) = render(&d, 100, 40);
         let text = rows.join("\n");
         for want in [
@@ -272,7 +273,7 @@ mod tests {
         assert_eq!(layout.settings_rows.len(), Setting::ALL.len());
         assert!(layout.list_scrollbar.is_none());
         let changed: Vec<_> = rows.iter().filter(|r| r.contains('•')).collect();
-        assert!(changed.len() == 1 && changed[0].contains("Tab numbers"));
+        assert!(changed.len() == 2 && changed[0].contains("Tab numbers"));
         // Controls are where they are drawn.
         for slot in &layout.settings_rows {
             for (_, r) in &slot.controls {
