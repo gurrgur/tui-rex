@@ -6,6 +6,7 @@ use crate::{
             parse_process_body,
         },
         input_queue::InputQueue,
+        preview::{MIN_FORMAT_AREA_API, PanePreview, PreviewLoader},
         prompt::{MIN_PROMPT_API, RexPrompt, RexPromptAnswer, parse_prompt_requested},
         state::{
             ActiveTarget, DropRecovery, FloatingLayerInfo, HostState, PaneInfo, SessionItem,
@@ -69,13 +70,6 @@ const MAX_RECENT_CLIPBOARD: usize = 8;
 const MAX_BLOB_READ_BYTES: usize = 4 * 1024 * 1024;
 const MAX_INNER_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
 const BLOB_CHUNK_MAX_BYTES: i64 = 983_040;
-/// `terminal.format` honours `area` from this revision on.
-const MIN_FORMAT_AREA_API: u32 = 37;
-const PREVIEW_BYTES: i64 = 32 * 1024;
-const PREVIEW_LINES: usize = 100;
-const PREVIEW_DELAY: Duration = Duration::from_millis(80);
-const PREVIEW_REFRESH: Duration = Duration::from_secs(1);
-const PREVIEW_TIMEOUT: Duration = Duration::from_secs(2);
 const CLIPBOARD_EXPIRY: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,13 +120,6 @@ pub struct HostGroupItem {
     pub sessions: Vec<SessionItem>,
     pub state: ProgramState,
     pub attention_count: usize,
-}
-
-/// The end of a pane's screen as plain text, for panes that have no live stream.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PanePreview {
-    pub block_id: String,
-    pub lines: Vec<String>,
 }
 
 /// Owned snapshot delivered from the per-host `LocalSet` thread to the Render OS thread over a
@@ -633,6 +620,7 @@ impl ActiveStreamTask {
     }
 }
 
+/// What the UI wants to see, kept across reconnects.
 #[derive(Clone, Debug, Default)]
 struct DesiredViewports {
     /// Explicit per-block content dimensions computed by the UI layout engine.
@@ -640,6 +628,8 @@ struct DesiredViewports {
     /// Fallback single-pane dimensions when caller sends `ViewportResized`.
     fallback: Option<(u16, u16)>,
     cell_px: Option<(u16, u16)>,
+    /// `(session, block)` selected in "Go to Pane".
+    preview: Option<(String, String)>,
 }
 
 impl DesiredViewports {
@@ -731,6 +721,7 @@ async fn run_host_loop(
                         break;
                     }
                     Some(HostCommand::Activate) => is_passive = false,
+                    Some(HostCommand::Preview(target)) => desired_viewports.preview = target,
                     Some(HostCommand::ViewportResized {
                         cols,
                         rows,
@@ -813,6 +804,7 @@ async fn run_host_loop(
                         break;
                     }
                     Some(HostCommand::Activate) => is_passive = false,
+                    Some(HostCommand::Preview(target)) => desired_viewports.preview = target,
                     Some(HostCommand::ViewportResized { cols, rows, cell_px }) => {
                         desired_viewports.fallback = Some((cols, rows));
                         desired_viewports.cell_px = cell_px;
@@ -924,9 +916,8 @@ async fn run_connected_session(
         active_prompt: None,
         preview: None,
     };
-    // `(session, block)` the palette wants to see, and when to fetch it next.
-    let mut preview_target: Option<(String, String)> = None;
-    let mut preview_at: Option<Instant> = None;
+    let mut preview = PreviewLoader::default();
+    preview.set_target(desired_viewports.preview.clone());
     let mut pending_border_resizes: HashMap<BorderKey, PendingBorderResize> = HashMap::new();
     let mut border_resize_at: Option<Instant> = None;
     let mut pending_layer_resizes: HashMap<String, [f64; 4]> = HashMap::new();
@@ -1144,12 +1135,6 @@ async fn run_connected_session(
                     tokio::time::sleep_until(tokio::time::Instant::from_std(*exp)).await
                 }
                 None => std::future::pending::<()>().await,
-            }
-        };
-        let preview_sleep = async {
-            match preview_at {
-                Some(at) => tokio::time::sleep_until(at.into()).await,
-                None => std::future::pending().await,
             }
         };
         let bg_hydrate_sleep = async {
@@ -1817,9 +1802,8 @@ async fn run_connected_session(
                         }
                     }
                     HostCommand::Preview(target) => {
-                        // The delay skips panes the selection only passes over.
-                        preview_at = target.is_some().then(|| Instant::now() + PREVIEW_DELAY);
-                        preview_target = target;
+                        preview.set_target(target.clone());
+                        desired_viewports.preview = target;
                         channels.preview = None;
                     }
                     HostCommand::HydrateAllForGoto => {
@@ -2877,39 +2861,24 @@ async fn run_connected_session(
                 );
             }
 
-            _ = preview_sleep => {
-                preview_at = None;
-                if let Some((sid, bid)) = &preview_target {
-                    // A pane that can't be read shows as empty rather than loading forever.
-                    let lines = tokio::time::timeout(
-                        PREVIEW_TIMEOUT,
-                        fetch_preview(&mut client, api_revision, sid, bid),
-                    )
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default();
-                    // Servers before `area` render the whole scrollback each time: fetch once.
-                    if api_revision >= MIN_FORMAT_AREA_API {
-                        preview_at = Some(Instant::now() + PREVIEW_REFRESH);
-                    }
-                    let preview = PanePreview { block_id: bid.clone(), lines };
-                    if channels.preview.as_deref() != Some(&preview) {
-                        channels.preview = Some(Arc::new(preview));
-                        publish_snapshot(
-                            snapshot_tx,
-                            &config.endpoint,
-                            if is_stale { ConnectionStatus::Stale } else { ConnectionStatus::Connected },
-                            &state,
-                            &active_streams,
-                            &stream_errors,
-                            input_queue.is_stalled(),
-                            &shadowed_bindings,
-                            &channels,
-                            current_notice(&mut notice, Instant::now()),
-                            frame_seq,
-                        );
-                    }
+            event = preview.next() => {
+                if let Some(loaded) = preview.advance(event, &mut client, api_revision).await
+                    && channels.preview.as_deref() != Some(&loaded)
+                {
+                    channels.preview = Some(Arc::new(loaded));
+                    publish_snapshot(
+                        snapshot_tx,
+                        &config.endpoint,
+                        if is_stale { ConnectionStatus::Stale } else { ConnectionStatus::Connected },
+                        &state,
+                        &active_streams,
+                        &stream_errors,
+                        input_queue.is_stalled(),
+                        &shadowed_bindings,
+                        &channels,
+                        current_notice(&mut notice, Instant::now()),
+                        frame_seq,
+                    );
                 }
             }
 
@@ -4556,40 +4525,6 @@ async fn yank_block_text(
                 .ok_or_else(|| "Pane not ready".to_owned())
         }
     }
-}
-
-/// The last lines of a pane's screen (at most [`PREVIEW_LINES`]), without attaching to it.
-async fn fetch_preview(
-    client: &mut ControlClient,
-    api_revision: u32,
-    session_id: &str,
-    block_id: &str,
-) -> anyhow::Result<Vec<String>> {
-    let mut req = TerminalFormat::new();
-    req.format = Some("text".to_owned());
-    req.trim = Some(true);
-    req.max_bytes = Some(PREVIEW_BYTES);
-    if api_revision >= MIN_FORMAT_AREA_API {
-        req.area = Some(TerminalArea::new().from(json!({ "tag": "active", "x": 0, "y": 0 })));
-    }
-    let first = call_timed(client, req.on(session_id, block_id)).await?;
-    let mut text = first.content;
-    // More than fits in one reply: the screen is at the end.
-    if let (Some(id), Some(total)) = (first.id, first.total)
-        && total > text.len() as i64
-    {
-        let tail = TerminalBlobRead::new()
-            .id(id)
-            .offset((total - PREVIEW_BYTES).max(0))
-            // Not PREVIEW_BYTES: the limit counts JSON escapes, which would cut off the end.
-            .max_bytes(BLOB_CHUNK_MAX_BYTES);
-        text = call_timed(client, tail.on(session_id, block_id))
-            .await?
-            .data;
-    }
-    let lines: Vec<&str> = text.trim_end().lines().collect();
-    let start = lines.len().saturating_sub(PREVIEW_LINES);
-    Ok(lines[start..].iter().map(|l| (*l).to_owned()).collect())
 }
 
 async fn fetch_formatted_blob(

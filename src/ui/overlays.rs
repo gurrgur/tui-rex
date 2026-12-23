@@ -547,8 +547,9 @@ fn split_for_preview(inner: Rect) -> Option<(Rect, Rect)> {
         let x = list.right() + 1;
         let preview = Rect::new(x, inner.y, inner.right() - x, inner.height);
         Some((list, preview))
-    } else if inner.height >= 20 {
-        let list_h = inner.height / 2;
+    } else if inner.height >= 16 {
+        // At least six panes stay visible besides the search row and the footer.
+        let list_h = (inner.height / 2).max(9);
         let list = Rect::new(inner.x, inner.y, inner.width, list_h);
         let y = list.bottom() + 1;
         let preview = Rect::new(inner.x, y, inner.width, inner.bottom() - y);
@@ -1006,7 +1007,7 @@ mod tests {
     fn goto_rows_tell_panes_apart_and_preview_the_selected_one() {
         use crate::rex::{
             activity::{GotoEntry, ProgramState},
-            host::PanePreview,
+            preview::PanePreview,
         };
         let entry = |id: &str, cwd: &str, state, msg: Option<&str>| GotoEntry {
             host_id: "local".into(),
@@ -1062,7 +1063,7 @@ mod tests {
         snap.preview = preview("b1");
         assert!(render(&snap, 150, 30).0.contains("Loading preview"));
         snap.preview = preview("b2");
-        for (w, h) in [(150, 30), (80, 40)] {
+        for (w, h) in [(150, 30), (80, 40), (80, 24)] {
             let (text, layout) = render(&snap, w, h);
             assert!(
                 text.contains("line 98") && !text.contains("line 0 "),

@@ -869,6 +869,15 @@ async fn run_reconnect_flow(sock: &std::path::Path, session_id: &str) -> Result<
         host.send(HostCommand::SelectWindow(other.clone()));
         wait_for(&host, "second tab", |s| viewed(s).as_ref() == Some(&other)).await?;
 
+        // "Go to Pane" is open on the first tab's pane.
+        let hidden = first.target.as_ref().ok_or("no target")?.block_id.clone();
+        host.send(HostCommand::Preview(Some((
+            session_id.to_owned(),
+            hidden.clone(),
+        ))));
+        let previewed = |s: &HostSnapshot| s.preview.as_ref().is_some_and(|p| p.block_id == hidden);
+        wait_for(&host, "preview", previewed).await?;
+
         let _ = cut_tx.send(());
         wait_for(&host, "disconnect", |s| {
             matches!(s.status, ConnectionStatus::Reconnecting(_))
@@ -881,6 +890,10 @@ async fn run_reconnect_flow(sock: &std::path::Path, session_id: &str) -> Result<
         if viewed(&back).as_ref() != Some(&other) {
             return Err(format!("came back on {:?}, not {other}", viewed(&back)));
         }
+        if previewed(&back) {
+            return Err("the preview is from the old connection".to_owned());
+        }
+        wait_for(&host, "preview after reconnect", previewed).await?;
         Ok(())
     }
     .await;

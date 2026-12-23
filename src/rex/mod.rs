@@ -2,6 +2,7 @@ pub mod activity;
 pub mod host;
 pub mod input_queue;
 pub mod manager;
+pub mod preview;
 pub mod prompt;
 pub mod state;
 pub mod terminal;
