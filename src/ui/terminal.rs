@@ -998,6 +998,9 @@ pub fn gate_cursor(
     })
 }
 
+/// Narrower status bars keep their space for status.
+const SETTINGS_BUTTON_MIN_WIDTH: u16 = 90;
+
 /// Folder, scroll position and agent message of the focused pane, for the status bar.
 fn focused_pane_context(snap: &HostSnapshot, width: usize) -> Option<String> {
     let block_id = snap.target.as_ref().map(|t| t.block_id.as_str())?;
@@ -1058,12 +1061,19 @@ fn draw_status_bar(
         f.buffer_mut()
             .set_string(btn.x, btn.y, &btn_text, theme().button());
         layout.palette_btns.push(btn);
-        let gear = Rect::new(btn.x - 3, full.y, 3, 1);
-        let glyph = format!(" {} ", cfg.icons.settings());
-        f.buffer_mut()
-            .set_string(gear.x, gear.y, glyph, theme().button());
-        layout.settings_btn = Some(gear);
-        Rect::new(full.x, full.y, full.width - btn_w - 3, 1)
+        let mut right = btn.x;
+        // The palette has it too, so it is the first to go when space is short.
+        let label = cfg.icons.settings_label();
+        let w = label.chars().count() as u16;
+        if full.width >= SETTINGS_BUTTON_MIN_WIDTH {
+            let settings = Rect::new(btn.x - w - 1, full.y, w, 1);
+            f.buffer_mut()
+                .set_string(settings.x, settings.y, label, theme().button());
+            layout.settings_btn = Some(settings);
+            right = settings.x;
+        }
+        // One cell apart from the status labels.
+        Rect::new(full.x, full.y, right - full.x - 1, 1)
     } else {
         full
     };
@@ -1648,6 +1658,19 @@ mod pointer_tests {
         };
         assert!(row(&term, 9).contains("STALE"), "{}", row(&term, 9));
         assert!(!row(&term, 0).contains("STALE"));
+
+        let settings = lay.settings_btn.unwrap();
+        let label: String = row(&term, 9)
+            .chars()
+            .skip(settings.x.into())
+            .take(settings.width.into())
+            .collect();
+        assert_eq!(label, " Settings ");
+        assert_eq!(
+            settings.right() + 1,
+            lay.palette_btns[0].x,
+            "one cell apart"
+        );
 
         let btn = lay.palette_btns[0];
         let hover = PointerUi {

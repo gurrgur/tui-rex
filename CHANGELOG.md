@@ -4,7 +4,7 @@
 
 ### Added
 
-- Settings dialog (`Ctrl+,`, the `⚙` button, or `s` when no server can be reached). Changes apply at once and are saved to `config.toml`, keeping comments and formatting.
+- Settings dialog (`Ctrl+,`, the `Settings` button, or `s` when no server can be reached). Changes apply at once and are saved to `config.toml`, keeping comments and formatting.
 - Switch to another Rex server without restarting, from the settings dialog.
 - Collapsible agents list at the bottom of the sidebar, across all hosts, blocked agents first. Click an agent to go to its pane, or the heading to collapse the list (`view.toggle_agents`).
 - "Go to Pane" shows each pane's folder and what it is doing, and previews the selected pane.

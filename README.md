@@ -17,10 +17,11 @@ A Herdr-inspired terminal user interface client for the [Rex](https://www.superl
 - **Multi-host & floating layers:** attach to local Unix sockets or remote WebSocket Rex servers, manage tiled splits and floating layers, and restore your last viewed session/window on restart.
 
 <details>
-<summary>More screenshots (Command Palette &amp; Go to Pane)</summary>
+<summary>More screenshots (Command Palette, Go to Pane &amp; Settings)</summary>
 
 ![Command Palette](assets/palette.png)
 ![Go to Pane](assets/goto.png)
+![Settings](assets/settings.png)
 
 </details>
 
@@ -96,7 +97,7 @@ The activity badges come from programs that report their status to Rex with OSC 
 
 ## Configuration
 
-Press `Ctrl+,` or click `⚙` in the status bar to change the common settings. Changes apply at once, including switching to another Rex server, and are saved to the config file without touching the rest of it.
+Press `Ctrl+,` or click `Settings` in the status bar to change the common settings. Changes apply at once, including switching to another Rex server, and are saved to the config file without touching the rest of it.
 
 `tui-rex` reads `~/.config/tui-rex/config.toml` (or `$XDG_CONFIG_HOME/tui-rex/config.toml`). All settings are optional; `tui-rex --print-config` shows every setting and its value, and `tui-rex --check` reports mistakes.
 

@@ -50,12 +50,12 @@ impl IconSet {
         }
     }
 
-    /// Glyph of the button that opens the settings.
-    pub fn settings(self) -> &'static str {
+    /// Label of the button that opens the settings. Only Nerd Fonts have a cog that is legible at
+    /// text size.
+    pub fn settings_label(self) -> &'static str {
         match self {
-            Self::Nerd => "\u{f0493}", // nf-md-cog
-            Self::Unicode => "⚙",
-            Self::Ascii => "*",
+            Self::Nerd => " \u{f0493} Settings ", // nf-md-cog
+            _ => " Settings ",
         }
     }
 
