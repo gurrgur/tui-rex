@@ -274,12 +274,13 @@ pub fn draw_workspace(
                 snap.zoomed_block_id.is_some() || snap.floating_zoomed_block_id.is_some();
             for pane in &layout.panes {
                 let is_focused = focused_block_id == Some(pane.block_id.as_str());
+                let is_hovered = hovered_pane.as_deref() == Some(pane.block_id.as_str());
                 let info = snap.panes.get(&pane.block_id);
                 let frame = snap.frames.get(&pane.block_id).map(|arc| arc.as_ref());
                 if let Some(hdr) = pane.header_rect {
                     let label = pane_label(snap, &pane.block_id);
                     draw_pane_header(
-                        f, hdr, pane, info, &label, is_focused, any_zoomed, cfg.icons,
+                        f, hdr, pane, info, &label, is_focused, any_zoomed, is_hovered, cfg.icons,
                     );
                 }
                 // Peeked panes usually have no stream: a labelled placeholder, not "Restoring".
@@ -325,7 +326,15 @@ pub fn draw_workspace(
                 {
                     pane_cursor = None;
                 }
-                if let Some(c) = draw_floating_layer(f, layer, snap, mode, focused_block_id, cfg) {
+                if let Some(c) = draw_floating_layer(
+                    f,
+                    layer,
+                    snap,
+                    mode,
+                    focused_block_id,
+                    hovered_pane.as_deref(),
+                    cfg,
+                ) {
                     pane_cursor = Some(c);
                 }
             }
@@ -366,6 +375,7 @@ fn draw_floating_layer(
     snap: &HostSnapshot,
     mode: &UiMode,
     focused_block_id: Option<&str>,
+    hovered_pane: Option<&str>,
     cfg: &UiRenderConfig,
 ) -> Option<OuterCursor> {
     f.render_widget(Clear, layer.outer_rect);
@@ -408,11 +418,14 @@ fn draw_floating_layer(
     let mut out_cursor = None;
     for pane in &layer.panes {
         let is_focused = focused_block_id == Some(pane.block_id.as_str());
+        let is_hovered = hovered_pane == Some(pane.block_id.as_str());
         let info = snap.panes.get(&pane.block_id);
         let frame = snap.frames.get(&pane.block_id).map(|arc| arc.as_ref());
         if let Some(hdr) = pane.header_rect {
             let label = pane_label(snap, &pane.block_id);
-            draw_pane_header(f, hdr, pane, info, &label, is_focused, false, cfg.icons);
+            draw_pane_header(
+                f, hdr, pane, info, &label, is_focused, false, is_hovered, cfg.icons,
+            );
         }
         let copy_cursor = match mode {
             UiMode::Copy {
@@ -592,7 +605,7 @@ fn draw_pointer(
     let area = *buf.area();
     let clip = |r: Rect| r.intersection(area);
     if let Some(r) = hover {
-        // Rows, tabs and headers are wide: a hint of a highlight is enough, and their colours mean
+        // Rows and tabs are wide: a hint of a highlight is enough, and their colours mean
         // something. The active ones keep their stronger look.
         let surface = layout.hover_surface(r);
         if let Some((area, on_bar)) = surface {
@@ -742,6 +755,7 @@ fn draw_pane_header(
     label: &str,
     focused: bool,
     zoomed: bool,
+    hovered: bool,
     icons: IconSet,
 ) {
     let buf = f.buffer_mut();
@@ -754,6 +768,11 @@ fn draw_pane_header(
             ProgramState::Error => theme().bar().fg(theme().error),
             ProgramState::Working | ProgramState::Done | ProgramState::Idle => theme().bar(),
         }
+    };
+    let style = if hovered && !focused {
+        style.patch(theme().bar_hover())
+    } else {
+        style
     };
     for x in area.x..area.x + area.width {
         if let Some(cell) = buf.cell_mut((x, area.y)) {
@@ -1543,7 +1562,7 @@ mod pointer_tests {
     }
 
     #[test]
-    fn unfocused_tabs_and_headers_react_to_the_pointer_but_contents_do_not() {
+    fn unfocused_tabs_and_panes_react_to_the_pointer_but_contents_do_not() {
         let leaf = |id: &str| {
             Some(Box::new(rexrs::api::session::ViewLayoutNode {
                 block_id: Some(id.into()),
@@ -1642,8 +1661,18 @@ mod pointer_tests {
         let (quiet, button, _) = draw((zoom.x + 1, 1), 1);
         assert_eq!((quiet, button), (span(header), span(zoom)));
 
+        // Anywhere in the pane does the same as on its header, where the buttons appear too. The
+        // contents, and the focused pane, stay as they are.
         for y in 0..9 {
-            let (quiet, button, _) = draw((header.x + 5, 5), y);
+            let (quiet, button, lay) = draw((header.x + 5, 5), y);
+            let want = if y == header.y {
+                span(header)
+            } else {
+                none.clone()
+            };
+            assert_eq!((quiet, button), (want, none.clone()), "row {y}");
+            assert!(!lay.panes[1].buttons.is_empty());
+            let (quiet, button, _) = draw((5, 5), y);
             assert_eq!((quiet, button), (none.clone(), none.clone()), "row {y}");
         }
     }

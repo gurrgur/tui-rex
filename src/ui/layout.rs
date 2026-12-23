@@ -290,25 +290,9 @@ impl DialogId {
 }
 
 impl ComputedLayout {
-    /// What lights up quietly when the pointer is on `rect`: the sidebar row, tab or pane header
-    /// that is, or that has it as a button. `true` for the ones on the tab bar's background.
+    /// What lights up quietly when the pointer is on `rect`: the sidebar row or tab that is, or
+    /// that has it as a button. `true` for tabs. Pane headers light up with the whole pane.
     pub fn hover_surface(&self, rect: Rect) -> Option<(Rect, bool)> {
-        let tab = self
-            .tabs
-            .iter()
-            .find(|t| t.rect == rect || t.close_btn == Some(rect))
-            .map(|t| t.rect);
-        let floating = self.floating_layers.iter().flat_map(|l| &l.panes);
-        let header = || {
-            self.panes
-                .iter()
-                .chain(floating)
-                .find(|p| {
-                    let mut buttons = p.buttons.iter().chain(&p.hidden_buttons);
-                    p.title_rect == Some(rect) || buttons.any(|(_, r)| *r == rect)
-                })
-                .and_then(|p| p.header_rect)
-        };
         let row = self.agents_header == Some(rect)
             || self.sidebar_more.contains(&rect)
             || self.sidebar_agents.iter().any(|a| a.rect == rect)
@@ -317,19 +301,21 @@ impl ComputedLayout {
         if row {
             return Some((rect, false));
         }
-        tab.or_else(header).map(|r| (r, true))
+        self.tabs
+            .iter()
+            .find(|t| t.rect == rect || t.close_btn == Some(rect))
+            .map(|t| (t.rect, true))
     }
 
-    /// Whether `rect` is such a row, tab or title itself rather than a button.
+    /// Whether `rect` is a row, tab or pane title rather than a button.
     pub fn is_hover_surface(&self, rect: Rect) -> bool {
-        self.hover_surface(rect).is_some()
-            && !self.tabs.iter().any(|t| t.close_btn == Some(rect))
-            && !self
-                .floating_layers
+        let floating = self.floating_layers.iter().flat_map(|l| &l.panes);
+        self.hover_surface(rect).is_some_and(|(r, _)| r == rect)
+            || self
+                .panes
                 .iter()
-                .flat_map(|l| &l.panes)
-                .chain(&self.panes)
-                .any(|p| p.buttons.iter().any(|(_, r)| *r == rect))
+                .chain(floating)
+                .any(|p| p.title_rect == Some(rect))
     }
 
     pub fn pane_for_block(&self, block_id: &str) -> Option<&PaneSlot> {
