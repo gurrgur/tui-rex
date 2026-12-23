@@ -3,6 +3,7 @@ use crate::{
     input::drag::{self, DRAG_THRESHOLD, DragSource},
     input::keys::{ContextMenuItem, InputAction, InputRouter, UiMode, key_event_to_rex_payload},
     input::settings::Part,
+    rex::activity::ProgramState,
     rex::host::{HostCommand, HostSnapshot, ScrollAction, YankScope},
     ui::layout::{
         ComputedLayout, DividerSlot, HeaderButton, MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, PointerUi,
@@ -1639,10 +1640,27 @@ pub(crate) fn hover_target(
         );
         return Some((t.close_btn?, hint));
     }
+    if let Some(tab) = layout.tabs.iter().find(|t| hit(&t.rect)) {
+        let w = snap.windows.iter().find(|w| w.window_id == tab.window_id)?;
+        return Some((tab.rect, with_state(&w.label, w.state)));
+    }
     let pane = layout.pane_at(col, row)?;
     // Hovering is what makes the hidden ones appear.
     let mut buttons = pane.buttons.iter().chain(&pane.hidden_buttons);
-    let &(b, r) = buttons.find(|(_, r)| hit(r))?;
+    let Some(&(b, r)) = buttons.find(|(_, r)| hit(r)) else {
+        let title = pane.title_rect.filter(|r| hit(r))?;
+        let target = block_target(snap, &pane.block_id);
+        let zoom = Command::PaneToggleZoom.menu_title(&target, snap);
+        // As in `handle_press`: panes of floating layers don't drag.
+        let floating = layout.floating_layer_at(col, row).is_some()
+            || snap.floating_zoomed_block_id.as_deref() == Some(pane.block_id.as_str());
+        let click = if floating {
+            "Click: focus"
+        } else {
+            "Drag: move"
+        };
+        return Some((title, format!("{click} · Double-click: {zoom}")));
+    };
     let target = block_target(snap, &pane.block_id);
     Some((r, command_hint(header_button_command(b), &target, snap)))
 }
@@ -1655,10 +1673,14 @@ fn session_hint(snap: &HostSnapshot, host_id: &str, session_id: &str) -> Option<
         .find(|g| g.host_id == host_id)
         .map_or(&snap.sessions, |g| &g.sessions);
     let s = sessions.iter().find(|s| s.session_id == session_id)?;
-    Some(match s.state.short_word() {
-        "" => s.label.clone(),
-        state => format!("{} · {state}", s.label),
-    })
+    Some(with_state(&s.label, s.state))
+}
+
+fn with_state(label: &str, state: ProgramState) -> String {
+    match state.short_word() {
+        "" => label.to_owned(),
+        state => format!("{label} · {state}"),
+    }
 }
 
 /// Status-bar hint for a command button: `Split Pane Right · ctrl+shift+d`.

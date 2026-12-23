@@ -592,16 +592,28 @@ fn draw_pointer(
     let area = *buf.area();
     let clip = |r: Rect| r.intersection(area);
     if let Some(r) = hover {
-        // Sidebar rows are wide: a hint of a highlight is enough, and their colours mean something.
-        // The active session keeps its stronger one.
-        let row = layout.is_sidebar_row(r);
-        let active = theme().active().bg;
-        for p in clip(r).positions() {
-            if let Some(cell) = buf.cell_mut(p) {
-                if !row {
+        // Rows, tabs and headers are wide: a hint of a highlight is enough, and their colours mean
+        // something. The active ones keep their stronger look.
+        let surface = layout.hover_surface(r);
+        if let Some((area, on_bar)) = surface {
+            let active = theme().active().bg;
+            for p in clip(area).positions() {
+                if let Some(cell) = buf.cell_mut(p)
+                    && Some(cell.bg) != active
+                {
+                    cell.set_style(if on_bar {
+                        theme().bar_hover()
+                    } else {
+                        theme().row_hover()
+                    });
+                }
+            }
+        }
+        // A button, possibly on one of those.
+        if !layout.is_hover_surface(r) {
+            for p in clip(r).positions() {
+                if let Some(cell) = buf.cell_mut(p) {
                     cell.set_style(theme().hover());
-                } else if Some(cell.bg) != active {
-                    cell.set_style(theme().row_hover());
                 }
             }
         }
@@ -1063,7 +1075,7 @@ fn draw_status_bar(
         layout.palette_btns.push(btn);
         let mut right = btn.x;
         // The palette has it too, so it is the first to go when space is short.
-        let label = cfg.icons.settings_label();
+        let label = format!(" {} Settings ", cfg.icons.settings());
         let w = label.chars().count() as u16;
         if full.width >= SETTINGS_BUTTON_MIN_WIDTH {
             let settings = Rect::new(btn.x - w - 1, full.y, w, 1);
@@ -1531,6 +1543,112 @@ mod pointer_tests {
     }
 
     #[test]
+    fn unfocused_tabs_and_headers_react_to_the_pointer_but_contents_do_not() {
+        let leaf = |id: &str| {
+            Some(Box::new(rexrs::api::session::ViewLayoutNode {
+                block_id: Some(id.into()),
+                ..Default::default()
+            }))
+        };
+        let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
+        snap.status = ConnectionStatus::Connected;
+        snap.layout_root = Some(rexrs::api::session::ViewLayoutNode {
+            split: Some(rexrs::api::session::Split {
+                split_id: None,
+                direction: SplitDirection::Horizontal,
+                ratio: 0.5,
+                before: leaf("b1"),
+                after: leaf("b2"),
+            }),
+            ..Default::default()
+        });
+        snap.target = Some(crate::rex::state::ActiveTarget {
+            session_id: "s".into(),
+            session_label: "s".into(),
+            window_id: "w1".into(),
+            window_label: "one".into(),
+            block_id: "b1".into(),
+            block_label: "b1".into(),
+            creator_name: String::new(),
+            owner: None,
+            is_terminal: true,
+        });
+        snap.windows = ["one", "two"]
+            .map(|label| crate::rex::state::WindowTab {
+                window_id: label.into(),
+                label: label.into(),
+                named: true,
+                active: label == "one",
+                zoomed: false,
+                pane_count: 2,
+                state: ProgramState::Idle,
+                blocked_kind: None,
+                progress: None,
+                unseen_bell: false,
+                anchor_block_id: None,
+            })
+            .into();
+        // Columns of `y` with the quiet and with the button highlight, for the pointer at `at`.
+        let draw = |at: (u16, u16), y: u16| {
+            let cfg = UiRenderConfig {
+                chrome: ChromeLayoutConfig {
+                    sidebar_visible: false,
+                    sidebar_width: 20,
+                    sidebar_auto_collapse_cols: 0,
+                    pane_headers: PaneHeaderMode::Always,
+                    pane_scrollbars: true,
+                    agents_collapsed: false,
+                },
+                tab_numbers: false,
+                truecolor: true,
+                icons: IconSet::Unicode,
+                pointer: PointerUi {
+                    position: Some(at),
+                    ..Default::default()
+                },
+            };
+            let mut term = Terminal::new(TestBackend::new(100, 10)).unwrap();
+            let mut lay = ComputedLayout::default();
+            term.draw(|f| lay = draw_workspace(f, &snap, &UiMode::Terminal, &cfg).0)
+                .unwrap();
+            let buf = term.backend().buffer();
+            let columns = |test: &dyn Fn(&ratatui::buffer::Cell) -> bool| -> Vec<u16> {
+                (0..100).filter(|&x| test(&buf[(x, y)])).collect()
+            };
+            let quiet = columns(&|c| c.modifier.contains(Modifier::UNDERLINED));
+            let button = columns(&|c| c.bg == theme().hover_bg);
+            (quiet, button, lay)
+        };
+        let span = |r: Rect| (r.x..r.right()).collect::<Vec<_>>();
+        let none = Vec::<u16>::new();
+
+        let (_, _, lay) = draw((50, 5), 0);
+        let (one, two) = (lay.tabs[0].clone(), lay.tabs[1].clone());
+        let close = two.close_btn.unwrap();
+        let header = lay.panes[1].header_rect.unwrap();
+
+        let (quiet, button, _) = draw((two.rect.x + 1, 0), 0);
+        assert_eq!((quiet, button), (span(two.rect), none.clone()));
+        // Its close button stands out on the highlighted tab.
+        let (quiet, button, _) = draw((close.x + 1, 0), 0);
+        assert_eq!((quiet, button), (span(two.rect), span(close)));
+        // The active tab keeps its look.
+        let (quiet, button, _) = draw((one.rect.x + 1, 0), 0);
+        assert_eq!((quiet, button), (none.clone(), none.clone()));
+
+        let (quiet, button, lay) = draw((header.x + 1, 1), 1);
+        assert_eq!((quiet, button), (span(header), none.clone()));
+        let zoom = lay.panes[1].buttons[2].1;
+        let (quiet, button, _) = draw((zoom.x + 1, 1), 1);
+        assert_eq!((quiet, button), (span(header), span(zoom)));
+
+        for y in 0..9 {
+            let (quiet, button, _) = draw((header.x + 5, 5), y);
+            assert_eq!((quiet, button), (none.clone(), none.clone()), "row {y}");
+        }
+    }
+
+    #[test]
     fn hover_stays_under_the_pointer_when_sidebar_rows_move() {
         let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
         snap.status = ConnectionStatus::Connected;
@@ -1665,7 +1783,7 @@ mod pointer_tests {
             .skip(settings.x.into())
             .take(settings.width.into())
             .collect();
-        assert_eq!(label, " Settings ");
+        assert_eq!(label, " ≡ Settings ");
         assert_eq!(
             settings.right() + 1,
             lay.palette_btns[0].x,
