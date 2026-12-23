@@ -59,18 +59,16 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let (cfg, mut warnings) = Config::load(cli.config.as_deref())?;
-    let (mut keymap, keymap_warnings) = cfg.keymap()?;
-    warnings.extend(keymap_warnings);
-    if cli.check {
-        resolve_endpoint(cli.server.as_deref(), &cfg.connection.default_server)?;
-        for w in &warnings {
-            println!("warning: {w}");
-        }
-        println!("config ok ({} warnings)", warnings.len());
-        return Ok(());
-    }
+    let loaded = Config::load(cli.config.as_deref());
     if cli.list_commands {
+        // Must work with a broken `[keys]`: this is where to look up the right command ID.
+        let keymap = match loaded.and_then(|(cfg, _)| cfg.keymap()) {
+            Ok((keymap, _)) => keymap,
+            Err(err) => {
+                eprintln!("warning: showing default shortcuts: {err:#}");
+                Keymap::defaults()
+            }
+        };
         let mut out = String::new();
         for &cmd in Command::ALL {
             let spec = cmd.spec();
@@ -81,6 +79,17 @@ fn main() -> Result<()> {
         }
         // A closed pipe (`| head`) is not an error.
         let _ = std::io::stdout().write_all(out.as_bytes());
+        return Ok(());
+    }
+    let (cfg, mut warnings) = loaded?;
+    let (mut keymap, keymap_warnings) = cfg.keymap()?;
+    warnings.extend(keymap_warnings);
+    if cli.check {
+        resolve_endpoint(cli.server.as_deref(), &cfg.connection.default_server)?;
+        for w in &warnings {
+            println!("warning: {w}");
+        }
+        println!("config ok ({} warnings)", warnings.len());
         return Ok(());
     }
     if cli.print_config {

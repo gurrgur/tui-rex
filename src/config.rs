@@ -170,7 +170,12 @@ fn unknown_settings(text: &str) -> Vec<String> {
     let mut warnings = Vec::new();
     for (section, value) in &user {
         let Some(known) = known.get(section).and_then(|v| v.as_table()) else {
-            warnings.push(format!("unknown config section `{section}`"));
+            let kind = if value.is_table() {
+                "section"
+            } else {
+                "setting"
+            };
+            warnings.push(format!("unknown {kind} `{section}`"));
             continue;
         };
         if section == "keys" {
@@ -212,8 +217,8 @@ mod tests {
         assert_eq!(
             unknown_settings(text),
             [
-                "unknown config section `nope`",
-                "unknown config section `stray`",
+                "unknown section `nope`",
+                "unknown setting `stray`",
                 "unknown setting `ui.sidebar_widht`",
             ]
         );
