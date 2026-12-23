@@ -890,6 +890,102 @@ async fn run_reconnect_flow(sock: &std::path::Path, session_id: &str) -> Result<
     result
 }
 
+/// "Go to Pane" previews panes in tabs that aren't open, which have no live stream.
+#[tokio::test]
+#[ignore = "creates sessions on the local Rex server"]
+async fn live_rex_preview_reads_a_hidden_pane() {
+    if !default_socket_path().exists() {
+        return;
+    }
+    let endpoint = default_local_endpoint().expect("valid REX_SERVER");
+    let Ok(mut admin) = connect_control(&endpoint, "tui-rex-preview-admin", None).await else {
+        return;
+    };
+    let mut create = Create::new();
+    create.label = Some("tui-rex-preview-test".to_owned());
+    create.initial_windows = vec![
+        CreateInitialWindow::new().layout(Layout::shell()),
+        CreateInitialWindow::new().layout(Layout::shell()),
+    ];
+    let created = admin.call(create).await.expect("create preview session");
+    let session_id = created.session_id;
+    let res = run_preview_flow(&endpoint, &session_id).await;
+    attach_and_destroy(admin, &session_id).await.unwrap();
+    res.unwrap();
+}
+
+async fn run_preview_flow(endpoint: &str, session_id: &str) -> Result<(), String> {
+    let mut host = HostHandle::spawn(HostConfig {
+        host_id: "local".to_owned(),
+        host_label: "local".to_owned(),
+        endpoint: endpoint.to_owned(),
+        autostart: false,
+        discover_hosts: false,
+        passive: false,
+        preferred_session: Some(session_id.to_owned()),
+        session_requested: false,
+        preferred_window: None,
+        shortcut_specs: vec![],
+        startup_notice: None,
+        done_badge_ttl_secs: 3600,
+        osc52_clipboard: true,
+        osc52_max_bytes: 65_536,
+        client_label: "tui-rex-preview-test".to_owned(),
+    });
+    let result = async {
+        let snap = wait_for(&host, "first tab", |s| {
+            s.windows.len() == 2 && s.frame.is_some() && s.target.is_some()
+        })
+        .await?;
+        let target = snap.target.ok_or("no target")?;
+        // More output than one preview reply holds, so the end has to be found.
+        for ch in "sh -c 'seq 1 20000; echo preview-$((40+2))'".chars() {
+            let key = KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE);
+            host.send(HostCommand::Key(
+                key_event_to_rex_payload(&key, true).ok_or("unencodable key")?,
+            ));
+        }
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        host.send(HostCommand::Key(
+            key_event_to_rex_payload(&enter, true).ok_or("unencodable key")?,
+        ));
+        wait_for(&host, "command output", |s| {
+            s.frame.as_ref().is_some_and(|f| {
+                f.cells.iter().any(|row| {
+                    let line: String = row.iter().map(|c| c.text.as_str()).collect();
+                    line.starts_with("preview-42")
+                })
+            })
+        })
+        .await?;
+
+        let other = snap
+            .windows
+            .iter()
+            .find(|w| w.window_id != target.window_id)
+            .ok_or("no second tab")?;
+        host.send(HostCommand::SelectWindow(other.window_id.clone()));
+        wait_for(&host, "second tab", |s| {
+            !s.frames.contains_key(&target.block_id) && s.frame.is_some()
+        })
+        .await?;
+        host.send(HostCommand::Preview(Some((
+            session_id.to_owned(),
+            target.block_id.clone(),
+        ))));
+        wait_for(&host, "preview", |s| {
+            s.preview.as_ref().is_some_and(|p| {
+                p.block_id == target.block_id && p.lines.iter().any(|l| l == "preview-42")
+            })
+        })
+        .await?;
+        Ok(())
+    }
+    .await;
+    host.shutdown();
+    result
+}
+
 async fn wait_for(
     host: &HostHandle,
     what: &str,

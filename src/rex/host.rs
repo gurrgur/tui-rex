@@ -69,6 +69,13 @@ const MAX_RECENT_CLIPBOARD: usize = 8;
 const MAX_BLOB_READ_BYTES: usize = 4 * 1024 * 1024;
 const MAX_INNER_CLIPBOARD_BYTES: usize = 8 * 1024 * 1024;
 const BLOB_CHUNK_MAX_BYTES: i64 = 983_040;
+/// `terminal.format` honours `area` from this revision on.
+const MIN_FORMAT_AREA_API: u32 = 37;
+const PREVIEW_BYTES: i64 = 32 * 1024;
+const PREVIEW_LINES: usize = 100;
+const PREVIEW_DELAY: Duration = Duration::from_millis(80);
+const PREVIEW_REFRESH: Duration = Duration::from_secs(1);
+const PREVIEW_TIMEOUT: Duration = Duration::from_secs(2);
 const CLIPBOARD_EXPIRY: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +128,13 @@ pub struct HostGroupItem {
     pub attention_count: usize,
 }
 
+/// The end of a pane's screen as plain text, for panes that have no live stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanePreview {
+    pub block_id: String,
+    pub lines: Vec<String>,
+}
+
 /// Owned snapshot delivered from the per-host `LocalSet` thread to the Render OS thread over a
 /// latest-wins watch channel. Frames are wrapped in `Arc` to avoid deep-cloning cell grids.
 #[derive(Clone, Debug)]
@@ -160,6 +174,8 @@ pub struct HostSnapshot {
     pub input_stalled: bool,
     pub shadowed_bindings: Vec<String>,
     pub goto_entries: Vec<GotoEntry>,
+    /// Reply to `HostCommand::Preview`, while one is wanted.
+    pub preview: Option<Arc<PanePreview>>,
     /// Bounded queue of recent desktop notifications `(seq, raw_message, received_at)` so bursts
     /// between render ticks are never dropped and stale entries after SIGCONT can be skipped.
     pub recent_notifications: VecDeque<(u64, String, Instant)>,
@@ -226,6 +242,7 @@ impl HostSnapshot {
             input_stalled: false,
             shadowed_bindings: Vec::new(),
             goto_entries: Vec::new(),
+            preview: None,
             recent_notifications: VecDeque::new(),
             recent_clipboard: VecDeque::new(),
             active_prompt: None,
@@ -238,6 +255,8 @@ impl HostSnapshot {
 
 #[derive(Clone, Debug)]
 pub enum HostCommand {
+    /// Keep `HostSnapshot::preview` showing `(session, block)`; `None` stops.
+    Preview(Option<(String, String)>),
     /// Forward a logical key payload through pipelined `client.key` to the focused block.
     Key(Value),
     /// Forward a logical key payload to a specific block without claiming focus (e.g. ALT_SCROLL).
@@ -859,6 +878,7 @@ struct SideChannels {
     notifications: VecDeque<(u64, String, Instant)>,
     clipboard: VecDeque<(u64, Arc<str>, Instant)>,
     active_prompt: Option<RexPrompt>,
+    preview: Option<Arc<PanePreview>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -902,7 +922,11 @@ async fn run_connected_session(
         notifications: VecDeque::new(),
         clipboard: VecDeque::new(),
         active_prompt: None,
+        preview: None,
     };
+    // `(session, block)` the palette wants to see, and when to fetch it next.
+    let mut preview_target: Option<(String, String)> = None;
+    let mut preview_at: Option<Instant> = None;
     let mut pending_border_resizes: HashMap<BorderKey, PendingBorderResize> = HashMap::new();
     let mut border_resize_at: Option<Instant> = None;
     let mut pending_layer_resizes: HashMap<String, [f64; 4]> = HashMap::new();
@@ -1122,6 +1146,12 @@ async fn run_connected_session(
                 None => std::future::pending::<()>().await,
             }
         };
+        let preview_sleep = async {
+            match preview_at {
+                Some(at) => tokio::time::sleep_until(at.into()).await,
+                None => std::future::pending().await,
+            }
+        };
         let bg_hydrate_sleep = async {
             match bg_hydrate_at {
                 Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
@@ -1257,6 +1287,7 @@ async fn run_connected_session(
                     cmd,
                     HostCommand::FocusHistoryReverse
                         | HostCommand::PaneViewports { .. }
+                        | HostCommand::Preview(_)
                         | HostCommand::ViewportResized { .. }
                         | HostCommand::MouseEvent { .. }
                         | HostCommand::HydrateAllForGoto
@@ -1784,6 +1815,12 @@ async fn run_connected_session(
                         } else {
                             set_notice(&mut notice, "No other panes need attention");
                         }
+                    }
+                    HostCommand::Preview(target) => {
+                        // The delay skips panes the selection only passes over.
+                        preview_at = target.is_some().then(|| Instant::now() + PREVIEW_DELAY);
+                        preview_target = target;
+                        channels.preview = None;
                     }
                     HostCommand::HydrateAllForGoto => {
                         hydrate_all_requested = true;
@@ -2838,6 +2875,42 @@ async fn run_connected_session(
                     current_notice(&mut notice, Instant::now()),
                     frame_seq,
                 );
+            }
+
+            _ = preview_sleep => {
+                preview_at = None;
+                if let Some((sid, bid)) = &preview_target {
+                    // A pane that can't be read shows as empty rather than loading forever.
+                    let lines = tokio::time::timeout(
+                        PREVIEW_TIMEOUT,
+                        fetch_preview(&mut client, api_revision, sid, bid),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
+                    // Servers before `area` render the whole scrollback each time: fetch once.
+                    if api_revision >= MIN_FORMAT_AREA_API {
+                        preview_at = Some(Instant::now() + PREVIEW_REFRESH);
+                    }
+                    let preview = PanePreview { block_id: bid.clone(), lines };
+                    if channels.preview.as_deref() != Some(&preview) {
+                        channels.preview = Some(Arc::new(preview));
+                        publish_snapshot(
+                            snapshot_tx,
+                            &config.endpoint,
+                            if is_stale { ConnectionStatus::Stale } else { ConnectionStatus::Connected },
+                            &state,
+                            &active_streams,
+                            &stream_errors,
+                            input_queue.is_stalled(),
+                            &shadowed_bindings,
+                            &channels,
+                            current_notice(&mut notice, Instant::now()),
+                            frame_seq,
+                        );
+                    }
+                }
             }
 
             _ = bg_hydrate_sleep => {
@@ -4288,6 +4361,7 @@ fn publish_snapshot(
         input_stalled,
         shadowed_bindings: shadowed_bindings.to_vec(),
         goto_entries,
+        preview: channels.preview.clone(),
         recent_notifications: channels.notifications.clone(),
         recent_clipboard,
         active_prompt: channels.active_prompt.clone(),
@@ -4439,7 +4513,7 @@ async fn yank_block_text(
                 })
                 .unwrap_or(false);
             if !scrolled_back
-                && api_revision >= 37
+                && api_revision >= MIN_FORMAT_AREA_API
                 && let Some(sid) = state.active_session_id.as_deref()
             {
                 let mut req = TerminalFormat::new();
@@ -4482,6 +4556,40 @@ async fn yank_block_text(
                 .ok_or_else(|| "Pane not ready".to_owned())
         }
     }
+}
+
+/// The last lines of a pane's screen (at most [`PREVIEW_LINES`]), without attaching to it.
+async fn fetch_preview(
+    client: &mut ControlClient,
+    api_revision: u32,
+    session_id: &str,
+    block_id: &str,
+) -> anyhow::Result<Vec<String>> {
+    let mut req = TerminalFormat::new();
+    req.format = Some("text".to_owned());
+    req.trim = Some(true);
+    req.max_bytes = Some(PREVIEW_BYTES);
+    if api_revision >= MIN_FORMAT_AREA_API {
+        req.area = Some(TerminalArea::new().from(json!({ "tag": "active", "x": 0, "y": 0 })));
+    }
+    let first = call_timed(client, req.on(session_id, block_id)).await?;
+    let mut text = first.content;
+    // More than fits in one reply: the screen is at the end.
+    if let (Some(id), Some(total)) = (first.id, first.total)
+        && total > text.len() as i64
+    {
+        let tail = TerminalBlobRead::new()
+            .id(id)
+            .offset((total - PREVIEW_BYTES).max(0))
+            // Not PREVIEW_BYTES: the limit counts JSON escapes, which would cut off the end.
+            .max_bytes(BLOB_CHUNK_MAX_BYTES);
+        text = call_timed(client, tail.on(session_id, block_id))
+            .await?
+            .data;
+    }
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    let start = lines.len().saturating_sub(PREVIEW_LINES);
+    Ok(lines[start..].iter().map(|l| (*l).to_owned()).collect())
 }
 
 async fn fetch_formatted_blob(

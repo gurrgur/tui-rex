@@ -422,6 +422,10 @@ impl HostManager {
             };
             let snap = host.handle.latest();
             let is_active_host = hid == &active_id;
+            // Only the host of the pane selected in the palette has one.
+            if snap.preview.is_some() {
+                active_snap.preview = snap.preview.clone();
+            }
 
             // H5: Surface interactive `rex.ui` prompts from ANY connected host (active host wins
             // if both have one), stamped with `host_id` so ReplyPrompt routes to the right host.

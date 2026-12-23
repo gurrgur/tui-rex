@@ -330,6 +330,7 @@ pub fn draw_workspace(
         mode,
         snap,
         cfg.pointer.hovered_scrollbar,
+        cfg.truecolor,
         &mut layout,
     );
     let final_cursor = if mode.is_overlay() {
@@ -606,7 +607,7 @@ fn draw_pointer(f: &mut RatatuiFrame<'_>, pointer: &PointerUi, layout: &Computed
 }
 
 /// Keep two path components so panes in identically named directories are distinguishable.
-fn short_cwd(cwd: &str) -> &str {
+pub(crate) fn short_cwd(cwd: &str) -> &str {
     let path = cwd.trim_end_matches('/');
     if path.is_empty() {
         return cwd;
@@ -802,7 +803,7 @@ fn draw_notice(f: &mut RatatuiFrame<'_>, area: Rect, title: &str, body: &str) {
     f.render_widget(widget, area);
 }
 
-fn draw_terminal_frame(
+pub(crate) fn draw_terminal_frame(
     f: &mut RatatuiFrame<'_>,
     area: Rect,
     frame: &Frame,

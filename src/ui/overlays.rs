@@ -4,18 +4,22 @@ use crate::{
         palette::{self, Dest, PaletteEntry},
     },
     rex::{
-        activity::{GotoFilter, ProgramState},
+        activity::GotoFilter,
         host::HostSnapshot,
         prompt::{RexPrompt, RexPromptKind},
         terminal::CursorShape,
     },
     ui::{
+        agents,
         layout::{
             ComputedLayout, ContextMenuRowSlot, DialogId, PaletteRowSlot, PaletteScrollbarSlot,
             list_scrollbar_thumb,
         },
         sidebar::state_badge,
-        terminal::{OuterCursor, draw_scrollbar_track, sanitize_label},
+        tabs::display_width,
+        terminal::{
+            OuterCursor, display_path, draw_scrollbar_track, draw_terminal_frame, sanitize_label,
+        },
         theme::{clear_dialog, theme},
     },
 };
@@ -34,6 +38,7 @@ pub fn draw_overlay(
     mode: &UiMode,
     snap: &HostSnapshot,
     hovered_scrollbar: Option<Rect>,
+    truecolor: bool,
     layout: &mut ComputedLayout,
 ) -> Option<OuterCursor> {
     let cursor = match mode {
@@ -53,6 +58,7 @@ pub fn draw_overlay(
             dest.as_ref(),
             snap,
             hovered_scrollbar,
+            truecolor,
             layout,
         ),
         UiMode::ContextMenu {
@@ -245,10 +251,14 @@ fn draw_palette_overlay(
     dest: Option<&Dest>,
     snap: &HostSnapshot,
     hovered_scrollbar: Option<Rect>,
+    truecolor: bool,
     layout: &mut ComputedLayout,
 ) -> Option<OuterCursor> {
-    let w = (total.width * 4 / 5).clamp(52, 92);
-    let h = (total.height * 4 / 5).clamp(12, 28);
+    let goto_view = dest.is_none() && !query.starts_with('>');
+    // "Go to Pane" shares its space with the preview.
+    let (max_w, max_h) = if goto_view { (160, 44) } else { (92, 28) };
+    let w = (total.width * 4 / 5).clamp(52, max_w);
+    let h = (total.height * 4 / 5).clamp(12, max_h);
     let area = centered_rect(total, w, h);
     clear_dialog(f, area);
 
@@ -262,9 +272,22 @@ fn draw_palette_overlay(
         return None;
     }
 
-    let goto_view = dest.is_none() && !query.starts_with('>');
     let entries = palette::entries(query, filter, dest, snap);
     let sel = palette::selected_index(&entries, selected);
+    let mut inner = inner;
+    if goto_view && let Some((list, preview)) = split_for_preview(inner) {
+        // The separator goes in the gap left between the two.
+        let (gap, symbol) = if preview.y == list.y {
+            (Rect::new(list.right(), list.y, 1, list.height), "│")
+        } else {
+            (Rect::new(list.x, list.bottom(), list.width, 1), "─")
+        };
+        for p in gap.positions() {
+            f.buffer_mut()[p].set_symbol(symbol).set_fg(theme().dim);
+        }
+        inner = list;
+        draw_preview(f, preview, entries.get(sel), snap, truecolor, layout);
+    }
     let buf = f.buffer_mut();
     let iw = usize::from(inner.width);
 
@@ -427,39 +450,43 @@ fn draw_palette_overlay(
                             .add_modifier(Modifier::BOLD)
                     };
                     buf.set_string(inner.x + 2, y, glyph, glyph_style);
-                    let app_or_proc = entry
+                    let program = entry
                         .app_name
                         .as_deref()
                         .or(entry.process_name.as_deref())
                         .unwrap_or("");
-                    let state_str = if entry.state != ProgramState::Idle {
-                        format!(" [{}]", entry.state.label(entry.blocked_kind))
-                    } else if entry.unseen_bell {
-                        " [bell]".to_owned()
+                    // `name (program) · folder · what it is doing      tab *`
+                    let mark = if entry.is_active { " *" } else { "" };
+                    let tab = format!("{}{mark} ", sanitize_label(&entry.window_label, 14));
+                    let tab_w = display_width(&tab);
+                    let room = list_iw.saturating_sub(4 + tab_w + 1);
+                    let name = if !program.is_empty() && program != entry.block_label {
+                        let program = sanitize_label(program, 14);
+                        format!("{} ({program})", sanitize_label(&entry.block_label, 22))
                     } else {
-                        String::new()
+                        sanitize_label(&entry.block_label, 24)
                     };
-                    let active_mark = if entry.is_active { " *" } else { "" };
-                    let line_text = if !app_or_proc.is_empty() && app_or_proc != entry.block_label {
-                        format!(
-                            "{} ({}) · tab:{}{state_str}{active_mark}",
-                            sanitize_label(&entry.block_label, 22),
-                            sanitize_label(app_or_proc, 14),
-                            sanitize_label(&entry.window_label, 14),
-                        )
-                    } else {
-                        format!(
-                            "{} · tab:{}{state_str}{active_mark}",
-                            sanitize_label(&entry.block_label, 24),
-                            sanitize_label(&entry.window_label, 14),
-                        )
-                    };
+                    let name = sanitize_label(&name, room);
+                    buf.set_string(inner.x + 4, y, &name, row_style);
+                    let folder = entry.cwd.as_deref().map(|c| display_path(c, 24));
+                    let doing = agents::detail(entry)
+                        .or_else(|| entry.unseen_bell.then(|| "bell".to_owned()));
+                    let rest: String = folder
+                        .into_iter()
+                        .filter(|f| !f.is_empty())
+                        .chain(doing)
+                        .map(|part| format!(" · {part}"))
+                        .collect();
+                    let name_w = display_width(&name);
                     buf.set_string(
-                        inner.x + 4,
+                        inner.x + 4 + name_w as u16,
                         y,
-                        sanitize_label(&line_text, list_iw.saturating_sub(4)),
-                        row_style,
+                        sanitize_label(&rest, room - name_w),
+                        dim,
                     );
+                    if list_iw >= tab_w + 12 {
+                        buf.set_string(inner.x + list_w - tab_w as u16, y, tab, dim);
+                    }
                 }
             }
         }
@@ -490,7 +517,7 @@ fn draw_palette_overlay(
     }
     let footer_text = match entries.get(sel) {
         Some(PaletteEntry::Goto(sel)) => {
-            let cwd = sel.cwd.as_deref().unwrap_or("~");
+            let cwd = display_path(sel.cwd.as_deref().unwrap_or("~"), 60);
             let msg = sel
                 .status_msg
                 .as_deref()
@@ -529,6 +556,68 @@ fn draw_palette_overlay(
         blinking: true,
         shape: CursorShape::Bar,
     })
+}
+
+/// Split the "Go to Pane" dialog into `(list, preview)`: side by side when wide, stacked when
+/// tall, `None` when there is room for only the list.
+fn split_for_preview(inner: Rect) -> Option<(Rect, Rect)> {
+    if inner.width >= 100 {
+        let list_w = inner.width * 9 / 20;
+        let list = Rect::new(inner.x, inner.y, list_w, inner.height);
+        let x = list.right() + 1;
+        let preview = Rect::new(x, inner.y, inner.right() - x, inner.height);
+        Some((list, preview))
+    } else if inner.height >= 20 {
+        let list_h = inner.height / 2;
+        let list = Rect::new(inner.x, inner.y, inner.width, list_h);
+        let y = list.bottom() + 1;
+        let preview = Rect::new(inner.x, y, inner.width, inner.bottom() - y);
+        Some((list, preview))
+    } else {
+        None
+    }
+}
+
+/// The selected pane's screen: its live frame when it is in the open tab, else the text the host
+/// fetched. Clicking it goes there, like its row.
+fn draw_preview(
+    f: &mut RatatuiFrame<'_>,
+    area: Rect,
+    entry: Option<&PaletteEntry>,
+    snap: &HostSnapshot,
+    truecolor: bool,
+    layout: &mut ComputedLayout,
+) {
+    let Some(PaletteEntry::Goto(e)) = entry else {
+        return;
+    };
+    layout.palette_rows.push(PaletteRowSlot {
+        key: PaletteEntry::Goto(e.clone()).key(),
+        rect: area,
+    });
+    if let Some(frame) = snap.frames.get(&e.block_id) {
+        draw_terminal_frame(f, area, frame, truecolor, None);
+        return;
+    }
+    let buf = f.buffer_mut();
+    let width = usize::from(area.width);
+    let note = match snap.preview.as_deref().filter(|p| p.block_id == e.block_id) {
+        Some(p) if !p.lines.is_empty() => {
+            let start = p.lines.len().saturating_sub(usize::from(area.height));
+            for (y, text) in (area.y..).zip(&p.lines[start..]) {
+                buf.set_string(area.x, y, sanitize_label(text, width), theme().base());
+            }
+            return;
+        }
+        Some(_) => "Nothing to preview.",
+        None => "Loading preview…",
+    };
+    buf.set_string(
+        area.x,
+        area.y,
+        sanitize_label(note, width),
+        theme().base().fg(theme().dim),
+    );
 }
 
 fn draw_prompt_overlay(
@@ -959,6 +1048,81 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
+    fn goto_rows_tell_panes_apart_and_preview_the_selected_one() {
+        use crate::rex::{
+            activity::{GotoEntry, ProgramState},
+            host::PanePreview,
+        };
+        let entry = |id: &str, cwd: &str, state, msg: Option<&str>| GotoEntry {
+            host_id: "local".into(),
+            session_id: "s1".into(),
+            session_label: "work".into(),
+            window_id: "w1".into(),
+            window_label: "main".into(),
+            block_id: id.into(),
+            block_label: "sh".into(),
+            cwd: Some(cwd.into()),
+            state,
+            status_msg: msg.map(str::to_owned),
+            ..Default::default()
+        };
+        let mut snap = HostSnapshot::initial("unix:///tmp/r".into());
+        snap.goto_entries = vec![
+            entry("b1", "/srv/api", ProgramState::Idle, None),
+            entry("b2", "/srv/web", ProgramState::Working, Some("building")),
+        ];
+        let mode = UiMode::Palette {
+            query: String::new(),
+            filter: GotoFilter::All,
+            selected: Some("goto:local:b2".into()),
+            scroll: 0,
+            follow_selection: true,
+            dest: None,
+        };
+        let render = |snap: &HostSnapshot, w, h| {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let mut layout = ComputedLayout::default();
+            term.draw(|f| {
+                draw_overlay(f, f.area(), &mode, snap, None, true, &mut layout);
+            })
+            .unwrap();
+            let buf = term.backend().buffer();
+            let text: Vec<String> = (0..h)
+                .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect())
+                .collect();
+            (text.join("\n"), layout)
+        };
+        let (text, _) = render(&snap, 150, 30);
+        assert!(text.contains("sh · /srv/api"), "{text}");
+        assert!(text.contains("sh · /srv/web · building"), "{text}");
+        assert!(text.contains("Loading preview"), "{text}");
+
+        // Another pane's preview (the selection just moved) is not shown.
+        let preview = |id: &str| {
+            Some(std::sync::Arc::new(PanePreview {
+                block_id: id.into(),
+                lines: (0..99).map(|i| format!("line {i}")).collect(),
+            }))
+        };
+        snap.preview = preview("b1");
+        assert!(render(&snap, 150, 30).0.contains("Loading preview"));
+        snap.preview = preview("b2");
+        for (w, h) in [(150, 30), (80, 40)] {
+            let (text, layout) = render(&snap, w, h);
+            assert!(
+                text.contains("line 98") && !text.contains("line 0 "),
+                "{text}"
+            );
+            // Clicking the preview goes to the pane, like its row.
+            let keys = layout.palette_rows.iter().filter(|r| r.key.ends_with("b2"));
+            assert_eq!(keys.count(), 2);
+        }
+        for (w, h) in [(80, 20), (60, 12), (20, 5), (1, 1)] {
+            assert!(!render(&snap, w, h).0.contains("line 98"));
+        }
+    }
+
+    #[test]
     fn confirmation_buttons_dispatch_and_ignore_stale_frames() {
         use crate::input::{
             keys::{InputAction, InputRouter},
@@ -973,7 +1137,7 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
         let mut layout = ComputedLayout::default();
         term.draw(|f| {
-            draw_overlay(f, f.area(), router.mode(), &snap, None, &mut layout);
+            draw_overlay(f, f.area(), router.mode(), &snap, None, true, &mut layout);
         })
         .unwrap();
         let (id, accept, cancel) = layout.dialog_buttons.clone().unwrap();
@@ -1011,7 +1175,7 @@ mod tests {
         router.open_new_session(None);
         layout = ComputedLayout::default();
         term.draw(|f| {
-            draw_overlay(f, f.area(), router.mode(), &snap, None, &mut layout);
+            draw_overlay(f, f.area(), router.mode(), &snap, None, true, &mut layout);
         })
         .unwrap();
         let accept = layout.dialog_buttons.as_ref().unwrap().1;
@@ -1025,7 +1189,7 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         let mut layout = ComputedLayout::default();
         term.draw(|f| {
-            draw_overlay(f, f.area(), mode, &snap, None, &mut layout);
+            draw_overlay(f, f.area(), mode, &snap, None, true, &mut layout);
         })
         .unwrap();
         let buf = term.backend().buffer();
@@ -1091,7 +1255,15 @@ mod tests {
             let mut term = Terminal::new(TestBackend::new(80, 12)).unwrap();
             let mut layout = ComputedLayout::default();
             term.draw(|f| {
-                draw_overlay(f, f.area(), router.mode(), &snap, hovered, &mut layout);
+                draw_overlay(
+                    f,
+                    f.area(),
+                    router.mode(),
+                    &snap,
+                    hovered,
+                    true,
+                    &mut layout,
+                );
             })
             .unwrap();
             let text = term

@@ -549,6 +549,32 @@ impl InputRouter {
         };
     }
 
+    /// The pane selected in "Go to Pane", as `(host, session, block)`, unless it is already on
+    /// screen and so has a live frame.
+    pub fn wanted_preview(&self, snap: &HostSnapshot) -> Option<(String, String, String)> {
+        let UiMode::Palette {
+            query,
+            filter,
+            selected,
+            dest: None,
+            ..
+        } = &self.mode
+        else {
+            return None;
+        };
+        let mut entries = palette::entries(query, *filter, None, snap);
+        if entries.is_empty() {
+            return None;
+        }
+        let idx = palette::selected_index(&entries, selected.as_deref());
+        match entries.swap_remove(idx) {
+            palette::PaletteEntry::Goto(e) if !snap.frames.contains_key(&e.block_id) => {
+                Some((e.host_id, e.session_id, e.block_id))
+            }
+            _ => None,
+        }
+    }
+
     /// Adopt the scroll offset the renderer last used, so selection changes scroll minimally.
     pub fn sync_overlay_scroll(&mut self, top: usize) {
         match &mut self.mode {

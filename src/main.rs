@@ -247,6 +247,7 @@ async fn run_input_loop(
     let mut events = EventStream::new();
     let mut router = InputRouter::new(close_confirm, guard.kitty_enhanced()).with_keymap(keymap);
     let mut mouse = MouseController::default();
+    let mut preview: Option<(String, String, String)> = None;
 
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -298,6 +299,19 @@ async fn run_input_loop(
                 let _ = guard.resume_after_sigcont();
                 mailbox.resume();
             }
+        }
+
+        let wanted = router.wanted_preview(&current_snap);
+        if wanted != preview {
+            if let Some((host, ..)) = &preview
+                && wanted.as_ref().is_none_or(|(h, ..)| h != host)
+            {
+                manager.send_to(host, HostCommand::Preview(None));
+            }
+            if let Some((host, session, block)) = wanted.clone() {
+                manager.send_to(&host, HostCommand::Preview(Some((session, block))));
+            }
+            preview = wanted;
         }
     }
     Ok(())
